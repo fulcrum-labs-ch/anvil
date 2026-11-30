@@ -603,20 +603,28 @@ and apply. `anvil rollback` (or `--only tailscale`) undoes it: public SSH is
 re-opened before the tailnet-only rule is removed. It requires `[firewall]`
 (the cutover edits ufw rules); without it, `validate` fails.
 
-`ssh = true` turns on Tailscale SSH: tailscaled answers SSH on the node's
-tailnet addresses and the tailnet ACL decides who may log in as whom — no
-keys, and sshd is no longer needed for tailnet logins. `--ssh` is also added
-to every `tailscale up`, which tailscale requires once the pref is set. The
-ACL needs an `ssh` rule for you, or you are locked out of tailnet SSH; a
-`check` rule asks for a browser re-auth, which stalls an unattended run.
-When anvil's own session arrives over the tailnet, tailscale refuses to
-switch (it would cut that session) and `apply` reports `FAILED:` with the
-one-off fix: run `sudo tailscale set --ssh --accept-risk=lose-ssh` on the
-host, or apply once over the public address. With `tailnet_only_ssh`, do the
-cutover first: its proof of reachability is an sshd session over the
-tailnet, which Tailscale SSH replaces. anvil never turns Tailscale SSH off —
-not for `ssh = false`, not on `rollback` — since on a host without sshd that
-is a lockout; run `sudo tailscale set --ssh=false` yourself.
+`ssh = true` turns on Tailscale SSH (`tailscale set --ssh`): tailscaled
+answers SSH on the node's tailnet addresses and the tailnet ACL decides who
+may log in as whom — no keys, and sshd is no longer needed for tailnet logins.
+`tailscale up` never changes the setting: it always passes the node's current
+value (`--ssh=true|false`), which tailscale requires once it is on, so
+`ssh = false` after `true` still re-ups. The ACL needs an `ssh` rule for you,
+or you are locked out of tailnet SSH; a `check` rule asks for a browser
+re-auth, which stalls an unattended run. When anvil's own session arrives
+over the tailnet, tailscale refuses to switch (it would cut that session) and
+`apply` reports `FAILED:`; once the ACL rule is in place and you have
+another way in, run `sudo tailscale set --ssh --accept-risk=lose-ssh` on the
+host, or apply once over the public address. With `tailnet_only_ssh = true`,
+Tailscale SSH waits until the cutover is done (scoped rule present, world rule
+gone) — its proof of reachability is an sshd session over the tailnet, which
+Tailscale SSH would take over — and `apply` says so; apply again afterwards.
+Until that manual step is done, the failed `tailscale` module makes `apply`
+skip `firewall`, the provider firewalls and `updates` in that run (the usual
+safety skip), and while Tailscale SSH waits for the cutover each `apply`
+reports it as changed again.
+anvil never turns Tailscale SSH off — not for `ssh = false`, not on
+`rollback` — since on a host without sshd that is a lockout; run
+`sudo tailscale set --ssh=false` yourself.
 
 ### `[greptimedb]`
 
