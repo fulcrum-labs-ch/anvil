@@ -69,6 +69,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[tailscale] ssh = true`: enables Tailscale SSH (`tailscale set --ssh`,
+  and `--ssh` on every `tailscale up`). anvil never accepts the
+  `lose-ssh` risk itself: over a tailnet session the switch fails with the
+  manual step. Never turned off by anvil or by `rollback`.
+
 - `[github_runner] sandbox_packages` (ephemeral mode): apt packages baked into the sandbox image, e.g. `["build-essential", "pkg-config"]`.
 - `[github_runner] mode = "ephemeral"`: every job runs in a fresh
   sysbox sandbox with its own Docker, minted per job with a GitHub App

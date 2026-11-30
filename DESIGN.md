@@ -418,7 +418,8 @@ detection, and rollback via backups. The exact directive *values* and command
   optionally install Headplane (web UI) at its version/listen. Restart on config
   change.
 - R84. **tailscale** — install tailscale, `tailscale up` with `--login-server`,
-  `--auth-key`, `--accept-routes`, optional hostname; optional tailnet-only SSH
+  `--auth-key`, `--accept-routes`, optional hostname, optional `--ssh`
+  (Tailscale SSH, also via `tailscale set --ssh`); optional tailnet-only SSH
   with a fallback guard (R62).
 - R85. **greptimedb** — run GreptimeDB (pinned image `version`) via Docker with a
   systemd unit; bind its ports to loopback; data dir with non-world-writable perms.

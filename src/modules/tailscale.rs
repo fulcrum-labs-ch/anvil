@@ -122,6 +122,11 @@ impl TailscaleModule {
         if c.accept_routes {
             up.push_str(" --accept-routes");
         }
+        // A pref set later by `tailscale set --ssh` must be named again on
+        // every re-`up`, or tailscale refuses ("mention all non-default flags").
+        if c.ssh {
+            up.push_str(" --ssh");
+        }
         if let Some(h) = &c.hostname {
             if !h.is_empty() {
                 up.push_str(&format!(" --hostname {}", shell_escape(h)));
@@ -220,6 +225,30 @@ impl TailscaleModule {
     }
 }
 
+impl TailscaleModule {
+    /// Tailscale SSH (`ssh = true`): tailscaled answers SSH on the node's
+    /// tailnet addresses, authorised by the tailnet ACL instead of keys.
+    /// Declared last, after any tailnet-only cutover, which proves reachability
+    /// through an sshd session that Tailscale SSH would take over.
+    ///
+    /// No `--accept-risk=lose-ssh`: when anvil's own session arrives over the
+    /// tailnet, tailscale refuses and changes nothing; that refusal is the
+    /// lockout guard, reported as `FAILED:` with the one-off manual step.
+    /// Never turned off by anvil (absent/false leaves the pref alone; rollback
+    /// does not undo commands), since with sshd gone that would lock out.
+    fn ssh_command(&self) -> ManagedCommand {
+        ManagedCommand::new(
+            "enable Tailscale SSH (tailscale set --ssh)",
+            "tailscale debug prefs 2>/dev/null | grep -E '\"RunSSH\": *true' >/dev/null",
+            format!(
+                "tailscale set --ssh || {{ printf '%s\\n' '{MARK_FAILED} tailscale: tailscale set --ssh refused \
+                 (anvil connects over the tailnet, so it would cut its own session): \
+                 run `sudo tailscale set --ssh --accept-risk=lose-ssh` on the host once'; false; }}"
+            ),
+        )
+    }
+}
+
 impl Module for TailscaleModule {
     fn id(&self) -> &'static str {
         "tailscale"
@@ -234,6 +263,9 @@ impl Module for TailscaleModule {
             // Declared after `tailscale up` so the tailnet has had its chance
             // to come up before we ever consider dropping the public rule.
             decl = decl.command(self.tailnet_only_ssh_command());
+        }
+        if self.cfg.ssh {
+            decl = decl.command(self.ssh_command());
         }
         // Unconditional: a scoped rule from an earlier tailnet_only_ssh run
         // must be undoable even after the flag was turned off.
@@ -252,6 +284,7 @@ mod tests {
             hostname: None,
             accept_routes: false,
             tailnet_only_ssh: false,
+            ssh: false,
             order_override: Default::default(),
         };
         mutate(&mut cfg);
@@ -795,5 +828,75 @@ mod tests {
                 .render_rollback()
                 .contains("re-open SSH that tailnet_only_ssh closed"));
         }
+    }
+
+    #[test]
+    fn tailscale_ssh_off_by_default_leaves_the_pref_alone() {
+        let decl = module(|_| {}).declaration();
+        let apply = decl.render_apply();
+        assert!(!apply.contains("tailscale set --ssh"), "{apply}");
+        assert!(!apply.contains(" --ssh"), "{apply}");
+        assert!(!decl.render_probe().contains("RunSSH"));
+        // Never switched off either: that would lock out a host without sshd.
+        assert!(!decl.render_rollback().contains("--ssh"));
+    }
+
+    #[test]
+    fn tailscale_ssh_is_enabled_and_detected_from_prefs() {
+        let decl = module(|c| c.ssh = true).declaration();
+        let apply = decl.render_apply();
+        assert!(apply.contains("tailscale set --ssh ||"), "{apply}");
+        assert!(decl.render_probe().contains(r#"grep -E '"RunSSH": *true'"#));
+        assert!(!decl.render_rollback().contains("--ssh"));
+    }
+
+    #[test]
+    fn tailscale_ssh_never_accepts_the_lose_ssh_risk_itself() {
+        // tailscale's refusal over a tailnet session is the lockout guard; it
+        // must surface as FAILED with the manual step, not be overridden.
+        let cmd = module(|c| c.ssh = true).ssh_command();
+        assert!(
+            cmd.converge.starts_with("tailscale set --ssh || {"),
+            "{}",
+            cmd.converge
+        );
+        assert!(cmd.converge.contains(&format!(
+            "{MARK_FAILED} tailscale: tailscale set --ssh refused"
+        )));
+        let manual = "sudo tailscale set --ssh --accept-risk=lose-ssh";
+        assert_eq!(cmd.converge.matches("--accept-risk").count(), 1);
+        assert!(cmd.converge.contains(manual));
+        assert!(
+            cmd.converge.trim_end().ends_with("false; }"),
+            "{}",
+            cmd.converge
+        );
+    }
+
+    #[test]
+    fn tailscale_ssh_is_repeated_on_every_up() {
+        let up = module(|c| c.ssh = true).up_command().converge;
+        assert!(
+            up.starts_with("tailscale up --ssh --timeout 30s || {"),
+            "{up}"
+        );
+        let up = module(|_| {}).up_command().converge;
+        assert!(!up.contains("--ssh"), "{up}");
+    }
+
+    #[test]
+    fn tailscale_ssh_runs_after_the_tailnet_only_cutover() {
+        // The cutover proves reachability through an sshd session, which
+        // Tailscale SSH would take over; so the cutover goes first.
+        let apply = module(|c| {
+            c.ssh = true;
+            c.tailnet_only_ssh = true;
+        })
+        .declaration()
+        .render_apply();
+        let cutover = apply.find("restrict ssh on port").expect("cutover");
+        let ssh = apply.find("enable Tailscale SSH").expect("ssh");
+        let up = apply.find("bring tailscale up").expect("up");
+        assert!(up < cutover && cutover < ssh, "{apply}");
     }
 }

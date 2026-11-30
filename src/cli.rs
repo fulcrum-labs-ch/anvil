@@ -1989,6 +1989,7 @@ ephemeral = false
 
 [tailscale]
 login_server = "https://headscale.example.com"
+ssh = true                                 # Tailscale SSH on the tailnet (needs an ACL ssh rule)
 
 [greptimedb]
 # retention = "30d"                        # TTL on every database at apply; needs version >= "v0.12.0"
