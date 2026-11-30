@@ -636,6 +636,17 @@ impl CodingAgentsModule {
         )
     }
 
+    /// The .deb ships `chrome-sandbox` setuid root; `serve` runs without it.
+    /// `suid` scans before this module, so every Orca install or upgrade
+    /// would leave it drifted until a second apply (#25).
+    fn orca_no_setuid() -> ManagedCommand {
+        ManagedCommand::new(
+            "no setuid/setgid files in /opt/Orca",
+            "[ -z \"$(find /opt/Orca -type f -perm /6000 -print -quit 2>/dev/null)\" ]",
+            "find /opt/Orca -type f -perm /6000 -exec chmod u-s,g-s -- {} +",
+        )
+    }
+
     /// Fails before the unit is written, so it never pairs to an empty address.
     fn orca_tailnet_ip() -> ManagedCommand {
         ManagedCommand::new(
@@ -969,6 +980,7 @@ impl Module for CodingAgentsModule {
                 .command(Self::orca_firewall(o))
                 .command(Self::orca_install(o))
                 .command(Self::orca_not_world_writable())
+                .command(Self::orca_no_setuid())
                 .command(Self::orca_legacy_absent())
                 .command(self.orca_active())
                 .file(ManagedFile::computed(
@@ -1438,6 +1450,12 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         // No local user may swap Orca's code: world-writable bits go after install.
         assert!(pos("install -y -qq \"$__tmp/orca-ide.deb\"") < pos("chmod -R o-w /opt/Orca"));
         assert!(d.render_probe().contains("find /opt/Orca -perm -0002"));
+        // Nor run it setuid root: the bits go after install, in the same apply (#25).
+        let strip = "find /opt/Orca -type f -perm /6000 -exec chmod u-s,g-s -- {} +";
+        assert!(pos("install -y -qq \"$__tmp/orca-ide.deb\"") < pos(strip));
+        assert!(d
+            .render_probe()
+            .contains("find /opt/Orca -type f -perm /6000 -print -quit"));
         assert!(pos("ufw allow in on tailscale0") < pos("sha256sum -c"));
         assert!(apply.contains("releases/download/v${__ov}/orca-ide_${__ov}_${__ra}.deb"));
         assert!(apply.contains(&format!("__ov='{ORCA_VERSION}'")));
