@@ -297,6 +297,7 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `coding_agents` `orca_server`: apply strips the setuid/setgid bits the `orca-ide` `.deb` sets (`/opt/Orca/chrome-sandbox`) right after installing it. `suid` runs earlier, so an Orca install or upgrade left `suid` drifted until a second apply (#25).
 - `github_runner` ephemeral: on Ubuntu 24.04+, apply adds a sysbox-fs mount rule to `/etc/apparmor.d/local/fusermount3` (existing lines kept, rollback restores) and reloads the profile; its AppArmor profile denied the mount and no sandbox started.
 - `github_runner` ephemeral: apply never restarts a slot over its sandbox (it killed a running job). A new image, minter or limits take effect from the next job; a changed slot unit restarts the slot after its job. On a host from before this fix, restart idle slots once after the first apply.
 - `github_runner`: a root-owned job-started hook sets `TMPDIR=$RUNNER_TEMP`, so tools that run binaries from `$TMPDIR` work although CIS mounts `/tmp` `noexec`; the next apply restarts each runner once for the new unit.

@@ -126,7 +126,9 @@ internet ───────────────X── ufw: no public rul
 
 - `orca-ide` from the release `.deb`, sha256-pinned, through apt: the
   Electron binary needs its GTK/X dependencies even headless, about
-  **1.25 GB** on disk (`/opt/Orca`, `/usr/bin/orca-ide`).
+  **1.25 GB** on disk (`/opt/Orca`, `/usr/bin/orca-ide`). Apply clears
+  its world-writable bits and its setuid `chrome-sandbox` (`serve` needs
+  neither).
 - `/etc/systemd/user/orca-server.service` (renamed from
   `anvil-orca-server.service`: the next apply backs the old unit up
   to `.anvil.bak`, stops, disables and removes it, then starts the new one;
