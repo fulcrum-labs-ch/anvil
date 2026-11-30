@@ -30,6 +30,11 @@ use super::{apt_install, Module};
 /// and crowdsec exempt them so the operator's own tailnet IP is never banned.
 pub const TAILNET_CIDRS: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
 
+/// Exits 0 when Tailscale SSH is on. `grep` without `-q` reads to EOF, so
+/// under pipefail an early grep exit cannot SIGPIPE `tailscale` into a "no".
+const RUN_SSH_ON: &str =
+    "tailscale debug prefs 2>/dev/null | grep -E '\"RunSSH\": *true' >/dev/null";
+
 /// Rollback re-opens SSH that `tailnet_only_ssh` closed. Driven by the
 /// live ufw rules, not the config (which may have changed since): for every
 /// tailnet-scoped SSH rule, ensure a world-open allow for that port **first**,
@@ -122,6 +127,11 @@ impl TailscaleModule {
         if c.accept_routes {
             up.push_str(" --accept-routes");
         }
+        // Once RunSSH is on, tailscale refuses any re-`up` that does not name
+        // it again ("mention all non-default flags"). `up` never changes it:
+        // it passes the node's current value, so `ssh = false` after `true`
+        // still re-ups, and only [`Self::ssh_command`] ever turns it on.
+        up.push_str(" --ssh=\"$__ts_runssh\"");
         if let Some(h) = &c.hostname {
             if !h.is_empty() {
                 up.push_str(&format!(" --hostname {}", shell_escape(h)));
@@ -139,13 +149,20 @@ impl TailscaleModule {
         }
         // Converge re-runs the full `tailscale up`, which also re-points a
         // node joined to the wrong login server.
-        if !pre.is_empty() {
+        // A failed prefs read fails the run rather than reading as "off":
+        // passing --ssh=false to a node with it on would be the lockout.
+        pre.push_str(&format!(
+            "__ts_prefs=$(tailscale debug prefs) || {{ printf '%s\\n' '{MARK_FAILED} tailscale: cannot read the tailscale prefs (is tailscaled running?); tailscale up needs the current RunSSH value'; false; }}\n\
+             if printf '%s\\n' \"$__ts_prefs\" | grep -E '\"RunSSH\": *true' >/dev/null; \
+             then __ts_runssh=true; else __ts_runssh=false; fi\n",
+        ));
+        if !c.auth_key.is_empty() {
             up = format!("{pre}{up}\nrm -f \"$__rundir/tailscale-authkey\"");
         } else {
             // No key: a node that must log in would wait for a browser login
             // forever. Fail fast and say what to do instead.
             up = format!(
-                "{up} --timeout 30s || {{ printf '%s\\n' '{MARK_FAILED} tailscale: not logged in and [tailscale] auth_key is empty: \
+                "{pre}{up} --timeout 30s || {{ printf '%s\\n' '{MARK_FAILED} tailscale: not logged in and [tailscale] auth_key is empty: \
                  set auth_key = \"${{TAILSCALE_AUTH_KEY}}\", or run `sudo tailscale up` on the host once'; false; }}"
             );
         }
@@ -220,6 +237,63 @@ impl TailscaleModule {
     }
 }
 
+impl TailscaleModule {
+    /// Tailscale SSH (`ssh = true`): tailscaled answers SSH on the node's
+    /// tailnet addresses, authorised by the tailnet ACL instead of keys.
+    /// Declared last, after any tailnet-only cutover, which proves reachability
+    /// through an sshd session that Tailscale SSH would take over.
+    ///
+    /// No `--accept-risk=lose-ssh`: when anvil's own session arrives over the
+    /// tailnet, tailscale refuses and changes nothing; that refusal is the
+    /// lockout guard, reported as `FAILED:` with the one-off manual step.
+    /// Never turned off by anvil (absent/false leaves the pref alone; rollback
+    /// does not undo commands), since with sshd gone that would lock out.
+    fn ssh_command(&self) -> ManagedCommand {
+        let set = format!(
+            "tailscale set --ssh || {{ printf '%s\\n' '{MARK_FAILED} tailscale: tailscale set --ssh failed. \
+             If it refused because anvil connects over the tailnet (it would cut its own session): \
+             check that the tailnet ACL has an ssh rule for you and that you have another way in, \
+             then run `sudo tailscale set --ssh --accept-risk=lose-ssh` on the host once'; false; }}"
+        );
+        // With a tailnet-only cutover pending, wait: its proof is an sshd
+        // session over the tailnet, which Tailscale SSH would take over.
+        let converge = if self.cfg.tailnet_only_ssh {
+            format!(
+                "if {done}; then\n\
+                 \x20 {set}\n\
+                 else\n\
+                 \x20 printf 'Tailscale SSH waits for the tailnet-only SSH cutover (it needs an sshd session over the tailnet); apply again once it is done\\n'\n\
+                 fi",
+                done = self.cutover_done(),
+            )
+        } else {
+            set
+        };
+        ManagedCommand::new(
+            "enable Tailscale SSH (tailscale set --ssh)",
+            RUN_SSH_ON,
+            converge,
+        )
+    }
+
+    /// The tightened end state of [`Self::tailnet_only_ssh_command`]: ufw
+    /// active, the tailnet-scoped SSH rule present, the world-open one gone.
+    fn cutover_done(&self) -> String {
+        let port = self.ssh_port;
+        let scoped = shell_escape(&format!(
+            "allow in on tailscale0 to any port {port} proto tcp"
+        ));
+        let world_allow = shell_escape(&format!("allow {port}/tcp"));
+        let world_limit = shell_escape(&format!("limit {port}/tcp"));
+        format!(
+            "{{ ufw status 2>/dev/null | grep -i 'Status: active' >/dev/null \
+             && ufw show added 2>/dev/null | grep -wF {scoped} >/dev/null \
+             && ! ufw show added 2>/dev/null | grep -wF {world_allow} >/dev/null \
+             && ! ufw show added 2>/dev/null | grep -wF {world_limit} >/dev/null; }}"
+        )
+    }
+}
+
 impl Module for TailscaleModule {
     fn id(&self) -> &'static str {
         "tailscale"
@@ -234,6 +308,9 @@ impl Module for TailscaleModule {
             // Declared after `tailscale up` so the tailnet has had its chance
             // to come up before we ever consider dropping the public rule.
             decl = decl.command(self.tailnet_only_ssh_command());
+        }
+        if self.cfg.ssh {
+            decl = decl.command(self.ssh_command());
         }
         // Unconditional: a scoped rule from an earlier tailnet_only_ssh run
         // must be undoable even after the flag was turned off.
@@ -252,6 +329,7 @@ mod tests {
             hostname: None,
             accept_routes: false,
             tailnet_only_ssh: false,
+            ssh: false,
             order_override: Default::default(),
         };
         mutate(&mut cfg);
@@ -338,7 +416,10 @@ mod tests {
     #[test]
     fn without_auth_key_up_fails_fast_with_a_hint() {
         let up = module(|_| {}).up_command().converge;
-        assert!(up.starts_with("tailscale up --timeout 30s || {"), "{up}");
+        assert!(
+            up.contains("\ntailscale up --ssh=\"$__ts_runssh\" --timeout 30s || {"),
+            "{up}"
+        );
         assert!(
             up.contains(&format!(
                 "'{MARK_FAILED} tailscale: not logged in and [tailscale] auth_key is empty"
@@ -391,7 +472,7 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!out.status.success(), "{stdout}");
         assert!(!stdout.contains("TIGHTENING-RAN"), "{stdout}");
-        assert!(stdout.contains("auth_key is empty"), "{stdout}");
+        assert!(stdout.contains(MARK_FAILED), "{stdout}");
     }
 
     #[test]
@@ -794,6 +875,199 @@ mod tests {
             assert!(decl
                 .render_rollback()
                 .contains("re-open SSH that tailnet_only_ssh closed"));
+        }
+    }
+
+    /// Stub `tailscale` (prefs from `$RUNSSH`; `up`/`set` logged to
+    /// `$TS_LOG`, failing when `$TS_FAIL` is set) and `ufw` (`$UFW_RULES`).
+    /// Returns (success, stdout, tailscale log); `None` when bash is missing.
+    fn ts_run(script: &str, env: &[(&str, &str)]) -> Option<(bool, String, String)> {
+        static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("anvil-ts-ssh-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [
+            (
+                "tailscale",
+                "case \"$1\" in debug) [ -z \"${TS_PREFS_FAIL:-}\" ] || exit 1; \
+                 printf '{\\n  \"RunSSH\": %s,\\n}\\n' \"${RUNSSH:-false}\" ;; \
+                 up|set) echo \"$*\" >> \"$TS_LOG\"; [ -z \"${TS_FAIL:-}\" ] ;; \
+                 *) exit 0 ;; esac",
+            ),
+            (
+                "ufw",
+                "case \"$1\" in status) echo 'Status: active' ;; \
+                 show) printf 'Added user rules:\\n%b' \"${UFW_RULES:-}\" ;; *) exit 0 ;; esac",
+            ),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+            std::process::Command::new("chmod")
+                .arg("+x")
+                .arg(&p)
+                .status()
+                .unwrap();
+        }
+        let log = dir.join("ts.log");
+        let _ = std::fs::remove_file(&log);
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["-euo", "pipefail", "-c", script])
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("TS_LOG", &log)
+            .env("__rundir", &dir);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().ok()?;
+        let ts_log = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        Some((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            ts_log,
+        ))
+    }
+
+    #[test]
+    fn up_passes_the_nodes_current_ssh_pref_and_never_changes_it() {
+        // ssh = false after ssh = true must still re-up (tailscale refuses an
+        // up that drops a non-default pref), and up never turns it on itself.
+        for ssh in [false, true] {
+            for key in ["", "k"] {
+                let up = module(|c| {
+                    c.ssh = ssh;
+                    c.auth_key = key.into();
+                })
+                .up_command()
+                .converge;
+                for pref in ["true", "false"] {
+                    let Some((ok, _, log)) = ts_run(&up, &[("RUNSSH", pref)]) else {
+                        return;
+                    };
+                    assert!(ok, "ssh={ssh} key={key:?} pref={pref}");
+                    assert!(log.starts_with("up "), "{log}");
+                    assert!(log.contains(&format!(" --ssh={pref}")), "{log}");
+                    assert_eq!(log.matches("--ssh").count(), 1, "{log}");
+                    assert!(!log.contains("set"), "{log}");
+                }
+                // An unreadable pref fails the run; it is never read as "off".
+                let (ok, _, log) = ts_run(&up, &[("TS_PREFS_FAIL", "1")]).unwrap();
+                assert!(!ok);
+                assert!(log.is_empty(), "up ran without the pref: {log}");
+            }
+        }
+    }
+
+    #[test]
+    fn tailscale_ssh_off_by_default_leaves_the_pref_alone() {
+        let decl = module(|_| {}).declaration();
+        let apply = decl.render_apply();
+        assert!(!apply.contains("tailscale set --ssh"), "{apply}");
+        assert!(!apply.contains("enable Tailscale SSH"), "{apply}");
+        // Never switched off either: that would lock out a host without sshd.
+        assert!(!decl.render_rollback().contains("--ssh"));
+    }
+
+    #[test]
+    fn tailscale_ssh_is_enabled_and_detected_from_prefs() {
+        let cmd = module(|c| c.ssh = true).ssh_command();
+        let Some((on, _, _)) = ts_run(&cmd.detect, &[("RUNSSH", "true")]) else {
+            return;
+        };
+        assert!(on);
+        let (on, _, _) = ts_run(&cmd.detect, &[("RUNSSH", "false")]).unwrap();
+        assert!(!on);
+        let (ok, _, log) = ts_run(&cmd.converge, &[]).unwrap();
+        assert!(ok);
+        assert_eq!(log, "set --ssh\n");
+        assert!(module(|c| c.ssh = true)
+            .declaration()
+            .render_probe()
+            .contains(r#"grep -E '"RunSSH": *true'"#));
+    }
+
+    #[test]
+    fn tailscale_ssh_never_accepts_the_lose_ssh_risk_itself() {
+        // tailscale's refusal over a tailnet session is the lockout guard; it
+        // must surface as FAILED with the manual step, not be overridden.
+        let cmd = module(|c| c.ssh = true).ssh_command();
+        assert_eq!(cmd.converge.matches("--accept-risk").count(), 1);
+        let Some((ok, out, log)) = ts_run(&cmd.converge, &[("TS_FAIL", "1")]) else {
+            return;
+        };
+        assert!(!ok, "a refused set must fail the apply");
+        assert_eq!(log, "set --ssh\n", "no retry with --accept-risk: {log}");
+        assert!(
+            out.starts_with(&format!(
+                "{MARK_FAILED} tailscale: tailscale set --ssh failed"
+            )),
+            "{out}"
+        );
+        assert!(out.contains("ACL has an ssh rule for you"), "{out}");
+        assert!(
+            out.contains("sudo tailscale set --ssh --accept-risk=lose-ssh"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tailscale_ssh_waits_for_the_tailnet_only_cutover() {
+        // The cutover proves reachability through an sshd session over the
+        // tailnet, which Tailscale SSH would take over: so ssh waits for it.
+        let converge = module_on_port(2222, |c| {
+            c.ssh = true;
+            c.tailnet_only_ssh = true;
+        })
+        .ssh_command()
+        .converge;
+        let scoped = "ufw allow in on tailscale0 to any port 2222 proto tcp\\n";
+        let world_allow = "ufw allow 2222/tcp\\n";
+        for pending in [
+            WORLD.to_string(),
+            format!("{scoped}{WORLD}"),
+            format!("{scoped}{world_allow}"),
+            String::new(),
+        ] {
+            let Some((ok, out, log)) = ts_run(&converge, &[("UFW_RULES", &pending)]) else {
+                return;
+            };
+            assert!(ok);
+            assert!(log.is_empty(), "set before the cutover ({pending}): {log}");
+            assert!(
+                out.contains("waits for the tailnet-only SSH cutover"),
+                "{out}"
+            );
+        }
+        // Done: another port's world rule does not count (`-w`, not substring).
+        let other = format!("{scoped}ufw allow 22/tcp\\n");
+        let (ok, _, log) = ts_run(&converge, &[("UFW_RULES", &other)]).unwrap();
+        assert!(ok);
+        assert_eq!(log, "set --ssh\n");
+        // Without tailnet_only_ssh there is nothing to wait for.
+        let plain = module(|c| c.ssh = true).ssh_command().converge;
+        let (_, _, log) = ts_run(&plain, &[("UFW_RULES", WORLD)]).unwrap();
+        assert_eq!(log, "set --ssh\n");
+    }
+
+    #[test]
+    fn tailscale_ssh_is_declared_after_the_cutover_and_parses() {
+        let apply = module(|c| {
+            c.ssh = true;
+            c.tailnet_only_ssh = true;
+        })
+        .declaration()
+        .render_apply();
+        let cutover = apply.find("restrict ssh on port").expect("cutover");
+        let ssh = apply.find("enable Tailscale SSH").expect("ssh");
+        assert!(cutover < ssh, "{apply}");
+        let parsed = std::process::Command::new("bash")
+            .args(["-n", "-c", &apply])
+            .status();
+        if let Ok(status) = parsed {
+            assert!(status.success(), "{apply}");
         }
     }
 }

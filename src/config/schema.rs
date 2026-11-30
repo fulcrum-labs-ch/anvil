@@ -976,6 +976,8 @@ pub struct TailscaleSection {
     #[serde(default)]
     pub tailnet_only_ssh: bool,
     #[serde(default)]
+    pub ssh: bool,
+    #[serde(default)]
     pub order_override: OrderOverride,
 }
 
