@@ -37,8 +37,8 @@ Commands it runs on the host:
 
 1. Install from the pinned `pkgs.tailscale.com` apt repo, `signed-by=` keyring (`tailscale.rs:81-97`). Good: no `curl | sh`.
 2. `tailscale up …`. Detect is `tailscale status` **plus** a `tailscale debug prefs` grep for the configured `ControlURL` (`tailscale.rs:143-149`). This catches a node joined to the wrong server. The converge first reads `tailscale debug prefs` and passes the node's current `--ssh=<value>`, so `up` never changes Tailscale SSH; an unreadable prefs fails the run instead of reading as "off" (`tailscale.rs:130-134`, `:152-158`).
-3. (opt-in) `tailnet_only_ssh`: only when an established SSH session arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`), add `ufw allow in on tailscale0 … port N` and delete the world `allow`/`limit` rules. Otherwise say why and change nothing (`tailscale.rs:216-228`).
-4. (opt-in) `ssh`: `tailscale set --ssh`, detect `"RunSSH": true` in `tailscale debug prefs` (`tailscale.rs:35-36`, `:251-277`). Declared last; with `tailnet_only_ssh` on it waits until the cutover is done, since the cutover's proof is an sshd session that Tailscale SSH would take over. No `--accept-risk=lose-ssh`: if anvil's own session comes over the tailnet, tailscale refuses and the run reports `FAILED:` with the manual step. anvil never turns it off (`ssh = false` leaves the pref alone; rollback does not undo commands).
+3. (opt-in) `tailnet_only_ssh`: only when an established TCP connection to the configured SSH port arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`; the peer is not authenticated), add `ufw allow in on tailscale0 … port N` and delete the world `allow`/`limit` rules. Otherwise say why and change nothing (`tailscale.rs:216-228`).
+4. (opt-in) `ssh`: `tailscale set --ssh`, detect `"RunSSH": true` in `tailscale debug prefs` (`tailscale.rs:35-36`, `:251-277`). Declared last; with `tailnet_only_ssh` on it waits until the cutover is done, since the cutover's proof is a TCP connection to sshd's port over the tailnet, which Tailscale SSH would take over. No `--accept-risk=lose-ssh`: if anvil's own session comes over the tailnet, tailscale refuses and the run reports `FAILED:` with the manual step. anvil never turns it off (`ssh = false` leaves the pref alone; rollback does not undo commands).
 
 ### Gaps and risks
 
@@ -473,7 +473,7 @@ Acceptance: all of 3–7 pass on the test box; 8–11 recorded (pass or document
 
 | # | Title | Size |
 |---|---|---|
-| T1 | tailscale: gate tailnet-only SSH on a verified tailnet session, not `tailscale ip -4` — **shipped** | M |
+| T1 | tailscale: gate tailnet-only SSH on a TCP connection to the SSH port arriving over the tailnet, not `tailscale ip -4` — **shipped** | M |
 | T2 | tailscale: rollback script (re-open SSH port, optional logout) | S |
 | T3 | tailscale: `auth_key` out of argv (file-based) — only after verifying the flag | S |
 | T4 | tailscale: fail when `tailnet_only_ssh` set without a firewall module | S |
