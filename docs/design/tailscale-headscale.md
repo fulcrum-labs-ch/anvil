@@ -42,14 +42,14 @@ Commands it runs on the host:
 
 ### Gaps and risks
 
-As found by the study (line references are to the code at that time). Since fixed: 1 (the gate is now an SSH session arriving on a tailnet IP, `tailscale.rs:194-202`) and 2 (`rollback_script` re-opens SSH, `tailscale.rs:38-61`, `:315-317`).
+As found by the study (line references are to the code at that time). Since fixed: 1 (the gate is now a TCP connection to the SSH port arriving on a tailnet IP, `tailscale.rs:194-202`) and 2 (`rollback_script` re-opens SSH, `tailscale.rs:38-61`, `:315-317`).
 
-1. **(Fixed: the gate is now a tailnet SSH session.) "Up" was not "reachable".** The study found the gate was `tailscale ip -4` non-empty, which is true as soon as the node has joined, even if:
+1. **(Fixed: the gate is now a TCP connection to the SSH port over the tailnet.) "Up" was not "reachable".** The study found the gate was `tailscale ip -4` non-empty, which is true as soon as the node has joined, even if:
    - the operator's laptop is not on the tailnet,
    - an ACL denies the operator,
    - the coordination server is unreachable from the operator.
 
-   The world rule is now deleted only when an established SSH session on the configured port arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`, `tailscale.rs:194-202`); a tailnet IP alone changes nothing. The remaining risk comes after cutover: if the operator later cannot reach the tailnet, new public SSH logins cannot reach the node. Established sessions survive (ufw's conntrack accept), but the next login does not.
+   The world rule is now deleted only when an established TCP connection to the configured SSH port arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`, `tailscale.rs:194-202`). The check does not authenticate the peer, so a connection that never logs in also triggers it. A tailnet IP alone changes nothing. The remaining risk comes after cutover: if the operator later cannot reach the tailnet, new public SSH logins cannot reach the node. Established sessions survive (ufw's conntrack accept), but the next login does not.
 2. **No rollback for tailscale.** The declaration has no `rollback_script` (`tailscale.rs:155-165`). `rollback --only tailscale` does nothing. A full rollback re-opens SSH only because firewall's rollback re-allows the restored `sshd -T` port. That is a side effect, not a design. Also `docs/03_operations.md` says commands are not undone.
 3. **Node stays joined after rollback.** Nothing logs the node out or removes it from the tailnet.
 4. **(Fixed: now `--auth-key file:…`.) `auth_key` was a one-shot secret in `tailscale up` args**, visible in process listings on the host while it runs. The value is single-quoted via `shell_escape` (good), but it is still on the command line.
@@ -473,7 +473,7 @@ Acceptance: all of 3–7 pass on the test box; 8–11 recorded (pass or document
 
 | # | Title | Size |
 |---|---|---|
-| T1 | tailscale: gate tailnet-only SSH on a verified tailnet session, not `tailscale ip -4` — **in review** | M |
+| T1 | tailscale: gate tailnet-only SSH on a verified tailnet session, not `tailscale ip -4` — **shipped** | M |
 | T2 | tailscale: rollback script (re-open SSH port, optional logout) | S |
 | T3 | tailscale: `auth_key` out of argv (file-based) — only after verifying the flag | S |
 | T4 | tailscale: fail when `tailnet_only_ssh` set without a firewall module | S |
@@ -481,7 +481,7 @@ Acceptance: all of 3–7 pass on the test box; 8–11 recorded (pass or document
 | T6 | headscale: `base_domain` as config; TLS via ACME option; document ports | M |
 | T7 | headscale: bump default version after verifying CLI and policy syntax | S |
 | T8 | headscale: Headplane warning in docs (Docker socket); keep default off | S |
-| T9 | fail2ban (and crowdsec): never ban tailnet ranges — **in review**, automatic with `[tailscale]`, no field | S |
+| T9 | fail2ban (and crowdsec): never ban tailnet ranges — **shipped**, automatic with `[tailscale]`, no field | S |
 | T10 | hetzner: `keep_public_ssh` field (default true) | S |
 | T11 | netcup: spike — verify REST API firewall endpoints from the SCP docs; no code | S |
 | T12 | netcup: opt-in module (curl+jq against the REST API, read-only probe first) | L |
