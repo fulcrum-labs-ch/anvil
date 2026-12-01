@@ -14,6 +14,14 @@ map for humans. `CLAUDE.md` only points here. Humans: see also
 - **Renaming a shipped drop-in, unit or TOML field.** Drift, rollback and users'
   configs key on them.
 - **Rewriting history or deleting data.**
+- **Any other public GitHub write**: issues, comments, labels, reviews, repo
+  settings.
+- **Adding or upgrading a dependency** (crate, action, apt repo, signing key).
+- **Editing `.github/workflows/`** — it is a security boundary.
+- **Weakening the gate**: `#[ignore]`, `allow(clippy::…)`, new mutants
+  excludes, deleting or loosening a test to make it pass.
+- **Reading, printing or committing secrets** (tokens, `HCLOUD_TOKEN`, SSH
+  keys, `.env` files).
 
 When the task is unclear, stop and ask.
 
@@ -35,19 +43,23 @@ When the task is unclear, stop and ask.
 
 ## Layers
 
+`A ─► B` means A imports B (production code, tests excluded):
+
 ```text
-cli.rs ─────────────► config/ ─► (schema, load, validation)
-  │                     │
-  ├─► order.rs ◄────────┘          safety edges are hard edges
-  ├─► modules/<id>.rs ─► engine.rs ─► escape.rs
-  ├─► plugin.rs ─────► engine.rs
-  ├─► diff.rs, report.rs ─► engine.rs (typed results)
-  └─► ssh.rs | local.rs           transport: thin, no logic
+cli.rs ─► config/, order.rs, modules/, plugin.rs, engine.rs, diff.rs, report.rs, ssh.rs, local.rs
+config/ ─► modules/ (defaults, validation, registry), plugin.rs
+order.rs ─► config/                  safety edges are hard edges
+modules/ ─► engine.rs, escape.rs, config/ (mod.rs also ─► order.rs, plugin.rs)
+plugin.rs ─► engine.rs, escape.rs, config/
+diff.rs ─► engine.rs, escape.rs      report.rs ─► config/
+engine.rs ─► escape.rs
+ssh.rs ─► config/   local.rs ─► engine.rs, ssh.rs   transport: thin, no logic
 ```
 
-- Modules depend on `engine` and their own config section only — never on
-  `cli`, `ssh`, `local` or another module (shared runner helpers live in
-  `modules/runner_common.rs`).
+- Modules never import `cli`, `ssh` or `local`. A module may use another
+  module's `pub` items (e.g. `ssh_crypto` uses `sshd::RELOAD`); put helpers
+  shared by several modules in `modules/mod.rs` or `modules/runner_common.rs`
+  rather than copying them.
 - Only `ssh.rs` and `local.rs` spawn processes against a host.
 - External integrations (`hcloud`, runner APIs, apt repos) live in the module
   that needs them, never in the engine.
