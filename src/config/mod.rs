@@ -724,12 +724,14 @@ impl Config {
                 .map(|a| a.port());
             // Headscale's own TLS listener must not share a front door's port.
             let own_tls = h.tls_cert_path.is_some() || h.tls_letsencrypt_hostname.is_some();
-            let front = self
-                .caddy
-                .as_ref()
-                .map(|c| c.https_port)
-                .or(self.tls.as_ref().map(|_| 443));
-            if own_tls && front.is_some_and(|f| port == Ok(f)) {
+            let mut taken = Vec::new();
+            if let Some(c) = &self.caddy {
+                taken.extend([c.http_port, c.https_port]);
+            }
+            if self.tls.is_some() {
+                taken.extend([80, 443]); // nginx
+            }
+            if own_tls && port.as_ref().is_ok_and(|p| taken.contains(p)) {
                 return Err(AnvilError::Validation(format!(
                     "headscale.listen_addr = {:?} serves TLS on the port [caddy] or [tls] uses: \
                      move one of them, or front headscale with that proxy instead",
@@ -4465,7 +4467,20 @@ mod tests {
         };
         let err = pair("0.0.0.0:443").expect_err("shares 443").to_string();
         assert!(err.contains("headscale.listen_addr"), "{err}");
+        pair("0.0.0.0:80").expect_err("shares Caddy's HTTP port");
         pair("0.0.0.0:8443").expect("own port");
+        // [tls] (nginx 80/443) counts even beside a Caddy on other ports.
+        let both = |listen: &str| {
+            host_plus(&format!(
+                "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = {listen:?}\n\
+                 tls_cert_path = \"/c\"\ntls_key_path = \"/k\"\n[tls]\ndomains = [\"a.example.com\"]\n\
+                 [caddy]\nhttp_port = 8080\nhttps_port = 8443\n{site}"
+            ))
+            .validate()
+        };
+        let err = both("0.0.0.0:443").expect_err("nginx owns 443").to_string();
+        assert!(err.contains("headscale.listen_addr"), "{err}");
+        both("0.0.0.0:9443").expect("free port");
         for (bad, needle) in [
             ("tls_cert_path = \"/c\"\n", "headscale.tls_key_path"),
             ("tls_key_path = \"/k\"\n", "headscale.tls_cert_path"),
