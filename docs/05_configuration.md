@@ -545,7 +545,7 @@ needs `tailscale`). Recovery from a mistake is the SCP console.
 | `base_domain` | `"headscale.internal"` — MagicDNS suffix (`<node>.<base_domain>`); must not contain the `server_url` host |
 | `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them |
 | `tls_letsencrypt_hostname` | – : headscale gets a Let's Encrypt certificate for this name itself; must be the `server_url` host; not with `tls_cert_path` |
-| `tls_letsencrypt_challenge_type` | `"HTTP-01"` (headscale answers on port 80) or `"TLS-ALPN-01"` (on `listen_addr`, which must then end in `:443`) |
+| `tls_letsencrypt_challenge_type` | `"HTTP-01"` (headscale binds port 80; refused next to `[tls]` or a `[caddy]` on 80) or `"TLS-ALPN-01"` (on `listen_addr`, which must then use port 443) |
 | `acl_policy` / `acl_policy_path` | – (inline HuJSON, or a file to install); headscale's policy v2 syntax: users as `name@`, `*` means tailnet addresses |
 | `auth_keys` | `[]` — `{ name, reusable = false, expiration = "24h", tags = [], ephemeral = false }`; see below |
 | `headplane` | `false` (web UI) |
@@ -589,7 +589,10 @@ your own certificate (`tls_cert_path`/`tls_key_path`) or a Let's Encrypt one
 
 Upgrading `version`: headscale migrates its database one minor release at a
 time (0.27 → 0.28 → 0.29), so apply the latest patch of each minor in
-between; the install fails rather than skip one while a database exists.
+between; the install fails rather than skip one while a database exists,
+or when it cannot read the installed or target version. It trusts the
+installed package's version as the database's: after a failed upgrade, make
+sure headscale ran on the new version before stepping to the next.
 
 ### `[tailscale]`
 

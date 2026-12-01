@@ -416,8 +416,10 @@ impl HeadscaleModule {
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
         // pipe early and trips `pipefail` via SIGPIPE on the producer.
         let detect = format!("headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1");
-        // The minor-skip guard knows only 0.x (no 1.x exists to know its
-        // rule); an unparseable old or new version skips it, never blocks.
+        // The minor-skip guard knows only 0.x; with a database present, an
+        // installed or target version it cannot parse fails closed.
+        // shortcut: trusts the installed package as the schema's version (no
+        // sqlite3 on hosts to read headscale's migrations table).
         let converge = format!(
             "__hs_ver={ver}\n\
              __hs_arch=$(dpkg --print-architecture)\n\
@@ -426,8 +428,13 @@ impl HeadscaleModule {
              \x20 arm64) __hs_sha={arm64} ;;\n\
              \x20 *) printf '{MARK_FAILED} headscale: unsupported architecture %s (release .debs exist for amd64 and arm64 only)\\n' \"$__hs_arch\"; exit 1 ;;\n\
              esac\n\
-             __hs_old=$({{ headscale version 2>/dev/null || true; }} | sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
+             __hs_cur=$(headscale version 2>/dev/null || true)\n\
+             __hs_old=$(printf '%s\\n' \"$__hs_cur\" | sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
              __hs_new=$(printf '%s\\n' \"$__hs_ver\" | sed -n 's/^0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
+             if [ -n \"$__hs_cur\" ] && [ -e {db} ] && {{ [ -z \"$__hs_old\" ] || [ -z \"$__hs_new\" ]; }}; then\n\
+             \x20 printf '{MARK_FAILED} headscale: cannot tell whether %s can migrate the database of the installed headscale (%s); upgrade it by hand\\n' \"$__hs_ver\" \"$(printf '%s\\n' \"$__hs_cur\" | sed -n 1p)\"\n\
+             \x20 exit 1\n\
+             fi\n\
              if [ -n \"$__hs_old\" ] && [ -n \"$__hs_new\" ] && [ -e {db} ] && [ \"$__hs_new\" -gt $((__hs_old + 1)) ]; then\n\
              \x20 printf '{MARK_FAILED} headscale 0.%s -> %s skips a minor release: its database migrates one minor at a time; apply the latest patch of each minor in between first (version + sha256 pins)\\n' \"$__hs_old\" \"$__hs_ver\"\n\
              \x20 exit 1\n\
@@ -495,7 +502,7 @@ impl HeadscaleModule {
         let mut r = String::new();
         // Changed flags: scan the paths this apply created or modified so a
         // service is restarted only when a file it consumes changed.
-        r.push_str("__hs_changed=0\n__hp_changed=0\n");
+        r.push_str("__hs_changed=0\n__hp_changed=0\n__hs_fail=0\n");
         r.push_str(&format!(
             "for __p in \"${{__creates[@]:-}}\" \"${{__reverts[@]:-}}\"; do\n\
              \x20 case \"$__p\" in\n\
@@ -507,7 +514,7 @@ impl HeadscaleModule {
         r.push_str("systemctl daemon-reload\n");
         r.push_str("systemctl enable headscale >/dev/null 2>&1 || true\n");
         r.push_str(
-            "if [ \"$__hs_changed\" = 1 ]; then\n\
+            "if [ \"$__hs_changed\" = 1 ] || [ \"${__hs_rollback:-0}\" = 1 ]; then\n\
              \x20 systemctl restart headscale\n\
              elif ! systemctl is-active --quiet headscale; then\n\
              \x20 systemctl start headscale\n\
@@ -532,6 +539,9 @@ impl HeadscaleModule {
                  fi",
             );
         }
+        // A key that could not be issued fails the reload, so the guard
+        // reverts this run's files instead of the apply exiting mid-way.
+        r.push_str("\n[ \"$__hs_fail\" = 0 ]");
         // Trim any trailing newline for a tidy script.
         while r.ends_with('\n') {
             r.pop();
@@ -565,7 +575,7 @@ fn user_id(name: &str) -> String {
 fn provision_key(k: &AuthKeySpec, by_name: bool) -> String {
     let name = shell_escape(&k.name);
     let marker = shell_escape(&key_path(&k.name));
-    let (ensure, user, check) = if by_name {
+    let (ensure, user, check, end) = if by_name {
         (
             format!(
                 "{HS} users list 2>/dev/null | awk -F'|' -v n={name} \
@@ -574,15 +584,18 @@ fn provision_key(k: &AuthKeySpec, by_name: bool) -> String {
             ),
             name.clone(),
             String::new(),
+            "",
         )
     } else {
         let uid = user_id(&name);
         (
             format!("{uid}\nif [ -z \"$__hs_uid\" ]; then\n\x20 {HS} users create {name}\n\x20 {uid}\nfi\n"),
             "\"$__hs_uid\"".to_string(),
+            // No `exit`: the reload fails at its end, so the guard reverts.
             format!(
-                "\x20 if [ -z \"$__hs_uid\" ]; then printf '{MARK_FAILED} headscale user %s: no id\\n' {name}; exit 1; fi\n"
+                "\x20 if [ -z \"$__hs_uid\" ]; then printf '{MARK_FAILED} headscale user %s: no id\\n' {name}; __hs_fail=1; else\n"
             ),
+            "\x20 fi\n",
         )
     };
     // Into a temp file first: a failed create never leaves a marker that
@@ -594,6 +607,7 @@ fn provision_key(k: &AuthKeySpec, by_name: bool) -> String {
          \x20 {HS} preauthkeys create --user {user} {args} > {marker}.tmp\n\
          \x20 mv -f {marker}.tmp {marker}\n\
          \x20 printf '%s\\n' {spec} > {spec_path}\n\
+         {end}\
          fi\n",
         fresh = key_fresh(k),
         args = key_args(k),
@@ -728,9 +742,13 @@ impl Module for HeadscaleModule {
                 "headplane.service",
             ));
         }
+        // Rollback has no change registers: restart headscale on the
+        // restored files instead of leaving the old config served.
+        let mut first =
+            "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\n".to_string();
         if self.podman() {
             // Stop while the Quadlet exists (ExecStop removes the container).
-            decl = decl.rollback_first(format!(
+            first.push_str(&format!(
                 "\n# rollback (before files): stop headplane\n\
                  if [ ! -f {q}{BACKUP_SUFFIX} ] && __anvil_created {q} && systemctl is-active --quiet headplane 2>/dev/null; then\n\
                  \x20 systemctl stop headplane >/dev/null 2>&1 || true\n\
@@ -739,6 +757,7 @@ impl Module for HeadscaleModule {
                 q = HEADPLANE_QUADLET_PATH,
             ));
         }
+        decl = decl.rollback_first(first);
         let guard = ReloadGuard {
             describe: "headscale service".into(),
             validate,
@@ -1097,7 +1116,7 @@ mod tests {
                  printf '[{{\"id\":%s,\"name\":\"%s\",\"created_at\":{{\"seconds\":1}}}}]\\n' \"${{e#*=}}\" \"$4\"; return; fi; done; echo '[]' ;;\n\
                  'users create') echo CREATED; __db=\"$__db $3=9\" ;;\n\
                  'preauthkeys create') echo \"key-of-$4\" ;;\n\
-                 esac; }}\n{block}\n",
+                 esac; }}\n__hs_fail=0\n{block}\necho FAIL=$__hs_fail\n",
                 users = shell_escape(users)
             );
             let out = std::process::Command::new("bash")
@@ -1111,6 +1130,10 @@ mod tests {
         assert!(!out.contains("CREATED") && k == "key-of-2\n", "{out} / {k}");
         let (out, k) = run("web-prod=1");
         assert!(out.contains("CREATED") && k == "key-of-9\n", "{out} / {k}");
+        // No ID even after create: report and flag, never exit past the guard.
+        let (out, k) = run("web=x");
+        assert!(out.contains("FAILED: headscale user web: no id"), "{out}");
+        assert!(out.contains("FAIL=1") && k.is_empty(), "{out} / {k}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1158,6 +1181,15 @@ mod tests {
             out.contains("FAILED") && !out.contains("INSTALLED"),
             "{out}"
         );
+        // Fail closed when either side cannot be read, a database present.
+        for (installed, version) in [("headscale version dev", "0.29.8"), ("v0.29.8", "1.0.0")] {
+            let out = run(installed, version, true);
+            assert!(
+                out.contains("FAILED: headscale: cannot tell") && !out.contains("INSTALLED"),
+                "{installed} -> {version}: {out}"
+            );
+        }
+        assert_eq!(run("headscale version dev", "0.29.8", false), "INSTALLED\n");
         for (installed, version, db) in [
             ("headscale version v0.28.0", "0.29.8", true),
             ("headscale version v0.29.7", "0.29.8", true),
@@ -1214,6 +1246,36 @@ mod tests {
         assert!(
             !run(&format!("{header}1  | web-prod | 2024\n2  | web | 2024\n")).contains("CREATED")
         );
+    }
+
+    #[test]
+    fn a_failed_key_fails_the_guarded_reload_and_rollback_restarts() {
+        let d = module(|c| {
+            c.auth_keys = vec![AuthKeySpec {
+                name: "ci".into(),
+                reusable: false,
+                expiration: "1h".into(),
+                tags: Vec::new(),
+                ephemeral: false,
+            }];
+        })
+        .declaration();
+        let reload = &d.reload.as_ref().unwrap().reload;
+        assert!(reload.ends_with("\n[ \"$__hs_fail\" = 0 ]"), "{reload}");
+        assert!(
+            !reload.contains("exit 1"),
+            "an exit would skip the guard's revert"
+        );
+        // Rollback has no change registers: it restarts headscale anyway.
+        let rb = d.render_rollback();
+        let flag = rb.find("__hs_rollback=1").unwrap();
+        assert!(
+            flag < rb.find("systemctl restart headscale").unwrap(),
+            "{rb}"
+        );
+        assert!(reload
+            .contains("|| [ \"${__hs_rollback:-0}\" = 1 ]; then\n  systemctl restart headscale"));
+        assert!(!d.render_apply().contains("__hs_rollback=1"));
     }
 
     #[test]

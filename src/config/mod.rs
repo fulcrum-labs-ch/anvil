@@ -718,6 +718,30 @@ impl Config {
                 )));
             }
             validate_headscale_tls(h)?;
+            if h.tls_letsencrypt_hostname.is_some() {
+                let port = h
+                    .listen_addr
+                    .parse::<std::net::SocketAddr>()
+                    .map(|a| a.port());
+                if h.tls_letsencrypt_challenge_type == "TLS-ALPN-01" && port != Ok(443) {
+                    return Err(AnvilError::Validation(format!(
+                        "headscale.tls_letsencrypt_challenge_type = \"TLS-ALPN-01\" is answered on \
+                         listen_addr, which must then use port 443 (got {:?})",
+                        h.listen_addr
+                    )));
+                }
+                // HTTP-01: headscale binds :80 itself.
+                let web =
+                    self.tls.is_some() || self.caddy.as_ref().is_some_and(|c| c.http_port == 80);
+                if h.tls_letsencrypt_challenge_type == "HTTP-01" && web {
+                    return Err(AnvilError::Validation(
+                        "headscale.tls_letsencrypt_hostname with the HTTP-01 challenge binds port 80, \
+                         which [tls] or [caddy] already uses: use TLS-ALPN-01, a cert/key pair, \
+                         or front headscale with that proxy instead"
+                            .into(),
+                    ));
+                }
+            }
             validate_semver("headscale.version", &h.version)?;
             crate::modules::headscale::validate_pins(h)?;
             if let Some(hv) = &h.headplane_version {
@@ -4380,6 +4404,29 @@ mod tests {
         cfg("tls_letsencrypt_hostname = \"HS.example.com\"\n").expect("LE for the server_url host");
         cfg("tls_letsencrypt_hostname = \"hs.example.com\"\ntls_letsencrypt_challenge_type = \"TLS-ALPN-01\"\n")
             .expect("TLS-ALPN-01");
+        let err = host_plus(
+            "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:8443\"\n\
+             tls_letsencrypt_hostname = \"hs.example.com\"\ntls_letsencrypt_challenge_type = \"TLS-ALPN-01\"\n",
+        )
+        .validate()
+        .expect_err("TLS-ALPN-01 off 443")
+        .to_string();
+        assert!(err.contains("port 443"), "{err}");
+        let le =
+            "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:443\"\n\
+                  tls_letsencrypt_hostname = \"hs.example.com\"\n";
+        for (proxy, clash) in [
+            ("[caddy]\n", true),
+            ("[caddy]\nhttp_port = 8080\nhttps_port = 8443\n", false),
+        ] {
+            let site =
+                "[[caddy.site]]\ndomain = \"git.example.com\"\nupstream = \"127.0.0.1:3000\"\n";
+            let r = host_plus(&format!("{le}{proxy}{site}")).validate();
+            assert_eq!(r.is_err(), clash, "{proxy}: {r:?}");
+            if let Err(e) = r {
+                assert!(e.to_string().contains("port 80"), "{e}");
+            }
+        }
         for (bad, needle) in [
             ("tls_cert_path = \"/c\"\n", "headscale.tls_key_path"),
             ("tls_key_path = \"/k\"\n", "headscale.tls_cert_path"),
