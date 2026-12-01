@@ -2029,7 +2029,7 @@ fn validate_github_runner_mode(g: &GithubRunnerSection, engine: Engine) -> Resul
         ("podman", Engine::Docker) => {
             return Err(AnvilError::Validation(
                 "github_runner.sandbox_runtime = \"podman\" needs a Podman host ([podman] or \
-                 [containers] runtime = \"podman\"); on a Docker host drop it (default \"sysbox-runc\")"
+                 [containers] runtime = \"podman\"); on a Docker host drop it (default \"docker-rootless\")"
                     .into(),
             ))
         }
@@ -3288,6 +3288,7 @@ mod tests {
             e.contains("sandbox_runtime = \"podman\" needs a Podman host"),
             "{e}"
         );
+        assert!(e.contains("default \"docker-rootless\""), "{e}");
         // docker-rootless on a Docker host only, Docker's packages,
         // and slot users (anvil-ghr-<runner>-<n>) that fit 32 characters.
         validate_body(&rt("docker-rootless")).unwrap();

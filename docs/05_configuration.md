@@ -348,7 +348,7 @@ directory, unit and compose project name.
 
 | Field (`[containers]`) | Default |
 |---|---|
-| `runtime` | unset: `"podman"` with `[podman]`, else `"docker"`. `"podman"`: Quadlet units below instead of compose projects; not with `[docker]`, a v2 `[github_runner]`, a runner with `docker = "group"`, `forgejo.deploy = "compose"` or `headplane_docker_socket` (all need Docker; `[greptimedb]` and Headplane run as Quadlets; [matrix](modules/container-engines.md)); refused per host below Podman 4.4 (Debian 12, Ubuntu 22.04) |
+| `runtime` | unset: `"podman"` with `[podman]`, else `"docker"`. `"podman"`: Quadlet units below instead of compose projects; not with `[docker]`, a runner with `docker = "group"`, a runner sandbox that explicitly needs Docker, `forgejo.deploy = "compose"` or `headplane_docker_socket` (`[greptimedb]` and Headplane run as Quadlets; ephemeral runners with `sandbox_runtime = "podman"` run as Podman sandboxes; [matrix](modules/container-engines.md)); refused per host below Podman 4.4 (Debian 12, Ubuntu 22.04) |
 
 | Field (`[containers.quadlet.<name>]`, `runtime = "podman"`) | Default |
 |---|---|
@@ -387,7 +387,7 @@ jwt_secret = "${FORGEJO_JWT_SECRET}"
 | `domain` | **required** — public hostname; `ROOT_URL = https://<domain>/`. In `tls.domains` → nginx snippet written |
 | `version` | `"15.0.11"` (LTS). Any release works: its `.asc` is verified against Forgejo's pinned signing key. Optional `sha256_amd64`/`sha256_arm64` add a checksum check (built in for 15.0.11) |
 | `deploy` | `"native"` (binary + systemd), `"compose"` (rootless image under Docker Compose; needs `[docker]` or a v2 `[github_runner]`) or `"quadlet"` (the same image as a Podman Quadlet; needs a Podman host). Same `app.ini`, secrets and `/var/lib/forgejo`; switching restarts in the other mode |
-| `image_digest` | compose only: `"sha256:<hex>"` of `<version>-rootless`; built in for 15.0.11, required for another `version` |
+| `image_digest` | compose/quadlet: `"sha256:<hex>"` of `<version>-rootless`; built in for 15.0.11, required for another `version` |
 | `http_port` | `3000`, always on `127.0.0.1` |
 | `ssh_port` | `2222` (Forgejo's built-in SSH server; `0` = off; ≥ 1024) |
 | `listen` | `"public"` (open `ssh_port` in `[firewall]` yourself) or `"tailnet"` (anvil adds `ufw allow in on tailscale0`; needs `[tailscale]`) |
@@ -649,7 +649,7 @@ their own caps stay, per runner, inside it.
 | `cpu_quota` | unset — `CPUQuota=` for all CI work together: `"800%"` = 8 cores |
 | `memory_max` | unset — `MemoryMax=`: `"20G"` (K/M/G/T suffix) or `"60%"` of RAM |
 | `tasks_max` | unset (systemd's default) — `TasksMax=`, processes and threads in all of CI |
-| `cpu_weight` | `50` — `CPUWeight=` (1–10000); below the default 100, so system services such as sshd win under contention. Docker-rootless CI sandboxes run outside the slice (under their slot users), so the caps above don't bound them; their slot users' slices get this weight instead |
+| `cpu_weight` | `50` — `CPUWeight=` (1–10000); below the default 100, so system services such as sshd win against units in `ci.slice`. Docker-rootless CI sandboxes run outside that slice under their slot users, so the caps above don't bound them. Their slot users' slices get this weight instead, balancing users within `user.slice`, not against sshd |
 
 `docker = "group"` job containers run under dockerd's cgroup and are **not**
 capped by the slice; anvil warns when both are set. `docker = "rootless"`
@@ -741,7 +741,7 @@ directory, unit and GitHub runner name — don't rename once applied):
 | Field | Default |
 |---|---|
 | `url` | `""` = `https://<forgejo.domain>/` of `[forgejo]` in the same config; otherwise required, `https://` |
-| `mode` | `"persistent"` — one daemon on the host; `"ephemeral"` runs each job in a fresh sysbox sandbox with a runner registered for that job ([guide](modules/forgejo-runner.md#a-sandbox-per-job-mode--ephemeral)) |
+| `mode` | `"persistent"` — one daemon on the host; `"ephemeral"` runs each job in a fresh rootless-Docker or sysbox sandbox with a runner registered for that job ([guide](modules/forgejo-runner.md#a-sandbox-per-job-mode--ephemeral)) |
 | `api_token` | ephemeral only, required — Forgejo API token that registers the per-job runners, use `"${FORGEJO_API_TOKEN:-}"`; apply fails while empty |
 | `owner` | ephemeral only — `"<org>"` or `"<owner>/<repo>"` the runners serve; omitted = instance-wide (site-admin token) |
 | `sandbox_cpus` / `sandbox_memory` / `sandbox_pids` / `sandbox_disk` | ephemeral only — per sandbox: `"2"`, `"4g"`, `2048`, `"40G"` (as `[github_runner]`) |

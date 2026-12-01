@@ -103,6 +103,12 @@ fn parse_triggers(lines: &[&str]) -> Vec<String> {
     triggers
 }
 
+/// Whether a line starts like a plain or quoted block-map key, not a flow
+/// collection, alias, tag or list item.
+fn block_key(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphanumeric() || "_\"'".contains(c))
+}
+
 /// Split `key: value`, dropping quotes around a key like `"on"`.
 fn split_key(line: &str) -> Option<(&str, &str)> {
     let (key, rest) = line.trim_start().split_once(':')?;
@@ -122,6 +128,8 @@ fn trigger_name(text: &str) -> Option<String> {
 
 struct Job<'a> {
     name: String,
+    /// Text after the job key's `:`; non-empty means a form we cannot read.
+    inline: &'a str,
     /// `(indent, text)` for every line under the job key.
     props: Vec<(usize, &'a str)>,
 }
@@ -138,19 +146,33 @@ fn parse_jobs<'a>(lines: &[&'a str]) -> Vec<Job<'a>> {
         }
         let indent = indent_of(line);
         if !in_jobs {
-            in_jobs = indent == 0 && split_key(line).is_some_and(|(key, _)| key == "jobs");
+            if let Some(("jobs", rest)) = split_key(line).filter(|_| indent == 0) {
+                in_jobs = true;
+                // A flow-map `jobs:` hides every job; judge it as one.
+                if !rest.is_empty() {
+                    jobs.push(Job {
+                        name: "jobs".to_string(),
+                        inline: rest,
+                        props: Vec::new(),
+                    });
+                }
+            }
             continue;
         }
         if indent == 0 {
             break;
         }
         if indent == *job_indent.get_or_insert(indent) {
-            if let Some((name, _)) = split_key(text) {
-                jobs.push(Job {
-                    name: name.to_string(),
-                    props: Vec::new(),
-                });
-            }
+            // A line that is not a plain `key:` (e.g. a flow map opening on
+            // its own line) is kept as an unreadable job, never dropped.
+            let (name, inline) = split_key(text)
+                .filter(|_| block_key(text))
+                .unwrap_or((text, text));
+            jobs.push(Job {
+                name: name.to_string(),
+                inline,
+                props: Vec::new(),
+            });
         } else if let Some(job) = jobs.last_mut() {
             job.props.push((indent, text));
         }
@@ -162,6 +184,13 @@ impl Job<'_> {
     /// G-03: allow-list — only a GitHub-hosted target, exact fork routing, or
     /// a job-level fork exclusion is safe under a PR-capable trigger.
     fn unrouted_self_hosted(&self) -> Option<String> {
+        // Fail closed: a flow-map, alias or empty job has no lines to judge.
+        if !self.inline.is_empty() || !self.props.first().is_some_and(|(_, t)| block_key(t)) {
+            return Some(format!(
+                "G-03 job '{}': cannot read it; write the job as a block map",
+                self.name
+            ));
+        }
         // Job properties share one indentation; anything deeper (e.g. `env:`
         // children) is not the job's own `runs-on`.
         let prop_indent = self.props.first()?.0;
@@ -563,6 +592,31 @@ fn strips_trailing_comments_before_matching() {
     let violations = check_workflow(commented_on);
     assert_eq!(violations.len(), 1, "{violations:?}");
     assert!(violations[0].starts_with("G-03"), "{violations:?}");
+}
+
+#[test]
+fn rejects_jobs_the_guard_cannot_read() {
+    // A flow-map, alias or empty job has no property lines to judge, so it
+    // must fail closed rather than pass unseen.
+    let cases = [
+        "on: pull_request\njobs:\n  j: { runs-on: [self-hosted] }\n",
+        "on: pull_request\njobs:\n  j: {\n    runs-on: [self-hosted] }\n",
+        "on: pull_request\njobs:\n  j: *self_hosted\n",
+        "on: pull_request\njobs:\n  j:\n",
+        "on: pull_request\njobs: { j: { runs-on: [self-hosted] } }\n",
+        // A flow collection may also open on the line after its key.
+        "on: pull_request\njobs:\n  j:\n    {runs-on: [self-hosted]}\n",
+        "on: pull_request\njobs:\n  {\n    j: {runs-on: [self-hosted]}\n  }\n",
+    ];
+    for yaml in cases {
+        let violations = check_workflow(yaml);
+        // A multi-line flow `jobs:` may report once per unreadable line.
+        assert!(!violations.is_empty(), "{yaml:?} -> {violations:?}");
+        assert!(
+            violations.iter().all(|v| v.starts_with("G-03")),
+            "{yaml:?} -> {violations:?}"
+        );
+    }
 }
 
 #[test]

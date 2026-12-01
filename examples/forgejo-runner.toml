@@ -1,5 +1,8 @@
 # examples/forgejo-runner.toml — a Forgejo Actions runner for an external
 # Forgejo instance.
+# Start: existing admin, an external Forgejo and trusted private jobs.
+# Edit: host, URL, UUID and labels; export FORGEJO_RUNNER_TOKEN.
+# Verify: run a workflow with `runs-on: debian`, then `anvil check`.
 #
 #   anvil validate -c examples/forgejo-runner.toml
 #

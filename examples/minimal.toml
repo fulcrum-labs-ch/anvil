@@ -1,4 +1,7 @@
 # examples/minimal.toml — the smallest useful hardening run.
+# Start: existing admin with key SSH + NOPASSWD sudo.
+# Edit: host and the account in allow_users.
+# Verify: a fresh SSH login, then `anvil check`.
 #
 #   anvil validate -c examples/minimal.toml
 #   anvil apply    -c examples/minimal.toml --dry-run   # inspect the scripts first

@@ -241,9 +241,9 @@ nothing a job leaves reaches the next one. Needs `[docker] source = "vendor"`
 (`docker-ce-rootless-extras`). Switching a slot from sysbox removes its old
 sandbox (the `anvil-forgejo-sandbox` network and its ufw rule stay until a
 rollback). Each sandbox keeps its own `sandbox_*` limits; `[ci_resources]`
-can't cap their sum (they run under the slot users, not `ci.slice`), so
-its `cpu_weight` goes on the slot users' slices: CI yields to everything else
-under contention and uses idle cores otherwise.
+can't cap their sum (they run under the slot users, not `ci.slice`). Its
+`cpu_weight` goes on the slot users' slices, balancing users within
+`user.slice`; it does not give sshd or `system.slice` priority over them.
 
 ## Troubleshooting
 

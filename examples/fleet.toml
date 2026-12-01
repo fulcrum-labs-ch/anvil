@@ -1,4 +1,7 @@
-# examples/fleet.toml — one baseline applied across a fleet.
+# examples/fleet.toml — advanced: one baseline applied across a fleet.
+# Start: existing ops account with key SSH + NOPASSWD sudo on every host.
+# Edit: hosts, accounts, packages and hardening modules; canary one host first.
+# Verify: canary check, then fleet-wide `anvil check --parallel 0`.
 #
 #   anvil validate -c examples/fleet.toml
 #   anvil apply    -c examples/fleet.toml --parallel 4              # up to 4 hosts at once
