@@ -112,11 +112,38 @@ const OPENCODE: Installer = Installer {
     owned: &[".opencode/bin", ".local/bin/opencode"],
 };
 
+/// Python tail shared by the JSON helpers: writes `c` to `p` through a unique
+/// 0600 temp file in the same directory, keeping an existing file's mode and
+/// writing through a symlink.
+macro_rules! write_json_py {
+    () => {
+        r#"import tempfile
+p = os.path.realpath(p)  # a symlinked file (e.g. dotfiles) stays linked
+d = os.path.dirname(p)
+os.makedirs(d, exist_ok=True)
+fd, t = tempfile.mkstemp(dir=d)
+try:
+    with os.fdopen(fd, "w") as f:
+        try:
+            os.fchmod(f.fileno(), os.stat(p).st_mode & 0o7777)
+        except FileNotFoundError:
+            pass
+        json.dump(c, f, indent=2)
+        f.write("\n")
+    os.replace(t, p)
+except BaseException:
+    os.unlink(t)
+    raise
+"#
+    };
+}
+
 /// Sets `mcp.<argv[2]>` in the OpenCode config `argv[1]` to a local server
 /// running the JSON array `argv[3]`; other keys stay. OpenCode v2 reads
 /// `mcp.<name>`, not the `mcp.servers.<name>` its `mcp add` writes, so a stale
 /// entry there is dropped. Invalid JSON (e.g. comments) fails, untouched.
-const OPENCODE_MCP_PY: &str = r#"import json, os, sys
+const OPENCODE_MCP_PY: &str = concat!(
+    r#"import json, os, sys
 p, name, cmd = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 try:
     with open(p) as f:
@@ -132,11 +159,30 @@ if isinstance(old, dict):
 e = mcp.get(name) if isinstance(mcp.get(name), dict) else {}
 e.update(type="local", command=cmd, enabled=True)
 mcp[name] = e
-os.makedirs(os.path.dirname(p), exist_ok=True)
-with open(p + ".tmp", "w") as f:
-    json.dump(c, f, indent=2)
-    f.write("\n")
-os.replace(p + ".tmp", p)
+"#,
+    write_json_py!()
+);
+
+/// Sets `env.<argv[2]>` to `argv[3]` in the Claude Code settings `argv[1]`;
+/// other keys stay (Claude itself writes this file). Invalid JSON fails, untouched.
+const CLAUDE_ENV_PY: &str = concat!(
+    r#"import json, os, sys
+p, k, v = sys.argv[1:4]
+try:
+    with open(p) as f:
+        c = json.load(f)
+except FileNotFoundError:
+    c = {}
+c.setdefault("env", {})[k] = v
+"#,
+    write_json_py!()
+);
+
+/// Exits 0 when `env.<argv[2]>` in the Claude Code settings `argv[1]` is `argv[3]`.
+const CLAUDE_ENV_CHECK_PY: &str = r#"import json, sys
+p, k, v = sys.argv[1:4]
+with open(p) as f:
+    sys.exit(json.load(f).get("env", {}).get(k) != v)
 "#;
 
 /// Relative to the agent's home.
@@ -436,8 +482,8 @@ impl CodingAgentsModule {
             // Bumped when an item's install changes, so hosts re-run it.
             "format": 2,
             "setup": c.setup,
-        })
-        .to_string();
+        });
+        let spec = spec.to_string();
         format!(
             "__want=$(printf '%s\\n' {} | sha256sum | cut -d' ' -f1)",
             shell_escape(&spec)
@@ -450,6 +496,38 @@ impl CodingAgentsModule {
         format!(
             "runuser -u {u} -- env -i HOME=\"$__home\" USER={u} LOGNAME={u} SHELL=/bin/bash \
              PATH=\"$__home/.local/bin:$__home/.opencode/bin:/usr/local/bin:/usr/bin:/bin\" LANG=C.UTF-8 GIT_TERMINAL_PROMPT=0 {cmd}"
+        )
+    }
+
+    /// Code Mode in the agent's Claude settings `env`, outside the marker so a
+    /// toggle never re-runs the installers. Settings, not profile.d: Orca
+    /// starts claude from a non-login `bash --rcfile`.
+    fn code_mode(&self, on: bool) -> ManagedCommand {
+        let u = self.user();
+        let args = format!(
+            "\"$__home/.claude/settings.json\" CLAUDE_CODE_EXPERIMENTAL_CODE_MODE {}",
+            if on { 1 } else { 0 }
+        );
+        let py = |code: &str| self.as_agent(&format!("python3 -c {} {args}", shell_escape(code)));
+        ManagedCommand::new(
+            format!(
+                "Claude Code Mode {} for {}",
+                if on { "on" } else { "off" },
+                self.cfg.user
+            ),
+            format!(
+                "{{ __home=$(getent passwd {u} | cut -d: -f6); [ -n \"$__home\" ] && {} 2>/dev/null; }}",
+                py(CLAUDE_ENV_CHECK_PY)
+            ),
+            // Not fatal: under `set -e` a bad settings file would skip the
+            // module's files and reload, which render after every command.
+            format!(
+                "[ -n \"$__home\" ]\n\
+                 if ! {}; then\n\
+                 \x20 printf '{MARK_FAILED} coding_agents: Code Mode not set; %s/.claude/settings.json is left as is (invalid JSON?)\\n' \"$__home\"\n\
+                 fi",
+                py(CLAUDE_ENV_PY)
+            ),
         )
     }
 
@@ -994,6 +1072,10 @@ impl Module for CodingAgentsModule {
             // the reload starts the new one (one server, one port).
             reload.push(self.orca_migrate_legacy());
             reload.push(self.user_unit_reload(ORCA_UNIT_PATH, ORCA_UNIT, "__orca_new"));
+        }
+        // Last command, so a failed earlier command leaves the setting untouched.
+        if let Some(on) = self.cfg.claude_code_mode {
+            decl = decl.command(self.code_mode(on));
         }
         if !rollback_first.is_empty() {
             decl = decl.rollback_first(rollback_first.concat());
@@ -1821,5 +1903,166 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         assert_ne!(h(""), h("skills = [{ source = \"o/r\" }]"));
         // Both agents update themselves: no version reaches the marker.
         assert_eq!(h(""), h("opencode = \"2.3.0\"\nclaude_code = \"latest\""));
+        // Code Mode has its own command: a toggle never re-runs the installers.
+        assert_eq!(h(""), h("claude_code_mode = true"));
+    }
+
+    #[test]
+    fn claude_code_mode_is_its_own_command_only_when_configured() {
+        let cmd = |t: &str| {
+            module(t)
+                .declaration()
+                .commands
+                .into_iter()
+                .find(|c| c.describe.starts_with("Claude Code Mode"))
+        };
+        assert!(cmd("").is_none());
+        let last = module(&format!("{WIDE}claude_code_mode = true\n{ORCA}"))
+            .declaration()
+            .commands
+            .pop()
+            .unwrap();
+        assert!(last.describe.starts_with("Claude Code Mode"));
+        for (t, v) in [("true", 1), ("false", 0)] {
+            let c = cmd(&format!("claude_code_mode = {t}")).unwrap();
+            let args = format!(
+                " \"$__home/.claude/settings.json\" CLAUDE_CODE_EXPERIMENTAL_CODE_MODE {v}"
+            );
+            assert!(c
+                .detect
+                .contains(&format!("{}{args}", shell_escape(CLAUDE_ENV_CHECK_PY))));
+            assert!(c
+                .converge
+                .contains(&format!("{}{args}", shell_escape(CLAUDE_ENV_PY))));
+            assert!(c.detect.contains("runuser -u ") && c.converge.contains("runuser -u "));
+            // The starter config leaves it commented out, so `bash -n` it here.
+            let sh = format!("if {}; then :; fi\n{}", c.detect, c.converge);
+            assert!(std::process::Command::new("bash")
+                .args(["-n", "-c", &sh])
+                .status()
+                .unwrap()
+                .success());
+            assert!(!module(&format!("claude_code_mode = {t}"))
+                .agent_script()
+                .contains("CODE_MODE"));
+        }
+    }
+
+    #[test]
+    fn bad_claude_settings_fail_code_mode_without_stopping_the_script() {
+        let c = module("claude_code_mode = true")
+            .declaration()
+            .commands
+            .pop()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("anvil-cmbad-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/settings.json"), "// c\n{}").unwrap();
+        // `runuser -u <user> --` dropped: run the agent's command as us.
+        let sh = format!(
+            "set -euo pipefail\nrunuser() {{ shift 3; \"$@\"; }}\n__home={}\n{}\necho after",
+            shell_escape(dir.to_str().unwrap()),
+            c.converge
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &sh])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains(&format!("{MARK_FAILED} coding_agents: Code Mode not set")));
+        assert!(stdout.ends_with("after\n"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap(),
+            "// c\n{}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_env_is_merged_keeping_other_keys() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("anvil-clenv-{}", std::process::id()));
+        let p = dir.join(".claude/settings.json");
+        let run = |v: &str| {
+            Command::new("python3")
+                .args(["-c", CLAUDE_ENV_PY, p.to_str().unwrap(), "K", v])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(run("1"));
+        std::fs::write(&p, r#"{"model":"opus","env":{"A":"b","K":"1"}}"#).unwrap();
+        assert!(run("0"));
+        let c: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(
+            c,
+            serde_json::json!({"model": "opus", "env": {"A": "b", "K": "0"}})
+        );
+        std::fs::write(&p, "// c\n{}").unwrap();
+        assert!(!run("1"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "// c\n{}");
+        let check = |v: &str| {
+            Command::new("python3")
+                .args(["-c", CLAUDE_ENV_CHECK_PY, p.to_str().unwrap(), "K", v])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        std::fs::write(&p, r#"{"env":{"K":"0"}}"#).unwrap();
+        assert!(check("0") && !check("1"));
+        std::fs::remove_file(&p).unwrap();
+        assert!(!check("0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_helpers_write_private_and_keep_an_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("anvil-jsonmode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        for (py, args) in [
+            (CLAUDE_ENV_PY, ["K", "1"]),
+            (OPENCODE_MCP_PY, ["m", r#"["x"]"#]),
+        ] {
+            let p = dir.join("c.json");
+            let run = || {
+                Command::new("python3")
+                    .args(["-c", py, p.to_str().unwrap(), args[0], args[1]])
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            // New file: private, whatever the umask.
+            assert!(run());
+            assert_eq!(mode(&p), 0o600);
+            // Existing file: its mode survives the replace.
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(run());
+            assert_eq!(mode(&p), 0o640);
+            // A failed write leaves no temp file behind.
+            std::fs::write(&p, "// c\n{}").unwrap();
+            assert!(!run());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_file(&p).unwrap();
+            // A symlink stays one; the write lands in its target.
+            let real = dir.join("real.json");
+            std::fs::write(&real, "{}").unwrap();
+            std::os::unix::fs::symlink(&real, &p).unwrap();
+            assert!(run());
+            assert!(std::fs::symlink_metadata(&p)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_ne!(std::fs::read_to_string(&real).unwrap(), "{}");
+            std::fs::remove_file(&p).unwrap();
+            std::fs::remove_file(&real).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
