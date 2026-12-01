@@ -2463,8 +2463,19 @@ fn validate_headscale_tls(h: &HeadscaleSection) -> Result<()> {
     ];
     for (field, p) in paths {
         if let Some(p) = p {
-            if !p.starts_with('/') || p.contains(|c: char| c.is_whitespace() || c.is_control()) {
-                return Err(invalid(field, p, "an absolute path without whitespace"));
+            // Normalized, so a prefix check on it means what it says.
+            let odd = p[1..]
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..");
+            if !p.starts_with('/')
+                || odd
+                || p.contains(|c: char| c.is_whitespace() || c.is_control())
+            {
+                return Err(invalid(
+                    field,
+                    p,
+                    "a normalized absolute path (no whitespace, '.', '..' or '//')",
+                ));
             }
         }
     }
@@ -4553,6 +4564,19 @@ mod tests {
             "tls_cert_path = \"/etc/ssl/hs.pem\"\ntls_key_path = \"/etc/headscale/hs.key\"\n";
         let err = hp(in_etc).expect_err("key in the mounted dir").to_string();
         assert!(err.contains("headscale.tls_key_path"), "{err}");
+        // Aliases of the mounted dir are not normalized away: refused outright.
+        for alias in [
+            "/etc/ssl/../headscale/hs.key",
+            "/etc//headscale/hs.key",
+            "/etc/./headscale/hs.key",
+        ] {
+            let err = hp(&format!(
+                "tls_cert_path = \"/etc/ssl/hs.pem\"\ntls_key_path = {alias:?}\n"
+            ))
+            .expect_err(alias)
+            .to_string();
+            assert!(err.contains("normalized absolute path"), "{alias}: {err}");
+        }
         host_plus(&format!(
             "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:443\"\n{in_etc}"
         ))

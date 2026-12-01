@@ -588,19 +588,20 @@ your own certificate (`tls_cert_path`/`tls_key_path`) or a Let's Encrypt one
 `HTTP-01` challenge, in `[firewall]` and the provider firewall yourself.
 
 Upgrading `version`: headscale migrates its database one minor release at a
-time (0.27 → 0.28 → 0.29), so apply the latest patch of each minor in
-between; the install fails rather than skip one while a database exists,
-or when it cannot read the target version. It steps from the minor that
-last served that `db_path` (recorded in the root-owned
-`/var/lib/anvil/headscale-served` once headscale answers after a clean
-restart, i.e. after its migrations ran), so a package that was installed but
-never served does not count; a daemon still running a replaced binary is
-restarted. Without a record (hosts set up before it) it takes the installed
-package's version only while headscale is serving it, and otherwise refuses:
-start headscale on its installed version once, then apply again. A
-downgrade with a database present is refused (headscale cannot migrate back).
-The record does not identify the database's contents: after restoring an
-older backup over `db_path`, delete `/var/lib/anvil/headscale-served`.
+time (0.27 → 0.28 → 0.29) and never back, so apply the latest patch of each
+minor in between. Every probe and apply first checks, read-only and before
+writing anything, that `version` can open the database at `db_path` (also
+when only `db_path` changed), and refuses a skipped minor, a downgrade, or a
+target it cannot parse. It steps from the minor that last served that
+`db_path` (recorded in the root-owned `/var/lib/anvil/headscale-served`
+once headscale answers after a clean restart, i.e. after its migrations
+ran), so a package that was installed but never served does not count; a
+daemon still running a replaced binary is restarted. Without a record (hosts
+set up before it) it takes the installed package's version only while
+headscale runs that binary with this database open, and otherwise refuses:
+start headscale on its installed version once, then apply again. The record
+does not identify the database's contents: after restoring an older backup
+over `db_path`, delete `/var/lib/anvil/headscale-served`.
 
 ### `[tailscale]`
 

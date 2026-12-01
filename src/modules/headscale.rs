@@ -481,24 +481,64 @@ impl HeadscaleModule {
         )
     }
 
+    /// Read-only preflight, on every probe and apply (not only when the
+    /// package changes, and before any file is written): can `version` open
+    /// the database at `db_path`? headscale migrates one minor at a time and
+    /// never back. It steps from the minor that last served this database
+    /// (SERVED_PATH), else from the installed package only while its daemon
+    /// runs that binary with this database open (hosts from before the
+    /// record). Only 0.x is known; anything it cannot tell fails closed.
+    fn migration_gate(&self) -> ManagedCommand {
+        let ver = shell_escape(&self.cfg.version);
+        let db = shell_escape(&self.cfg.db_path);
+        let minor = "sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p'";
+        let detect = format!(
+            "{{ __hs_why=\n\
+             __hs_cur=$(headscale version 2>/dev/null || true)\n\
+             __hs_new=$(printf '%s\\n' {ver} | {minor})\n\
+             __hs_old=\n\
+             if [ -f {SERVED_PATH} ]; then\n\
+             \x20 __hs_rm= __hs_rdb=\n\
+             \x20 IFS=$'\\t' read -r __hs_rm __hs_rdb < {SERVED_PATH} || true\n\
+             \x20 if [ \"$__hs_rdb\" = {db} ]; then __hs_old=$(printf '%s\\n' \"$__hs_rm\" | sed -n '1s/^\\([0-9][0-9]*\\)$/\\1/p'); fi\n\
+             fi\n\
+             if [ -z \"$__hs_old\" ] && systemctl is-active --quiet headscale; then\n\
+             \x20 __hs_pid=$(systemctl show -p MainPID --value headscale 2>/dev/null || true)\n\
+             \x20 __hs_open=0\n\
+             \x20 for __f in \"/proc/${{__hs_pid:-0}}/fd/\"*; do if [ \"$(readlink \"$__f\" 2>/dev/null || true)\" = {db} ]; then __hs_open=1; fi; done\n\
+             \x20 case \"$(readlink \"/proc/${{__hs_pid:-0}}/exe\" 2>/dev/null || echo ' (deleted)')\" in\n\
+             \x20\x20 *' (deleted)') ;;\n\
+             \x20\x20 *) if [ \"$__hs_open\" = 1 ]; then __hs_old=$(printf '%s\\n' \"$__hs_cur\" | {minor}); fi ;;\n\
+             \x20 esac\n\
+             fi\n\
+             if [ -e {db} ]; then\n\
+             \x20 if [ -z \"$__hs_old\" ] || [ -z \"$__hs_new\" ]; then\n\
+             \x20\x20 __hs_why=$(printf 'headscale: cannot tell whether %s can migrate %s: no record of the minor that last served it, and headscale is not serving it on its installed version (%s); start it on that version first, or upgrade by hand' {ver} {db} \"$(printf '%s\\n' \"$__hs_cur\" | sed -n 1p)\")\n\
+             \x20 elif [ \"$__hs_new\" -lt \"$__hs_old\" ]; then\n\
+             \x20\x20 __hs_why=$(printf 'headscale 0.%s -> %s is a downgrade: headscale cannot migrate its database back' \"$__hs_old\" {ver})\n\
+             \x20 elif [ \"$__hs_new\" -gt $((__hs_old + 1)) ]; then\n\
+             \x20\x20 __hs_why=$(printf 'headscale 0.%s -> %s skips a minor release: its database migrates one minor at a time; apply the latest patch of each minor in between first (version + sha256 pins)' \"$__hs_old\" {ver})\n\
+             \x20 fi\n\
+             fi\n\
+             [ -z \"$__hs_why\" ]; }}"
+        );
+        ManagedCommand::new(
+            format!("headscale database can move to {}", self.cfg.version),
+            detect,
+            format!("printf '{MARK_FAILED} %s\\n' \"$__hs_why\"\nexit 1"),
+        )
+    }
+
     /// Download, SHA-256-verify and install the pinned headscale `.deb`,
     /// selecting the release asset by the host's runtime architecture
     /// (amd64/arm64); anything else fails fast instead of 404-ing.
     fn install_command(&self) -> ManagedCommand {
         let ver = shell_escape(&self.cfg.version);
-        let db = shell_escape(&self.cfg.db_path);
-        // The deployed config names this database, so the daemon serves it.
-        let db_line = shell_escape(&format!("    path: {}", yaml_str(&self.cfg.db_path)));
         let (amd64, arm64) = self.checksums();
         let (amd64, arm64) = (shell_escape(&amd64), shell_escape(&arm64));
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
         // pipe early and trips `pipefail` via SIGPIPE on the producer.
         let detect = format!("headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1");
-        // The minor-skip guard knows only 0.x. With a database present it
-        // steps from the minor that last served that database (SERVED_PATH),
-        // else from the installed package only while headscale is serving it
-        // with a config naming this database (hosts from before the record);
-        // anything else, or a downgrade, fails closed.
         let converge = format!(
             "__hs_ver={ver}\n\
              __hs_arch=$(dpkg --print-architecture)\n\
@@ -507,34 +547,6 @@ impl HeadscaleModule {
              \x20 arm64) __hs_sha={arm64} ;;\n\
              \x20 *) printf '{MARK_FAILED} headscale: unsupported architecture %s (release .debs exist for amd64 and arm64 only)\\n' \"$__hs_arch\"; exit 1 ;;\n\
              esac\n\
-             __hs_cur=$(headscale version 2>/dev/null || true)\n\
-             __hs_new=$(printf '%s\\n' \"$__hs_ver\" | sed -n 's/^0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
-             __hs_old=\n\
-             if [ -f {SERVED_PATH} ]; then\n\
-             \x20 __hs_rm= __hs_rdb=\n\
-             \x20 IFS=$'\\t' read -r __hs_rm __hs_rdb < {SERVED_PATH} || true\n\
-             \x20 if [ \"$__hs_rdb\" = {db} ]; then __hs_old=$(printf '%s\\n' \"$__hs_rm\" | sed -n '1s/^\\([0-9][0-9]*\\)$/\\1/p'); fi\n\
-             fi\n\
-             if [ -z \"$__hs_old\" ] && systemctl is-active --quiet headscale \
-             && grep -qxF -- {db_line} {CONFIG_PATH} 2>/dev/null; then\n\
-             \x20 __hs_pid=$(systemctl show -p MainPID --value headscale 2>/dev/null || true)\n\
-             \x20 case \"$(readlink \"/proc/${{__hs_pid:-0}}/exe\" 2>/dev/null || echo ' (deleted)')\" in\n\
-             \x20\x20 *' (deleted)') ;;\n\
-             \x20\x20 *) __hs_old=$(printf '%s\\n' \"$__hs_cur\" | sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p') ;;\n\
-             \x20 esac\n\
-             fi\n\
-             if [ -e {db} ] && {{ [ -z \"$__hs_old\" ] || [ -z \"$__hs_new\" ]; }}; then\n\
-             \x20 printf '{MARK_FAILED} headscale: cannot tell whether %s can migrate %s: no record of the minor that last served it, and headscale is not serving its installed version (%s); start it on that version first, or upgrade by hand\\n' \"$__hs_ver\" {db} \"$(printf '%s\\n' \"$__hs_cur\" | sed -n 1p)\"\n\
-             \x20 exit 1\n\
-             fi\n\
-             if [ -n \"$__hs_old\" ] && [ -n \"$__hs_new\" ] && [ -e {db} ] && [ \"$__hs_new\" -lt \"$__hs_old\" ]; then\n\
-             \x20 printf '{MARK_FAILED} headscale 0.%s -> %s is a downgrade: headscale cannot migrate its database back\\n' \"$__hs_old\" \"$__hs_ver\"\n\
-             \x20 exit 1\n\
-             fi\n\
-             if [ -n \"$__hs_old\" ] && [ -n \"$__hs_new\" ] && [ -e {db} ] && [ \"$__hs_new\" -gt $((__hs_old + 1)) ]; then\n\
-             \x20 printf '{MARK_FAILED} headscale 0.%s -> %s skips a minor release: its database migrates one minor at a time; apply the latest patch of each minor in between first (version + sha256 pins)\\n' \"$__hs_old\" \"$__hs_ver\"\n\
-             \x20 exit 1\n\
-             fi\n\
              __hs_tmp=\"$(mktemp -p \"$__rundir\")\"\n\
              curl -fsSL -o \"$__hs_tmp\" \
              \"https://github.com/juanfont/headscale/releases/download/v${{__hs_ver}}/\
@@ -771,6 +783,7 @@ impl Module for HeadscaleModule {
 
     fn declaration(&self) -> Declaration {
         let mut decl = Declaration::new("headscale")
+            .command(self.migration_gate())
             .command(self.install_command())
             .command(self.ensure_user());
         if self.cfg.headplane {
@@ -851,12 +864,21 @@ impl Module for HeadscaleModule {
         // out at start; the serving check catches that). Rollback restores
         // files that may not use this pair, so it skips the check.
         if let (Some(cert), Some(key)) = (&self.cfg.tls_cert_path, &self.cfg.tls_key_path) {
+            let key = shell_escape(key);
+            // Headplane mounts /etc/headscale: a symlink must not lead there.
+            let mounted = if self.cfg.headplane {
+                format!(
+                    " && case \"$(readlink -f {key})\" in /etc/headscale/*) \
+                     printf '{MARK_FAILED} headscale: the TLS key resolves into /etc/headscale, which Headplane mounts\\n'; false ;; esac"
+                )
+            } else {
+                String::new()
+            };
             validate.push_str(&format!(
                 " && {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || \
                  {{ runuser -u headscale -- grep -qF -- '-----BEGIN CERTIFICATE-----' {} \
-                 && runuser -u headscale -- grep -qF -- 'PRIVATE KEY-----' {}; }}; }}",
+                 && runuser -u headscale -- grep -qF -- 'PRIVATE KEY-----' {key}{mounted}; }}; }}",
                 shell_escape(cert),
-                shell_escape(key)
             ));
         }
         if self.podman() {
@@ -1268,24 +1290,22 @@ mod tests {
     }
 
     #[test]
-    fn install_refuses_to_skip_a_minor_release() {
-        // headscale migrates its database one minor release at a time; 0.29
-        // cannot open a 0.23 database. Stubbed `headscale version` / `dpkg`.
+    fn migration_gate_refuses_what_the_database_cannot_take() {
+        // headscale migrates its database one minor at a time and never
+        // back. Runs the gate, then the install, with stubbed `headscale
+        // version`, systemd, /proc and dpkg.
         let dir = std::env::temp_dir().join(format!("anvil-hs-up-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("db.sqlite");
+        let dbs = db.to_string_lossy().into_owned();
         let served = dir.join("served");
-        let conf = dir.join("config.yaml");
-        let bind = |db_path: &str| {
-            std::fs::write(
-                &conf,
-                format!("database:\n  sqlite:\n    path: {}\n", yaml_str(db_path)),
-            )
-            .unwrap();
-        };
-        bind(&db.to_string_lossy());
-        // `serving`: headscale is active on the installed (not replaced) binary.
-        let run_as = |installed: &str, version: &str, db_exists: bool, serving: bool| {
+        // `serving`: headscale is active on the installed binary, holding
+        // `open` open.
+        let run_full = |installed: &str,
+                        version: &str,
+                        db_exists: bool,
+                        serving: bool,
+                        open: &str| {
             if db_exists {
                 std::fs::write(&db, "x").unwrap();
             } else {
@@ -1293,23 +1313,24 @@ mod tests {
             }
             let m = module(|c| {
                 c.version = version.into();
-                c.db_path = db.to_string_lossy().into_owned();
+                c.db_path = dbs.clone();
             });
+            let gate = m.migration_gate();
             let script = format!(
                 "set -euo pipefail\n__rundir={dir}\n\
                  headscale() {{ printf '%s\\n' {installed}; }}\n\
                  systemctl() {{ case \"$1\" in is-active) {serving} ;; show) echo 42 ;; esac; }}\n\
-                 readlink() {{ echo /usr/bin/headscale; }}\n\
+                 readlink() {{ case \"$1\" in */exe) echo /usr/bin/headscale ;; */fd/*) echo {open} ;; esac; }}\n\
                  curl() {{ :; }}\nsha256sum() {{ cat >/dev/null; }}\n\
-                 dpkg() {{ [ \"$1\" = --print-architecture ] && echo amd64 || echo INSTALLED; }}\n{c}",
+                 dpkg() {{ [ \"$1\" = --print-architecture ] && echo amd64 || echo INSTALLED; }}\n\
+                 if {detect}; then :; else\n{converge}\nfi\n{install}",
                 dir = shell_escape(&dir.to_string_lossy()),
                 installed = shell_escape(installed),
                 serving = if serving { "true" } else { "false" },
-                c = m
-                    .install_command()
-                    .converge
-                    .replace(SERVED_PATH, &served.to_string_lossy())
-                    .replace(CONFIG_PATH, &conf.to_string_lossy())
+                open = shell_escape(open),
+                detect = gate.detect.replace(SERVED_PATH, &served.to_string_lossy()),
+                converge = gate.converge,
+                install = m.install_command().converge,
             );
             let out = std::process::Command::new("bash")
                 .args(["-c", &script])
@@ -1317,10 +1338,19 @@ mod tests {
                 .expect("run bash");
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
+        let run_as = |installed: &str, version: &str, db: bool, serving: bool| {
+            run_full(installed, version, db, serving, &dbs)
+        };
         let run = |installed: &str, version: &str, db: bool| run_as(installed, version, db, true);
+        // The gate runs on every apply, before the install and any file.
+        let d = module(|_| {}).declaration();
+        assert!(d.commands[0]
+            .describe
+            .starts_with("headscale database can move to"));
+        assert!(d.render_probe().contains("__hs_why"));
         // The minor that last served this database wins over the installed
         // package: 0.28 was installed but never served (never migrated).
-        std::fs::write(&served, format!("27\t{}\n", db.to_string_lossy())).unwrap();
+        std::fs::write(&served, format!("27\t{dbs}\n")).unwrap();
         let out = run("headscale version v0.28.0", "0.29.8", true);
         assert!(
             out.contains("FAILED: headscale 0.27 -> 0.29.8 skips"),
@@ -1331,7 +1361,7 @@ mod tests {
             "INSTALLED\n"
         );
         // A record for another database does not count; neither does a
-        // package headscale is not serving.
+        // package headscale is not serving, or serving another database.
         std::fs::write(&served, "27\t/elsewhere/db.sqlite\n").unwrap();
         assert_eq!(
             run("headscale version v0.28.0", "0.29.8", true),
@@ -1339,18 +1369,21 @@ mod tests {
         );
         let out = run_as("headscale version v0.28.0", "0.29.8", true, false);
         assert!(out.contains("FAILED: headscale: cannot tell"), "{out}");
+        let out = run_full(
+            "headscale version v0.28.0",
+            "0.29.8",
+            true,
+            true,
+            "/elsewhere/db.sqlite",
+        );
+        assert!(out.contains("FAILED: headscale: cannot tell"), "{out}");
         assert_eq!(
             run_as("headscale version v0.28.0", "0.29.8", false, false),
             "INSTALLED\n",
             "no database: nothing to migrate"
         );
-        // A daemon serving another database proves nothing about this one.
-        bind("/elsewhere/db.sqlite");
-        let out = run("headscale version v0.28.0", "0.29.8", true);
-        assert!(out.contains("FAILED: headscale: cannot tell"), "{out}");
-        bind(&db.to_string_lossy());
         // headscale cannot migrate a database back.
-        std::fs::write(&served, format!("29\t{}\n", db.to_string_lossy())).unwrap();
+        std::fs::write(&served, format!("29\t{dbs}\n")).unwrap();
         let out = run("headscale version v0.29.8", "0.28.0", true);
         assert!(
             out.contains("FAILED: headscale 0.29 -> 0.28.0 is a downgrade"),
@@ -1545,6 +1578,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let plain = module(|_| {}).declaration().reload.unwrap();
         assert!(!plain.validate.contains("grep"));
+        // With Headplane, a key that resolves into its mount is refused.
+        let hp = module(|c| {
+            c.headplane = true;
+            c.tls_cert_path = Some("/etc/ssl/hs.pem".into());
+            c.tls_key_path = Some("/etc/ssl/hs.key".into());
+        })
+        .declaration()
+        .reload
+        .unwrap();
+        assert!(
+            hp.validate.contains(
+                "'PRIVATE KEY-----' '/etc/ssl/hs.key' && case \"$(readlink -f '/etc/ssl/hs.key')\" in /etc/headscale/*)"
+            ),
+            "{}",
+            hp.validate
+        );
+        assert!(!g.validate.contains("readlink -f"));
     }
 
     #[test]
