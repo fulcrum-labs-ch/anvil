@@ -676,7 +676,7 @@ allow = ["203.0.113.7/32"]   # you, until owner_registered = true
 
 | Field | Default |
 |---|---|
-| `domain` / `api_domain` | required — two different hostnames: `APP_URL`/`API_URL` are `https://<name>`. They must share a parent domain, which becomes the session cookie's `COOKIE_DOMAIN` (`.example.com` for `plan.`/`plan-api.example.com`, or for an apex `example.com` + `api.example.com`) |
+| `domain` / `api_domain` | required — two different hostnames: `APP_URL`/`API_URL` are `https://<name>`. They must share a parent domain that is not a public suffix (checked against a vendored copy of the [Public Suffix List](https://publicsuffix.org), so `a.co.uk` + `b.co.uk` is refused), which becomes the session cookie's `COOKIE_DOMAIN` (`.example.com` for `plan.`/`plan-api.example.com`, or for an apex `example.com` + `api.example.com`) |
 | `version` | `"1.13.0"` — pinned `MAJOR.MINOR.PATCH` of the `ghcr.io/croffasia/itsaplan-*` images; an upgrade runs the database migrations (after a dump into the `db-backups` volume) |
 | `api_port` / `web_port` | `3100` / `3101` on 127.0.0.1 (not 3000: Forgejo's default) |
 | `postgres_password`, `better_auth_secret`, `app_encryption_key` (≥ 4 chars, so displayed scripts can mask them), `s3_access_key_id` (≥ 3), `s3_secret_access_key` (≥ 8) | required — pass each as `${ENV}` (`openssl rand -hex 32`; `postgres_password` must be URL-safe, it goes into `DATABASE_URL`); written only to the 0600 `.env`. Never change `app_encryption_key` |

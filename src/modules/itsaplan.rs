@@ -20,11 +20,42 @@ use super::Module;
 /// Compose project name (upstream's `name:`, so its volumes keep their names).
 const NAME: &str = "itsaplan";
 
+/// Mozilla's Public Suffix List, vendored verbatim (MPL-2.0; refresh from
+/// <https://publicsuffix.org/list/public_suffix_list.dat>).
+const PUBLIC_SUFFIX_LIST: &str = include_str!("public_suffix_list.dat");
+
+/// How many trailing labels of the lowercase `host` are a public suffix, by
+/// the PSL algorithm: an exception rule wins, else the longest matching rule
+/// (`*` matches one label), else the TLD alone.
+/// shortcut: rules are matched as written, so a punycode (`xn--`) host never
+/// matches a Unicode rule and gets the one-label default.
+fn public_suffix_labels(host: &str) -> usize {
+    let labels: Vec<&str> = host.rsplit('.').collect();
+    let matches = |rule: &str| {
+        let r: Vec<&str> = rule.rsplit('.').collect();
+        r.len() <= labels.len() && r.iter().zip(&labels).all(|(r, l)| *r == "*" || r == l)
+    };
+    let mut longest = 1;
+    for line in PUBLIC_SUFFIX_LIST.lines() {
+        let rule = line.split_whitespace().next().unwrap_or("");
+        if rule.is_empty() || rule.starts_with("//") {
+            continue;
+        }
+        if let Some(exception) = rule.strip_prefix('!') {
+            if matches(exception) {
+                return exception.split('.').count() - 1;
+            }
+        } else if matches(rule) {
+            longest = longest.max(rule.split('.').count());
+        }
+    }
+    longest
+}
+
 /// The session cookie's `Domain`: the deepest parent the two hostnames share
 /// (`.example.com` for `plan.` + `plan-api.`, and for an apex `example.com` +
-/// `api.`), or `None` when they share fewer than two labels.
-/// shortcut: no public-suffix list, so `a.co.uk` + `b.co.uk` passes and the
-/// browser drops the cookie; add one if that ever bites.
+/// `api.`), or `None` when that parent is a public suffix (`.co.uk`, `.com`),
+/// which browsers refuse as a cookie domain.
 pub fn cookie_domain(domain: &str, api_domain: &str) -> Option<String> {
     let (d, a) = (domain.to_ascii_lowercase(), api_domain.to_ascii_lowercase());
     let mut common: Vec<&str> = d
@@ -33,7 +64,7 @@ pub fn cookie_domain(domain: &str, api_domain: &str) -> Option<String> {
         .take_while(|(x, y)| x == y)
         .map(|(x, _)| x)
         .collect();
-    if common.len() < 2 {
+    if common.len() <= public_suffix_labels(&d).max(public_suffix_labels(&a)) {
         return None;
     }
     common.reverse();
@@ -352,6 +383,21 @@ mod tests {
             ("Plan.Example.com", "api.example.COM", Some(".example.com")),
             ("a.b.example.com", "c.b.example.com", Some(".b.example.com")),
             ("plan.example.com", "api.other.com", None),
+            ("a.co.uk", "b.co.uk", None),
+            (
+                "plan.example.co.uk",
+                "api.example.co.uk",
+                Some(".example.co.uk"),
+            ),
+            ("example.co.uk", "api.example.co.uk", Some(".example.co.uk")),
+            ("a.github.io", "b.github.io", None),
+            (
+                "plan.me.github.io",
+                "api.me.github.io",
+                Some(".me.github.io"),
+            ),
+            ("a.foo.ck", "b.foo.ck", None),
+            ("plan.www.ck", "api.www.ck", Some(".www.ck")),
             ("example.com", "api.other.com", None),
         ] {
             assert_eq!(cookie_domain(d, a).as_deref(), want, "{d} + {a}");
@@ -363,6 +409,21 @@ mod tests {
         assert!(module()
             .compose_content()
             .contains("COOKIE_DOMAIN: \".example.com\"\n"));
+    }
+
+    #[test]
+    fn public_suffix_follows_the_psl_rules() {
+        for (host, n) in [
+            ("plan.example.com", 1),
+            ("plan.example.co.uk", 2),
+            ("x.y.foo.ck", 2),
+            ("www.ck", 1),
+            ("a.www.ck", 1),
+            ("me.github.io", 2),
+            ("host.invalid-tld", 1),
+        ] {
+            assert_eq!(public_suffix_labels(host), n, "{host}");
+        }
     }
 
     #[test]

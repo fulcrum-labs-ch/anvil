@@ -1656,7 +1656,7 @@ fn validate_itsaplan(
         return Err(invalid(
             "itsaplan.api_domain",
             &i.api_domain,
-            "a hostname sharing a parent domain with domain (the session cookie spans both), \
+            "a hostname sharing a parent domain with domain that is not a public suffix such as .co.uk (the session cookie spans both), \
              e.g. \"plan-api.example.com\" beside \"plan.example.com\"",
         ));
     }
@@ -4572,6 +4572,17 @@ mod tests {
                 .expect_err(bad);
             assert!(err.to_string().contains(field), "{bad}: {err}");
         }
+        let hosts = |d: &str, a: &str| {
+            ok.replace("plan.example.com", d)
+                .replace("api.example.com", a)
+        };
+        let err = host_plus(&hosts("a.co.uk", "b.co.uk"))
+            .validate()
+            .expect_err("public suffix .co.uk");
+        assert!(err.to_string().contains("itsaplan.api_domain"), "{err}");
+        host_plus(&hosts("plan.example.co.uk", "api.example.co.uk"))
+            .validate()
+            .expect("shared parent example.co.uk");
         let err = host_plus(&format!(
             "{ok}[containers.compose.itsaplan]\ncontent = \"s\"\n"
         ))
