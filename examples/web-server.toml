@@ -1,6 +1,7 @@
 # examples/web-server.toml — a public HTTPS server with nginx.
-# Starting point: an existing admin account with key SSH + NOPASSWD sudo, and
-# DNS A/AAAA records for example.com and www.example.com pointing at this host.
+# Start: existing admin with key SSH + NOPASSWD sudo and public DNS.
+# Edit: host, domains and email; point the DNS records at this host.
+# Verify: `curl -I https://example.com`, then `anvil check`.
 #
 #   anvil validate -c examples/web-server.toml
 #   anvil diff     -c examples/web-server.toml    # per-file preview before applying

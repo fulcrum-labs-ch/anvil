@@ -1,4 +1,7 @@
 # examples/forgejo.toml — a Forgejo git forge behind [tls] (nginx + Let's Encrypt).
+# Start: existing admin with key SSH + NOPASSWD sudo and DNS for the git domain.
+# Edit: host, domain and email; export the four Forgejo secrets below.
+# Verify: HTTPS login and a git clone, then `anvil check`.
 #
 #   export FORGEJO_SECRET_KEY=... FORGEJO_INTERNAL_TOKEN=... FORGEJO_JWT_SECRET=...
 #   export FORGEJO_ADMIN_PASSWORD=...

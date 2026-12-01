@@ -1,5 +1,8 @@
-# examples/github-runner-ephemeral.toml — ephemeral GitHub runners: one job
-# per explicitly selected sysbox sandbox with its own Docker.
+# examples/github-runner-ephemeral.toml — advanced: one GitHub job per sysbox
+# sandbox with its own Docker.
+# Start: existing admin, a private org, GitHub App and runner group.
+# Edit: host, App IDs and group; export GITHUB_APP_KEY from the App PEM.
+# Verify: run a workflow with self-hosted/anvil labels, then `anvil check`.
 #
 #   export GITHUB_APP_KEY="$(cat github-app.pem)"
 #   anvil apply -c examples/github-runner-ephemeral.toml

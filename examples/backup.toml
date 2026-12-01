@@ -1,4 +1,7 @@
 # examples/backup.toml — nightly encrypted backups with restic.
+# Start: existing admin with key SSH + NOPASSWD sudo and a reachable repository.
+# Edit: host, repository and paths; export RESTIC_PASSWORD.
+# Verify: `anvil check`, then perform the test restore below.
 #
 #   export RESTIC_PASSWORD='a long random passphrase'   # keep it in a password manager too
 #   anvil validate -c examples/backup.toml

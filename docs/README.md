@@ -4,8 +4,9 @@
 
 1. [Install and quick start](../README.md#install)
 2. [Harden a fresh VPS](01_tutorial.md)
-3. [Find an example by goal](../examples/README.md)
-4. [Operations cookbook](03_operations.md): drift, fleets, SSH port moves,
+3. Optional: [CIS, CrowdSec, drift and rollback](01_next_steps.md)
+4. [Find an example by goal](../examples/README.md)
+5. [Operations cookbook](03_operations.md): drift, fleets, SSH port moves,
    failure recovery, rollback, backups and debugging
 
 ## Understand the safety model

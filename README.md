@@ -52,12 +52,14 @@ Take a snapshot and keep your current SSH session open until you have verified
 a new login in a second terminal.
 
 ```bash
-anvil validate -c harden.toml    # parse and check; nothing connects
-anvil doctor   -c harden.toml    # check SSH and sudo access
-anvil diff     -c harden.toml    # preview managed file changes
-anvil apply    -c harden.toml --dry-run | less   # inspect the full scripts
-anvil apply    -c harden.toml
+anvil doctor -c harden.toml    # validate config, SSH and sudo access
+anvil diff   -c harden.toml    # preview managed file changes
+anvil apply  -c harden.toml
 ```
+
+For a closer look, `anvil validate -c harden.toml` checks config without
+connecting, and `anvil apply -c harden.toml --dry-run | less` prints the full
+bash scripts.
 
 After the first apply, change `[host]` to `user = "admin"`, verify that account
 in a new terminal, then check the result:
@@ -67,8 +69,9 @@ ssh admin@203.0.113.10 'sudo -n true && echo sudo ok'
 anvil check -c harden.toml       # everything should be aligned
 ```
 
-The [full tutorial](docs/01_tutorial.md) explains each step, expected output,
-recovery options and the CIS profile.
+The [full tutorial](docs/01_tutorial.md) explains each step and its expected
+output. Continue to the [CIS, drift and rollback guide](docs/01_next_steps.md)
+when you are ready.
 
 ## Safety model and limits
 

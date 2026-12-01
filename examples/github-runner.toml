@@ -1,4 +1,7 @@
 # examples/github-runner.toml — a self-hosted GitHub Actions runner.
+# Start: existing admin and a private repo/org whose jobs you trust.
+# Edit: host, URL, labels and group; export a registration token to register.
+# Verify: run a workflow with `runs-on: [self-hosted, anvil]`.
 #
 #   anvil validate -c examples/github-runner.toml
 #

@@ -1,4 +1,7 @@
 # examples/netcup-firewall.toml — a hardened netcup server behind its SCP firewall.
+# Start: existing admin plus curl, jq and an SCP refresh token on this machine.
+# Edit: host, server and rules; enable DROP_ALL once in the SCP console.
+# Verify: the attached SCP policy and `anvil check`.
 #
 #   export NETCUP_SCP_REFRESH_TOKEN=...   # SCP device flow, client_id scp
 #   anvil validate -c examples/netcup-firewall.toml
