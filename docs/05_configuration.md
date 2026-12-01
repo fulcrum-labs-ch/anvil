@@ -684,14 +684,14 @@ allow = ["203.0.113.7/32"]   # you, until owner_registered = true
 | `owner_registered` | `false` — set once you have registered the first (admin) account; until then every `[caddy]` site in front of the stack needs `allow` or `basic_auth` |
 
 With `[apps_resources]`, every container gets `cgroup_parent: apps.slice`.
-Telemetry is off. Rollback of the run that created the project stops and
-removes the containers; the `postgres-data`, `minio-data` and `db-backups`
-volumes stay. Rollback of a later change (e.g. `version`) restores the
-previous `compose.yaml` and starts that project again: it does not leave the
-app stopped, and it does not undo database migrations (each upgrade dumps
-the database into `db-backups` first; restore from there if the older
-release cannot run on the migrated schema). An existing compose project
-named `itsaplan` (e.g. from upstream's own compose file) is adopted with its
+Telemetry is off. Rollback returns the project to how it was before anvil
+managed it, not to the previous release: a `compose.yaml` anvil created is
+removed and the project taken down; one that existed before is restored to
+that original content and restarted. The `postgres-data`, `minio-data` and
+`db-backups` volumes stay either way, and migrations are not undone (each
+upgrade dumps the database into `db-backups` first). To go back one release,
+set the old `version` and apply. An existing compose project named
+`itsaplan` (e.g. from upstream's own compose file) is adopted with its
 volumes.
 
 ### `[ci_resources]`
