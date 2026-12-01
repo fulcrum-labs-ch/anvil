@@ -198,7 +198,8 @@ These constraints are **hard edges** that no `order_override` or
 - **headscale** — SHA-256-verified `.deb` at pinned version, `/etc/headscale/config.yaml`,
   optional ACL policy, systemd unit, pre-auth keys; optional Headplane UI.
   Headscale serves plain HTTP: put `[caddy]` (or `[tls]`) in front.
-- **tailscale** — install + `tailscale up` (login server, auth key, routes).
+- **tailscale** — install + `tailscale up` (login server, auth key, routes);
+  optional `ssh = true` turns on Tailscale SSH (`tailscale set --ssh`).
   `tailnet_only_ssh` re-scopes the firewall's SSH allow to `tailscale0` only
   once SSH is proven to work over the tailnet (anvil's own session arrives on
   the node's tailnet address).

@@ -410,6 +410,8 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 ### Docs
 
 - `DESIGN.md` trimmed of pre-implementation hedging.
+- Tailscale docs cover `ssh = true` (`docs/04_modules.md`,
+  `docs/design/tailscale-headscale.md`).
 
 ### Baseline (since the first commit; never released)
 
