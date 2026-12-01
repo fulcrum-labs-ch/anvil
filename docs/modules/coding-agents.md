@@ -96,11 +96,14 @@ starts `claude` from a non-login `bash --rcfile`, which skips `profile.d`. It
 needs Claude Code ≥ 2.1.327 with plugins that hook tool calls, a 5.5-family
 model, an interactive terminal (Orca panes, `ssh -t`; not `-p`), and no
 `apiKeyHelper`, OpenTelemetry or `DISABLE_TELEMETRY`. The first session asks
-once to confirm **Yes, turn on Code Mode**; sessions started with it resume only
-while it stays on. `false` writes `"0"`, which wins over any `"1"`.
+once to confirm **Yes, turn on Code Mode**. Orca reopens panes with
+`--resume`: a session started before Code Mode resumes without it (start a
+new one), and one started with it refuses to resume once it is off — so
+`false` (it writes `"0"`, which wins over any `"1"`) breaks those panes.
 
-OpenCode v2 has no switch: Code Mode is already the default for every
-`opencode_mcp` server (per server `codemode = false` turns it off).
+OpenCode has no global switch: v2 wraps each `opencode_mcp` server's tools in
+its own code mode by default (per server `codemode = false` opts out); with
+no MCP servers there is nothing to wrap.
 
 ## Log in, once per host
 
