@@ -113,10 +113,12 @@ const OPENCODE: Installer = Installer {
 };
 
 /// Python tail shared by the JSON helpers: writes `c` to `p` through a unique
-/// 0600 temp file in the same directory, keeping an existing file's mode.
+/// 0600 temp file in the same directory, keeping an existing file's mode and
+/// writing through a symlink.
 macro_rules! write_json_py {
     () => {
         r#"import tempfile
+p = os.path.realpath(p)  # a symlinked file (e.g. dotfiles) stays linked
 d = os.path.dirname(p)
 os.makedirs(d, exist_ok=True)
 fd, t = tempfile.mkstemp(dir=d)
@@ -2048,6 +2050,18 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             assert!(!run());
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             std::fs::remove_file(&p).unwrap();
+            // A symlink stays one; the write lands in its target.
+            let real = dir.join("real.json");
+            std::fs::write(&real, "{}").unwrap();
+            std::os::unix::fs::symlink(&real, &p).unwrap();
+            assert!(run());
+            assert!(std::fs::symlink_metadata(&p)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_ne!(std::fs::read_to_string(&real).unwrap(), "{}");
+            std::fs::remove_file(&p).unwrap();
+            std::fs::remove_file(&real).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
