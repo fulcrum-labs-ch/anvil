@@ -17,6 +17,14 @@ Linux login system), auditd, fail2ban, `/tmp` noexec, a SUID audit (checks
 programs that run with their owner's rights), and security updates. The
 example adds a 04:00 reboot window for updates that need one.
 
+Copy the example and set your address and admin public key. Keep the admin
+account declared so anvil continues to manage its SSH key and sudo rule:
+
+```bash
+cp examples/fresh-vps-cis.toml fresh-vps-cis.toml
+$EDITOR fresh-vps-cis.toml
+```
+
 PAM changes affect every login, so open a spare session first and keep it
 open until you have checked that a fresh login still works. This command
 starts one in the background (`-M` makes it the master connection, `-fN`
@@ -82,7 +90,12 @@ Reboot once and check again. Hardening that breaks at boot is the kind you want
 to find now, not at 04:00:
 
 ```console
+$ before=$(ssh admin@203.0.113.10 'cat /proc/sys/kernel/random/boot_id')
 $ ssh admin@203.0.113.10 sudo systemctl reboot
+$ until after=$(ssh -o ConnectTimeout=2 admin@203.0.113.10 \
+      'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [ "$after" != "$before" ]
+  do sleep 2; done
+$ echo "reboot confirmed: $after"
 $ anvil check -c fresh-vps-cis.toml       # all 14 aligned
 ```
 

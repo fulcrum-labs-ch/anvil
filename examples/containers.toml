@@ -3,7 +3,8 @@
 # Edit: host and compose content; export APP_DB_PASSWORD.
 # Verify: `anvil check` and the web service on 127.0.0.1:18080.
 #
-#   APP_DB_PASSWORD=... anvil validate -c examples/containers.toml
+#   export APP_DB_PASSWORD='use-a-real-password'
+#   anvil validate -c examples/containers.toml
 #   anvil diff -c examples/containers.toml     # .env is never printed
 #
 # anvil writes /etc/anvil/compose/app/compose.yaml (0640) and .env (0600),

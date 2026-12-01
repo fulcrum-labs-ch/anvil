@@ -120,10 +120,11 @@ from your Hetzner rules on the next apply).
 
 ## When a run fails partway
 
-Failure containment is built in: if `sshd`, `ssh_crypto` or `tailscale` fails,
-the firewall and provider firewalls (`hetzner`, `netcup`) are `skipped` (their
-JSON entries name the failed dependency), and `updates` only runs after a clean
-run. A failed sshd change reverts itself —
+Failure containment is built in: a pending `firewall`, `hetzner` or `netcup`
+step is `skipped` after an `sshd`, `ssh_crypto` or `tailscale` failure (its JSON
+entry names the failed dependency). In the default order `firewall` runs before
+`tailscale`, so a tailscale failure normally fences only the provider firewalls.
+`updates` only runs after a clean run. A failed sshd change reverts itself —
 modified files restored from backup, files created by the failed run
 removed, no reload — so the daemon keeps running on its previous config.
 

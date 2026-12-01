@@ -237,8 +237,10 @@ from 10 s to 10 min.
 - **Limits:** `sandbox_*` applies per sandbox. With `sysbox-runc` or `podman`,
   `[ci_resources]` also caps their sum. With `docker-rootless`, the sandboxes
   run under their slot users rather than `ci.slice`, so the aggregate CPU,
-  memory and task caps do not bound them; `cpu_weight` still lets CI yield to
-  system services. A full `sandbox_disk` fails the job, not the host. Writes to
+  memory and task caps do not bound them. Their `cpu_weight` balances the slot
+  users against other users within `user.slice`; it does not give sshd or
+  `system.slice` priority over them. A full `sandbox_disk` fails the job, not
+  the host. Writes to
   the sandbox's root filesystem outside the engine data and `_work` paths are
   not capped.
 - **Logs:** `journalctl -u anvil-github-runner-<name>-<i>`: the runner's

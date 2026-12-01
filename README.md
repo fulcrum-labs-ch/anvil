@@ -40,7 +40,8 @@ cargo install --path .
 ## Quick start: harden your first VPS
 
 Copy [`examples/fresh-vps.toml`](examples/fresh-vps.toml), then set the server
-address, key paths, admin name and public key:
+address, key paths, admin name and public key. If you already log in with a
+passwordless-sudo account, set `[host].user` to that account instead of `root`:
 
 ```bash
 cp examples/fresh-vps.toml harden.toml
@@ -61,11 +62,12 @@ For a closer look, `anvil validate -c harden.toml` checks config without
 connecting, and `anvil apply -c harden.toml --dry-run | less` prints the full
 bash scripts.
 
-After the first apply, change `[host]` to `user = "admin"`, verify that account
-in a new terminal, then check the result:
+After the first apply, set `[host].user` to the admin name you configured.
+Verify that account with the same identity file, replacing `<admin>` and the
+key path, then check the result:
 
 ```bash
-ssh admin@203.0.113.10 'sudo -n true && echo sudo ok'
+ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 'sudo -n true && echo sudo ok'
 anvil check -c harden.toml       # everything should be aligned
 ```
 

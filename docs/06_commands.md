@@ -48,9 +48,11 @@ Flags: `--dry-run` prints the exact scripts instead of connecting;
 `drift` field — nothing was probed); `--only mod1,mod2` narrows selection;
 `--verbose` includes each module's remote output (indented) in human mode.
 
-**Failure containment:** if `sshd`/`ssh_crypto`/`tailscale` fails, the firewall
-and provider firewalls (`hetzner`, `netcup`) are skipped (`"status": "skipped"` with a reason naming the failed dependency);
-`updates` only runs after a clean run.
+**Failure containment:** a pending `firewall`, `hetzner` or `netcup` step is
+skipped after an `sshd`, `ssh_crypto` or `tailscale` failure (`"status":
+"skipped"`, with the failed dependency named). In the default order `firewall`
+runs before `tailscale`, so a tailscale failure normally fences only the
+provider firewalls. `updates` only runs after a clean run.
 
 ```json
 [{ "host": "10.0.0.9", "modules": [

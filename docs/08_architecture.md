@@ -41,9 +41,10 @@ and a per-run manifest under `/var/lib/anvil/runs/`.
    that reloads a service validates first (`sshd -t`, `nginx -t`, …). A failed
    validation restores the backups it took, deletes the files it created, and
    reports `FAILED:` without reloading.
-5. Containment: after an sshd, ssh_crypto or tailscale failure the firewall
-   and provider firewalls (hetzner, netcup) are skipped,
-   and `updates` runs only after a clean run.
+5. Containment: a pending firewall or provider-firewall step is skipped after
+   an sshd, ssh_crypto or tailscale failure. By default the firewall runs before
+   tailscale, so a tailscale failure normally fences only the provider
+   firewalls. `updates` runs only after a clean run.
 6. Report per host. Exit 1 if anything failed.
 
 `--no-check` skips step 3. `--dry-run` stops after step 2 and prints the

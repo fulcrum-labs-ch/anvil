@@ -348,7 +348,7 @@ directory, unit and compose project name.
 
 | Field (`[containers]`) | Default |
 |---|---|
-| `runtime` | unset: `"podman"` with `[podman]`, else `"docker"`. `"podman"`: Quadlet units below instead of compose projects; not with `[docker]`, a runner with `docker = "group"`, a runner sandbox that explicitly needs Docker, `forgejo.deploy = "compose"` or `headplane_docker_socket` (`[greptimedb]`, Headplane and ephemeral runners with `sandbox_runtime = "podman"` run as Quadlets; [matrix](modules/container-engines.md)); refused per host below Podman 4.4 (Debian 12, Ubuntu 22.04) |
+| `runtime` | unset: `"podman"` with `[podman]`, else `"docker"`. `"podman"`: Quadlet units below instead of compose projects; not with `[docker]`, a runner with `docker = "group"`, a runner sandbox that explicitly needs Docker, `forgejo.deploy = "compose"` or `headplane_docker_socket` (`[greptimedb]` and Headplane run as Quadlets; ephemeral runners with `sandbox_runtime = "podman"` run as Podman sandboxes; [matrix](modules/container-engines.md)); refused per host below Podman 4.4 (Debian 12, Ubuntu 22.04) |
 
 | Field (`[containers.quadlet.<name>]`, `runtime = "podman"`) | Default |
 |---|---|
@@ -649,7 +649,7 @@ their own caps stay, per runner, inside it.
 | `cpu_quota` | unset — `CPUQuota=` for all CI work together: `"800%"` = 8 cores |
 | `memory_max` | unset — `MemoryMax=`: `"20G"` (K/M/G/T suffix) or `"60%"` of RAM |
 | `tasks_max` | unset (systemd's default) — `TasksMax=`, processes and threads in all of CI |
-| `cpu_weight` | `50` — `CPUWeight=` (1–10000); below the default 100, so system services such as sshd win under contention. Docker-rootless CI sandboxes run outside the slice (under their slot users), so the caps above don't bound them; their slot users' slices get this weight instead |
+| `cpu_weight` | `50` — `CPUWeight=` (1–10000); below the default 100, so system services such as sshd win against units in `ci.slice`. Docker-rootless CI sandboxes run outside that slice under their slot users, so the caps above don't bound them. Their slot users' slices get this weight instead, balancing users within `user.slice`, not against sshd |
 
 `docker = "group"` job containers run under dockerd's cgroup and are **not**
 capped by the slice; anvil warns when both are set. `docker = "rootless"`
