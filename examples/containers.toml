@@ -1,6 +1,10 @@
 # examples/containers.toml — run a Docker Compose project under systemd.
+# Start: existing admin with key SSH + NOPASSWD sudo.
+# Edit: host and compose content; export APP_DB_PASSWORD.
+# Verify: `anvil check` and the web service on 127.0.0.1:18080.
 #
-#   APP_DB_PASSWORD=... anvil validate -c examples/containers.toml
+#   export APP_DB_PASSWORD='use-a-real-password'
+#   anvil validate -c examples/containers.toml
 #   anvil diff -c examples/containers.toml     # .env is never printed
 #
 # anvil writes /etc/anvil/compose/app/compose.yaml (0640) and .env (0600),
@@ -39,6 +43,5 @@ volumes:
   db:
 '''
 # Values come from your shell's environment at load time, so the secret is
-# not in this file. Drop the `:-change-me` default in a real config: then a
-# missing variable stops the run instead of deploying a weak password.
-env = { DB_PASSWORD = "${APP_DB_PASSWORD:-change-me}" }
+# not in this file. A missing variable stops the run.
+env = { DB_PASSWORD = "${APP_DB_PASSWORD}" }

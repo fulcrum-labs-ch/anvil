@@ -1,4 +1,7 @@
 # examples/forgejo.toml — a Forgejo git forge behind [tls] (nginx + Let's Encrypt).
+# Start: existing admin with key SSH + NOPASSWD sudo and DNS for the git domain.
+# Edit: host, domain and email; export the four Forgejo secrets below.
+# Verify: HTTPS login and a git clone, then `anvil check`.
 #
 #   export FORGEJO_SECRET_KEY=... FORGEJO_INTERNAL_TOKEN=... FORGEJO_JWT_SECRET=...
 #   export FORGEJO_ADMIN_PASSWORD=...
@@ -38,12 +41,11 @@ domain = "git.example.com"
 # require_signin_view = true     # hide everything from anonymous visitors
 # actions = true                 # Forgejo Actions (off by default; bring your own runner)
 # database = "postgres"          # needs db_password; the server must exist
-# Drop the `:-...` defaults in a real config: a missing variable then stops
-# the run instead of deploying a known secret.
-secret_key = "${FORGEJO_SECRET_KEY:-change-me}"
-internal_token = "${FORGEJO_INTERNAL_TOKEN:-change-me}"
-jwt_secret = "${FORGEJO_JWT_SECRET:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA}"
+# Missing variables stop the run; keep the generated values in a secret store.
+secret_key = "${FORGEJO_SECRET_KEY}"
+internal_token = "${FORGEJO_INTERNAL_TOKEN}"
+jwt_secret = "${FORGEJO_JWT_SECRET}"
 # Created once, if missing. Forgejo asks for a new password at first login.
 admin_username = "forgeadmin"
 admin_email = "admin@example.com"
-admin_password = "${FORGEJO_ADMIN_PASSWORD:-change-me}"
+admin_password = "${FORGEJO_ADMIN_PASSWORD}"

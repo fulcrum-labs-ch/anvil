@@ -1,4 +1,7 @@
 # examples/fresh-vps.toml — the first config in docs/01_tutorial.md (section 2)
+# Start: a fresh supported VPS with root password/key access and a snapshot.
+# Edit: address, identity_file and the new admin's public key.
+# Verify: admin SSH + sudo, switch [host] user to admin, then `anvil check`.
 # for a brand-new VPS: an admin user, locked-down SSH, a default-deny
 # firewall, automatic security updates.
 #

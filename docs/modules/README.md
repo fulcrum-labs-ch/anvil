@@ -2,7 +2,8 @@
 
 Detail for operating one module, beyond the summary in
 [04_modules.md](../04_modules.md) and the fields in
-[05_configuration.md](../05_configuration.md).
+[05_configuration.md](../05_configuration.md). For a complete config, start
+with [examples by goal](../../examples/README.md).
 
 | Module | Guide |
 |---|---|

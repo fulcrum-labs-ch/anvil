@@ -20,7 +20,7 @@ Every diagram here is a PNG still of a self-contained SVG page in
 | Module registry | `src/modules/` | one `Module` per enabled section; each returns a `Declaration` |
 | Plan | `src/order.rs` | topological sort with the safety edges: firewall after sshd, updates last |
 | Engine | `src/engine.rs` | renders probe, apply and rollback bash from a `Declaration`; parses the marker lines |
-| Transport | `src/ssh.rs`, `src/local.rs` | system `ssh` with ControlMaster, script on stdin, `sudo -n` when not root; plain `bash -s` for the one local module |
+| Transport | `src/ssh.rs`, `src/local.rs` | system `ssh` with ControlMaster, script on stdin, `sudo -n` when not root; plain `bash -s` for local provider modules (`hetzner`, `netcup`) |
 
 Nothing runs on the host but bash under `set -euo pipefail`. The host keeps
 the managed files, a `<path>.anvil.bak` beside each one that existed before,
@@ -41,9 +41,10 @@ and a per-run manifest under `/var/lib/anvil/runs/`.
    that reloads a service validates first (`sshd -t`, `nginx -t`, …). A failed
    validation restores the backups it took, deletes the files it created, and
    reports `FAILED:` without reloading.
-5. Containment: after an sshd, ssh_crypto or tailscale failure the firewall
-   and hetzner are skipped,
-   and `updates` runs only after a clean run.
+5. Containment: a pending firewall or provider-firewall step is skipped after
+   an sshd, ssh_crypto or tailscale failure. By default the firewall runs before
+   tailscale, so a tailscale failure normally fences only the provider
+   firewalls. `updates` runs only after a clean run.
 6. Report per host. Exit 1 if anything failed.
 
 `--no-check` skips step 3. `--dry-run` stops after step 2 and prints the
@@ -103,7 +104,8 @@ JSON or NDJSON.
 - `check` reports an out-of-band edit as `DRIFTED:`; the next `apply`
   converges only that.
 - `rollback` restores the backup or deletes the file, returning it to
-  untouched. Commands are not undone: installed packages, created users and
-  ufw rules stay. See [03_operations.md](03_operations.md#rolling-back).
+  untouched. Commands are not generally undone: installed packages, created
+  users and ufw rules normally stay, though module-specific cleanup can remove
+  service users. See [03_operations.md](03_operations.md#rolling-back).
   What each module leaves behind over time:
   [design/host-hygiene.md](design/host-hygiene.md).
