@@ -20,38 +20,6 @@ use super::Module;
 /// Compose project name (upstream's `name:`, so its volumes keep their names).
 const NAME: &str = "itsaplan";
 
-/// Mozilla's Public Suffix List, vendored verbatim (MPL-2.0; refresh from
-/// <https://publicsuffix.org/list/public_suffix_list.dat>).
-const PUBLIC_SUFFIX_LIST: &str = include_str!("public_suffix_list.dat");
-
-/// How many trailing labels of the lowercase `host` are a public suffix, by
-/// the PSL algorithm: an exception rule wins, else the longest matching rule
-/// (`*` matches one label), else the TLD alone.
-/// shortcut: rules are matched as written, so a punycode (`xn--`) host never
-/// matches a Unicode rule and gets the one-label default.
-fn public_suffix_labels(host: &str) -> usize {
-    let labels: Vec<&str> = host.rsplit('.').collect();
-    let matches = |rule: &str| {
-        let r: Vec<&str> = rule.rsplit('.').collect();
-        r.len() <= labels.len() && r.iter().zip(&labels).all(|(r, l)| *r == "*" || r == l)
-    };
-    let mut longest = 1;
-    for line in PUBLIC_SUFFIX_LIST.lines() {
-        let rule = line.split_whitespace().next().unwrap_or("");
-        if rule.is_empty() || rule.starts_with("//") {
-            continue;
-        }
-        if let Some(exception) = rule.strip_prefix('!') {
-            if matches(exception) {
-                return exception.split('.').count() - 1;
-            }
-        } else if matches(rule) {
-            longest = longest.max(rule.split('.').count());
-        }
-    }
-    longest
-}
-
 /// The session cookie's `Domain`: the deepest parent the two hostnames share
 /// (`.example.com` for `plan.` + `plan-api.`, and for an apex `example.com` +
 /// `api.`), or `None` when that parent is a public suffix (`.co.uk`, `.com`),
@@ -64,11 +32,11 @@ pub fn cookie_domain(domain: &str, api_domain: &str) -> Option<String> {
         .take_while(|(x, y)| x == y)
         .map(|(x, _)| x)
         .collect();
-    if common.len() <= public_suffix_labels(&d).max(public_suffix_labels(&a)) {
-        return None;
-    }
     common.reverse();
-    Some(format!(".{}", common.join(".")))
+    let parent = common.join(".");
+    // No registrable domain inside a public suffix: browsers refuse it.
+    psl::domain_str(&parent)?;
+    Some(format!(".{parent}"))
 }
 
 pub struct ItsaplanModule {
@@ -397,6 +365,12 @@ mod tests {
                 Some(".me.github.io"),
             ),
             ("a.foo.ck", "b.foo.ck", None),
+            ("a.xn--55qx5d.cn", "b.xn--55qx5d.cn", None),
+            (
+                "plan.example.xn--55qx5d.cn",
+                "api.example.xn--55qx5d.cn",
+                Some(".example.xn--55qx5d.cn"),
+            ),
             ("plan.www.ck", "api.www.ck", Some(".www.ck")),
             ("example.com", "api.other.com", None),
         ] {
@@ -409,21 +383,6 @@ mod tests {
         assert!(module()
             .compose_content()
             .contains("COOKIE_DOMAIN: \".example.com\"\n"));
-    }
-
-    #[test]
-    fn public_suffix_follows_the_psl_rules() {
-        for (host, n) in [
-            ("plan.example.com", 1),
-            ("plan.example.co.uk", 2),
-            ("x.y.foo.ck", 2),
-            ("www.ck", 1),
-            ("a.www.ck", 1),
-            ("me.github.io", 2),
-            ("host.invalid-tld", 1),
-        ] {
-            assert_eq!(public_suffix_labels(host), n, "{host}");
-        }
     }
 
     #[test]
