@@ -99,7 +99,8 @@ model, an interactive terminal (Orca panes, `ssh -t`; not `-p`), and no
 once to confirm **Yes, turn on Code Mode**. Orca reopens panes with
 `--resume`: a session started before Code Mode resumes without it (start a
 new one), and one started with it refuses to resume once it is off — so
-`false` (it writes `"0"`, which wins over any `"1"`) breaks those panes.
+`false` (it writes `"0"`, which wins over any `"1"`) breaks those panes. Removing the option, or `anvil rollback`, leaves the value as it is.
+A toggle only rewrites the setting; it does not re-run the installers.
 
 OpenCode has no global switch: v2 wraps each `opencode_mcp` server's tools in
 its own code mode by default (per server `codemode = false` opts out); with

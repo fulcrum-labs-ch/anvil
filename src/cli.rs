@@ -2101,7 +2101,7 @@ claude_marketplaces = ["anthropics/claude-plugins-official"]
 claude_plugins = ["commit-commands@claude-plugins-official"]
 opencode_plugins = ["@example-org/example-plugin"]
 opencode_mcp = { example-mcp = ["npx", "-y", "example-mcp@latest", "server", "--agent", "opencode"] }
-claude_code_mode = true                    # experimental Code Mode in ~/.claude/settings.json env
+# claude_code_mode = true                  # opt-in: experimental Code Mode in ~/.claude/settings.json env
 # setup = { url = "https://github.com/owner/setup-repo.git", rev = "<40 hex>", run = "install.sh" }
 cpu_quota = "400%"                         # caps on everything the agent runs
 memory_max = "12G"

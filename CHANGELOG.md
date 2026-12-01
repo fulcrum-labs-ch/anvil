@@ -71,7 +71,8 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 - `[coding_agents] claude_code_mode`: sets Claude Code's experimental Code
   Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`) in the agent user's
-  `~/.claude/settings.json` `env`.
+  `~/.claude/settings.json` `env`, as its own step: toggling it never re-runs
+  the installers. The starter config leaves it commented out.
 - `[tailscale] ssh = true`: enables Tailscale SSH (`tailscale set --ssh`).
   `tailscale up` passes the node's current `--ssh` value and never changes
   it. With `tailnet_only_ssh`, it waits until the cutover is done. anvil
@@ -300,6 +301,7 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `coding_agents` `opencode_mcp`: the `opencode.json` write goes through a unique private temp file in the same directory and keeps the existing file's mode; a fixed `opencode.json.tmp` could collide between overlapping applies, and the replace reset a stricter mode.
 - `coding_agents` `orca_server`: apply strips the setuid/setgid bits the `orca-ide` `.deb` sets (`/opt/Orca/chrome-sandbox`) right after installing it. `suid` runs earlier, so an Orca install or upgrade left `suid` drifted until a second apply (#25).
 - `github_runner` ephemeral: on Ubuntu 24.04+, apply adds a sysbox-fs mount rule to `/etc/apparmor.d/local/fusermount3` (existing lines kept, rollback restores) and reloads the profile; its AppArmor profile denied the mount and no sandbox started.
 - `github_runner` ephemeral: apply never restarts a slot over its sandbox (it killed a running job). A new image, minter or limits take effect from the next job; a changed slot unit restarts the slot after its job. On a host from before this fix, restart idle slots once after the first apply.
