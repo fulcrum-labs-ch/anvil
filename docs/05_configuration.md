@@ -690,7 +690,8 @@ removed and the project taken down; one that existed before is restored to
 that original content and restarted. The `postgres-data`, `minio-data` and
 `db-backups` volumes stay either way, and migrations are not undone (each
 upgrade dumps the database into `db-backups` first). To go back one release,
-set the old `version` and apply. An existing compose project named
+set the old `version` and apply, if that release can run on the migrated
+schema; otherwise restore the dump. An existing compose project named
 `itsaplan` (e.g. from upstream's own compose file) is adopted with its
 volumes.
 
