@@ -1011,9 +1011,6 @@ impl Module for CodingAgentsModule {
             decl = decl.command(self.agent_install(i, &args));
         }
         decl = decl.command(self.linger());
-        if let Some(on) = self.cfg.claude_code_mode {
-            decl = decl.command(self.code_mode(on));
-        }
         decl = decl.command(self.lists());
         let mut reload = Vec::new();
         let mut rollback_first = Vec::new();
@@ -1065,6 +1062,11 @@ impl Module for CodingAgentsModule {
             // the reload starts the new one (one server, one port).
             reload.push(self.orca_migrate_legacy());
             reload.push(self.user_unit_reload(ORCA_UNIT_PATH, ORCA_UNIT, "__orca_new"));
+        }
+        // Last: a malformed settings file fails only this step, and a failure
+        // earlier leaves the setting untouched.
+        if let Some(on) = self.cfg.claude_code_mode {
+            decl = decl.command(self.code_mode(on));
         }
         if !rollback_first.is_empty() {
             decl = decl.rollback_first(rollback_first.concat());
@@ -1906,6 +1908,12 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
                 .find(|c| c.describe.starts_with("Claude Code Mode"))
         };
         assert!(cmd("").is_none());
+        let last = module(&format!("{WIDE}claude_code_mode = true\n{ORCA}"))
+            .declaration()
+            .commands
+            .pop()
+            .unwrap();
+        assert!(last.describe.starts_with("Claude Code Mode"));
         for (t, v) in [("true", 1), ("false", 0)] {
             let c = cmd(&format!("claude_code_mode = {t}")).unwrap();
             let args = format!(
