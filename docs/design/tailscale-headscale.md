@@ -23,29 +23,33 @@ Status: **decided 2026-10-31** — Tailscale SaaS now, Headscale later. See "Dec
 
 ## 1. How it works today
 
-### `[tailscale]` (`src/modules/tailscale.rs`, `docs/05_configuration.md:306`)
+### `[tailscale]` (`src/modules/tailscale.rs`, `docs/05_configuration.md:582`)
 
 | Field | Effect | Where |
 |---|---|---|
-| `login_server` | `tailscale up --login-server` | `tailscale.rs:64-72` |
-| `auth_key` | `tailscale up --auth-key`; read from `${TAILSCALE_AUTH_KEY}` per `docs/05_configuration.md:47` | `tailscale.rs:73-75` |
-| `hostname`, `accept_routes` | passed to `tailscale up` | `tailscale.rs:76-83` |
-| `tailnet_only_ssh` | adds a 3rd command that re-scopes SSH to `tailscale0` | `tailscale.rs:159-163`, `:107-147` |
+| `login_server` | `tailscale up --login-server` | `tailscale.rs:110-115` |
+| `auth_key` | `tailscale up --auth-key file:…`; read from `${TAILSCALE_AUTH_KEY}` per `docs/05_configuration.md:56` | `tailscale.rs:116-126` |
+| `hostname`, `accept_routes` | passed to `tailscale up` | `tailscale.rs:127-129`, `:135-139` |
+| `tailnet_only_ssh` | adds a command that re-scopes SSH to `tailscale0` | `tailscale.rs:307-311`, `:186-237` |
+| `ssh` | adds a last command that turns on Tailscale SSH (`tailscale set --ssh`) | `tailscale.rs:312-314`, `:251-277` |
 
 Commands it runs on the host:
 
-1. Install from the pinned `pkgs.tailscale.com` apt repo, `signed-by=` keyring (`tailscale.rs:40-55`). Good: no `curl | sh`.
-2. `tailscale up …`. Detect is `tailscale status` **plus** a `tailscale debug prefs` grep for the configured `ControlURL` (`tailscale.rs:87-93`). This catches a node joined to the wrong server.
-3. (opt-in) `tailnet_only_ssh`: if `tailscale ip -4` returns an address, add `ufw allow in on tailscale0 … port N` and delete the world `allow`/`limit` rules. Otherwise print "tailnet not confirmed up" and change nothing (`tailscale.rs:131-137`).
+1. Install from the pinned `pkgs.tailscale.com` apt repo, `signed-by=` keyring (`tailscale.rs:81-97`). Good: no `curl | sh`.
+2. `tailscale up …`. Detect is `tailscale status` **plus** a `tailscale debug prefs` grep for the configured `ControlURL` (`tailscale.rs:143-149`). This catches a node joined to the wrong server. The converge first reads `tailscale debug prefs` and passes the node's current `--ssh=<value>`, so `up` never changes Tailscale SSH; an unreadable prefs fails the run instead of reading as "off" (`tailscale.rs:130-134`, `:152-158`).
+3. (opt-in) `tailnet_only_ssh`: only when an established SSH session arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`), add `ufw allow in on tailscale0 … port N` and delete the world `allow`/`limit` rules. Otherwise say why and change nothing (`tailscale.rs:216-228`).
+4. (opt-in) `ssh`: `tailscale set --ssh`, detect `"RunSSH": true` in `tailscale debug prefs` (`tailscale.rs:35-36`, `:251-277`). Declared last; with `tailnet_only_ssh` on it waits until the cutover is done, since the cutover's proof is an sshd session that Tailscale SSH would take over. No `--accept-risk=lose-ssh`: if anvil's own session comes over the tailnet, tailscale refuses and the run reports `FAILED:` with the manual step. anvil never turns it off (`ssh = false` leaves the pref alone; rollback does not undo commands).
 
 ### Gaps and risks
 
-1. **"Up" is not "reachable".** The gate at `tailscale.rs:118`/`:131` is `tailscale ip -4` non-empty. That is true as soon as the node has joined, even if:
+As found by the study (line references are to the code at that time). Since fixed: 1 (the gate is now an SSH session arriving on a tailnet IP, `tailscale.rs:194-202`) and 2 (`rollback_script` re-opens SSH, `tailscale.rs:38-61`, `:315-317`).
+
+1. **(Fixed: the gate is now a tailnet SSH session.) "Up" was not "reachable".** The study found the gate was `tailscale ip -4` non-empty, which is true as soon as the node has joined, even if:
    - the operator's laptop is not on the tailnet,
    - an ACL denies the operator,
    - the coordination server is unreachable from the operator.
 
-   The world rule is then deleted and new public SSH connections fail. Established sessions survive (ufw's conntrack accept), but the next login does not. This is the largest risk in the current code.
+   The world rule is now deleted only when an established SSH session on the configured port arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`, `tailscale.rs:194-202`); a tailnet IP alone changes nothing. The remaining risk comes after cutover: if the operator later cannot reach the tailnet, new public SSH logins cannot reach the node. Established sessions survive (ufw's conntrack accept), but the next login does not.
 2. **No rollback for tailscale.** The declaration has no `rollback_script` (`tailscale.rs:155-165`). `rollback --only tailscale` does nothing. A full rollback re-opens SSH only because firewall's rollback re-allows the restored `sshd -T` port. That is a side effect, not a design. Also `docs/03_operations.md` says commands are not undone.
 3. **Node stays joined after rollback.** Nothing logs the node out or removes it from the tailnet.
 4. **(Fixed: now `--auth-key file:…`.) `auth_key` was a one-shot secret in `tailscale up` args**, visible in process listings on the host while it runs. The value is single-quoted via `shell_escape` (good), but it is still on the command line.
@@ -502,7 +506,7 @@ Dependencies: T1 before anything that enables `tailnet_only_ssh` in production. 
 - **Headscale version behaviour:** the `0.23.0` default and whether `headscale users create` / `preauthkeys create --user <name>` still take a name (vs an ID) on current releases. Not checked against release notes.
 - **Headscale ACME ports:** that headscale's native ACME needs 80 and 443 — assumed from general knowledge; check the headscale docs for your version.
 - **Tailscale default ports** (WireGuard 41641, STUN 3478): from general knowledge; not re-fetched.
-- **`tailscale up` with changed flags:** whether re-running it with new flags needs `--reset`. Not tested.
+- **`tailscale up` with changed flags:** tailscale refuses a re-`up` that does not name every non-default flag already set (e.g. `--ssh` once RunSSH is on), so anvil passes the node's current `--ssh` value (PR #23). Whether changing other flags needs `--reset` is not tested.
 - **Auth-key argv handling:** whether `--auth-key file:…` is supported by the installed Tailscale version. Not verified.
 - **Tailscale packages for Debian 13 (trixie):** whether `pkgs.tailscale.com` publishes a trixie repo. Not checked; the test box will show it.
 - **Headscale behaviour with an unreachable public DERP map at startup:** not tested.
