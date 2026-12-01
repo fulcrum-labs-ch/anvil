@@ -30,10 +30,10 @@ $EDITOR fresh-vps-cis.toml
 ```
 
 PAM changes affect every login, so open a spare session first and keep it
-open until you have checked that a fresh login still works. Replace `<admin>`
-and the identity path throughout with your `[host]` values. This command
-starts one in the background (`-M` makes it the master connection, `-fN`
-backgrounds it without a shell):
+open until you have checked that a fresh login still works. Replace `<admin>`,
+`203.0.113.10` and the identity path throughout with your `[host]` values. This
+command starts one in the background (`-M` makes it the master connection,
+`-fN` backgrounds it without a shell):
 
 ```console
 $ ssh -M -S ~/.ssh/spare.sock -o ControlPersist=60m -fN \
