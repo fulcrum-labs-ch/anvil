@@ -6,12 +6,12 @@ Status: **decided 2026-10-31** — Tailscale SaaS now, Headscale later. See "Dec
 
 - **Control plane: Tailscale SaaS**, `login_server` empty. Headscale stays the option for when the fleet grows (§2); plain WireGuard was the zero-dependency alternative considered for a single server.
 - **Fixed on the way:** under the CIS `umask 027` the Tailscale apt key landed 0640 and Debian 13's apt (`sqv` as `_apt`) could not read it (`75809c2`, also for `vector`).
-- **Shipped:** T1 (tighten only when an established SSH session on the configured port arrives on one of the node's tailnet IPs, `tailscale.rs:194-202`) and T9 plus the crowdsec equivalent (never ban tailnet IPs). The reachability check is host-side (`ss` vs `tailscale ip`), so no new config field such as `tailnet_only_ssh_confirm` is needed.
+- **Shipped:** T1 (tighten only when an established TCP connection to the configured SSH port arrives on one of the node's tailnet IPs, `tailscale.rs:194-202`) and T9 plus the crowdsec equivalent (never ban tailnet IPs). The reachability check is host-side (`ss` vs `tailscale ip`), so no new config field such as `tailnet_only_ssh_confirm` is needed.
 
 ## TL;DR
 
 - **Goal:** SSH to every server only over a private WireGuard network (a "tailnet"). Public port 22 closes.
-- **Today:** anvil can join a node to a tailnet and, with `tailnet_only_ssh = true`, drop the public SSH rule. It does so only once an established SSH session on the configured port arrives on one of the node's tailnet IPs; a tailnet IP alone changes nothing. Remaining risk: after cutover, if the operator cannot reach the tailnet, new public SSH logins cannot reach the node, while established sessions keep working.
+- **Today:** anvil can join a node to a tailnet and, with `tailnet_only_ssh = true`, drop the public SSH rule. It does so only once an established TCP connection to the configured SSH port arrives on one of the node's tailnet IPs. The check does not authenticate the peer, so a connection that never logs in also triggers it. A tailnet IP alone changes nothing. Remaining risk: after cutover, if the operator cannot reach the tailnet, new public SSH logins cannot reach the node, while established sessions keep working.
 - **Recommend:**
   1. Run Headscale on its **own small box**, *not* tailnet-only (so you can still reach it if the tailnet is broken).
   2. Join servers with **one-off, tagged, non-ephemeral** pre-auth keys, passed as `${ENV}`.
