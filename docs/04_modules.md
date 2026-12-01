@@ -18,8 +18,8 @@ Modules run in a topologically sorted order seeded by per-module waves:
 
 ```
 users → packages → sshd → ssh_crypto → kernel → kernel_modules → pam →
-process → dns → suid → filesystem → auditd → fail2ban → crowdsec →
-firewall → docker / podman → apps_resources → tls → caddy → ci_resources → containers → forgejo → github_runner →
+process → dns → suid → filesystem → auditd → crowdsec →
+firewall → docker / podman → apps_resources → tls → caddy → ci_resources → containers → forgejo → fail2ban → github_runner →
 forgejo_runner → headscale → tailscale → greptimedb → vector → beszel → restic → hetzner →
 netcup → coding_agents → lynis → updates
 ```
@@ -83,7 +83,7 @@ These constraints are **hard edges** that no `order_override` or
 - **kernel** — network-hardening sysctls in `/etc/sysctl.d/99-anvil-kernel.conf`
   (plus `dmesg`/kptr restrictions and `extra_sysctl`); keys the running
   kernel rejects are tolerated.
-- **hetzner** — the one **local** module: drives the `hcloud` CLI to create/
+- **hetzner** — a **local** module: drives the `hcloud` CLI to create/
   update a Hetzner Cloud firewall and apply it to the server. Keeps the
   effective SSH port open, and TCP 22 during a port cutover, unless
   `keep_public_ssh = false` (tailnet-only nodes; see

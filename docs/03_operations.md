@@ -144,8 +144,9 @@ anvil rollback -c harden.toml --only sshd # or just one module
 
 Before you run it on a live host:
 
-- **Commands are not undone.** Installed packages, created users and ufw
-  rules stay.
+- **Commands are not generally undone.** Installed packages, created users
+  and ufw rules normally stay; module-specific cleanup can remove service
+  users that a module created.
 - **Rolling back `sshd` re-allows root and password login at once**, if the
   original config allowed them. Keep a second session open.
 - **`users` is refused** while anvil logs in as an account it created,

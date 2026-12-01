@@ -102,7 +102,8 @@ An unreadable host yields `{ "host": …, "error": … }` and exit `1`.
 
 Return each selected module to how the host was **before anvil first touched
 it**: restore original files, delete files anvil created, and reload the
-affected services. Commands are not undone. Details: [02_concepts.md](02_concepts.md).
+affected services. Commands are not generally undone; module-specific cleanup
+can remove service users. Details: [02_concepts.md](02_concepts.md).
 
 - `--only a,b` rolls back just those modules; `--dry-run` prints the scripts
   without connecting.

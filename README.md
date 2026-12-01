@@ -85,8 +85,8 @@ recovery options and the CIS profile.
 ## What it does
 
 36 opt-in modules: SSH, firewall, PAM, kernel, auditing and updates through a
-**CIS Level 1 profile**, plus Docker or Podman, self-hosted **CI runners in
-throwaway sandboxes**, Forgejo, **coding agents** (Claude Code, OpenCode, Orca),
+**CIS Level 1 profile**, plus Docker or Podman, self-hosted **CI runners with
+optional throwaway sandboxes**, Forgejo, **coding agents** (Claude Code, OpenCode, Orca),
 monitoring and backups. [Full list →](docs/04_modules.md)
 
 The CIS profile, Lynis score and coverage report measure different things;

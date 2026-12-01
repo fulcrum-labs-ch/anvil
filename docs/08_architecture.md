@@ -103,7 +103,8 @@ JSON or NDJSON.
 - `check` reports an out-of-band edit as `DRIFTED:`; the next `apply`
   converges only that.
 - `rollback` restores the backup or deletes the file, returning it to
-  untouched. Commands are not undone: installed packages, created users and
-  ufw rules stay. See [03_operations.md](03_operations.md#rolling-back).
+  untouched. Commands are not generally undone: installed packages, created
+  users and ufw rules normally stay, though module-specific cleanup can remove
+  service users. See [03_operations.md](03_operations.md#rolling-back).
   What each module leaves behind over time:
   [design/host-hygiene.md](design/host-hygiene.md).
