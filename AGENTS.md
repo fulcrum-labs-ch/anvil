@@ -10,7 +10,11 @@ map for humans. `CLAUDE.md` only points here. Humans: see also
 - **Anything against a real host**: `scripts/acceptance.sh`, `anvil apply` /
   `rollback`, or ssh to any server. A wrong sshd/firewall step locks people
   out. Only disposable test boxes, and only when asked.
-- **Paid resources**: creating cloud servers, firewalls, DNS records.
+- **Cloud resources**: creating, changing or deleting servers, firewalls or
+  DNS records. They cost money and carry live traffic.
+- **System changes on the machine you run on**: `sudo`, `apt`, `systemctl`,
+  docker, or running a generated apply/rollback script locally. It may be a
+  live server.
 - **Renaming a shipped drop-in, unit or TOML field.** Drift, rollback and users'
   configs key on them.
 - **Rewriting history or deleting data.**
@@ -88,7 +92,8 @@ Real host: `scripts/acceptance.sh <user@host>` hardens an existing
 disposable Debian 13 / Ubuntu 26.04 box (apply, idempotency, CIS, reboot, PAM,
 drift, port move, rollback; `--dry-run` prints every command). It is the only
 test that touches a real apt/sshd/systemd — run it after changing any module's
-install or detect logic. Every step's host effect: `docs/design/acceptance.md`.
+install or detect logic. Agents: only when asked (see Never). Every step's host
+effect: `docs/design/acceptance.md`.
 
 ## Repository layout
 
