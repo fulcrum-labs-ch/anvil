@@ -1,9 +1,18 @@
-//! Personal agent files (local notes, skills, agent config) never get
-//! committed. `.gitignore` covers them; this test catches a `git add -f`.
+//! Personal agent files (local notes, skills, agent config) and the retired
+//! private ops paths never get committed. `.gitignore` covers them; this test
+//! catches a `git add -f`.
 
 use std::process::Command;
 
-const PRIVATE: [&str; 3] = [".opencode", ".claude/skills", "*.local.md"];
+const PRIVATE: [&str; 7] = [
+    ".ops",
+    "docs/plan",
+    "docs/capabilities",
+    "tasks.md",
+    ".opencode",
+    ".claude/skills",
+    "*.local.md",
+];
 
 #[test]
 fn no_personal_agent_file_is_tracked() {
