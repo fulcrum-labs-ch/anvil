@@ -216,8 +216,9 @@ These constraints are **hard edges** that no `order_override` or
   Postgres, RustFS and the four release images pinned to `version`; web and
   api published on 127.0.0.1 only, for two `[caddy]` sites. The first
   account to register becomes admin, so those sites must carry `allow` or
-  `basic_auth` until `owner_registered = true`. Secrets go to the 0600 `.env`. Docker hosts only; rollback takes the project down and keeps
-  its volumes. `[containers.compose.itsaplan]` is reserved.
+  `basic_auth` until `owner_registered = true`. Secrets go to the 0600 `.env`. Docker hosts only. Rolling back the creating run takes the
+  project down and keeps its volumes; rolling back a later change restarts
+  the previous compose file and does not undo migrations. `[containers.compose.itsaplan]` is reserved.
 - **vector** — Vector config `/etc/vector/vector.toml` + unit, shipping
   the journal, host and cgroup metrics into GreptimeDB (pinned apt repo —
   never `curl | sh`); rollback stops it. See [Monitoring](modules/monitoring.md).

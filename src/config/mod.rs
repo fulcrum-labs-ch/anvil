@@ -1702,12 +1702,16 @@ fn validate_itsaplan(
         }
     }
     if !i.owner_registered {
-        let ports = [i.web_port, i.api_port].map(|p| format!(":{p}"));
-        let open = caddy.into_iter().flat_map(|c| &c.sites).find(|s| {
-            ports.iter().any(|p| s.upstream.ends_with(p.as_str()))
-                && s.allow.is_empty()
-                && s.basic_auth.is_none()
-        });
+        // Parsed, not string-matched: Caddy reads `:03100` as port 3100.
+        let fronts = |up: &str| {
+            up.rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .is_some_and(|p| p == i.web_port || p == i.api_port)
+        };
+        let open = caddy
+            .into_iter()
+            .flat_map(|c| &c.sites)
+            .find(|s| fronts(&s.upstream) && s.allow.is_empty() && s.basic_auth.is_none());
         if let Some(s) = open {
             return Err(AnvilError::Validation(format!(
                 "[[caddy.site]] {} fronts [itsaplan] for everyone, and the first account to \
@@ -4596,6 +4600,8 @@ mod tests {
         assert!(err.to_string().contains("owner_registered"), "{err}");
         let open_web = format!("{ok}[caddy]\n{}", site("plan.example.com", 3101, ""));
         assert!(host_plus(&open_web).validate().is_err(), "open web site");
+        let zero_padded = open_web.replace(":3101", ":03101");
+        assert!(host_plus(&zero_padded).validate().is_err(), "port 03101");
         // Restricted sites, an unrelated open site, or no caddy at all pass.
         let restricted = format!(
             "{ok}[caddy]\n{}{}{}",

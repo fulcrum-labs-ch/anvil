@@ -194,8 +194,9 @@ impl ItsaplanModule {
              \x20 minio-data:\n\
              \x20 db-backups:\n",
             v = c.version,
-            domain = c.domain,
-            api_domain = c.api_domain,
+            // Browsers send lowercase origins; upstream compares them verbatim.
+            domain = c.domain.to_ascii_lowercase(),
+            api_domain = c.api_domain.to_ascii_lowercase(),
             api_port = c.api_port,
             web_port = c.web_port,
             cookie = cookie_domain(&c.domain, &c.api_domain).unwrap_or_default(),
@@ -355,6 +356,10 @@ mod tests {
         ] {
             assert_eq!(cookie_domain(d, a).as_deref(), want, "{d} + {a}");
         }
+        let mut upper = module();
+        upper.cfg.domain = "Plan.Example.com".into();
+        let y = upper.compose_content();
+        assert!(y.contains("APP_URL: https://plan.example.com\n"), "{y}");
         assert!(module()
             .compose_content()
             .contains("COOKIE_DOMAIN: \".example.com\"\n"));
