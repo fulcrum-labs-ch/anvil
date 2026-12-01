@@ -596,7 +596,9 @@ target it cannot parse. It steps from the minor that last served that
 `db_path` (recorded in the root-owned `/var/lib/anvil/headscale-served`
 once headscale answers after a clean restart, i.e. after its migrations
 ran), so a package that was installed but never served does not count; a
-daemon still running a replaced binary is restarted. Without a record (hosts
+daemon still running a replaced binary shows as drift and is restarted. The
+record also keeps the highest minor ever started on that database (it may
+have migrated it without serving), and no downgrade goes below it. Without a record (hosts
 set up before it) it takes the installed package's version only while
 headscale runs that binary with this database open, and otherwise refuses:
 start headscale on its installed version once, then apply again. The record
