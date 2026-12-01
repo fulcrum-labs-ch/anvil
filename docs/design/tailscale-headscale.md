@@ -6,12 +6,12 @@ Status: **decided 2026-10-31** — Tailscale SaaS now, Headscale later. See "Dec
 
 - **Control plane: Tailscale SaaS**, `login_server` empty. Headscale stays the option for when the fleet grows (§2); plain WireGuard was the zero-dependency alternative considered for a single server.
 - **Fixed on the way:** under the CIS `umask 027` the Tailscale apt key landed 0640 and Debian 13's apt (`sqv` as `_apt`) could not read it (`75809c2`, also for `vector`).
-- **In review:** T1 (tighten only when SSH arrives over the tailnet) and T9 plus the crowdsec equivalent (never ban tailnet IPs). The reachability check is host-side (`ss` vs `tailscale ip`), so no new config field such as `tailnet_only_ssh_confirm` is needed.
+- **Shipped:** T1 (tighten only when an established TCP connection to the configured SSH port arrives on one of the node's tailnet IPs, `tailscale.rs:194-202`) and T9 plus the crowdsec equivalent (never ban tailnet IPs). The reachability check is host-side (`ss` vs `tailscale ip`), so no new config field such as `tailnet_only_ssh_confirm` is needed.
 
 ## TL;DR
 
 - **Goal:** SSH to every server only over a private WireGuard network (a "tailnet"). Public port 22 closes.
-- **Today:** anvil can join a node to a tailnet and, with `tailnet_only_ssh = true`, drop the public SSH rule. But it decides "safe to tighten" by checking only that *the node has a tailnet IP*. It never checks that *the operator can reach the node over the tailnet*. That is the lockout risk this design fixes first.
+- **Today:** anvil can join a node to a tailnet and, with `tailnet_only_ssh = true`, drop the public SSH rule. It does so only once an established TCP connection to the configured SSH port arrives on one of the node's tailnet IPs. The check does not authenticate the peer, so a connection that never logs in also triggers it. A tailnet IP alone changes nothing. Remaining risk: after cutover, if the operator cannot reach the tailnet, new public SSH logins cannot reach the node, while established sessions keep working.
 - **Recommend:**
   1. Run Headscale on its **own small box**, *not* tailnet-only (so you can still reach it if the tailnet is broken).
   2. Join servers with **one-off, tagged, non-ephemeral** pre-auth keys, passed as `${ENV}`.
@@ -37,19 +37,19 @@ Commands it runs on the host:
 
 1. Install from the pinned `pkgs.tailscale.com` apt repo, `signed-by=` keyring (`tailscale.rs:81-97`). Good: no `curl | sh`.
 2. `tailscale up …`. Detect is `tailscale status` **plus** a `tailscale debug prefs` grep for the configured `ControlURL` (`tailscale.rs:143-149`). This catches a node joined to the wrong server. The converge first reads `tailscale debug prefs` and passes the node's current `--ssh=<value>`, so `up` never changes Tailscale SSH; an unreadable prefs fails the run instead of reading as "off" (`tailscale.rs:130-134`, `:152-158`).
-3. (opt-in) `tailnet_only_ssh`: only when an established SSH session arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`), add `ufw allow in on tailscale0 … port N` and delete the world `allow`/`limit` rules. Otherwise say why and change nothing (`tailscale.rs:216-228`).
-4. (opt-in) `ssh`: `tailscale set --ssh`, detect `"RunSSH": true` in `tailscale debug prefs` (`tailscale.rs:35-36`, `:251-277`). Declared last; with `tailnet_only_ssh` on it waits until the cutover is done, since the cutover's proof is an sshd session that Tailscale SSH would take over. No `--accept-risk=lose-ssh`: if anvil's own session comes over the tailnet, tailscale refuses and the run reports `FAILED:` with the manual step. anvil never turns it off (`ssh = false` leaves the pref alone; rollback does not undo commands).
+3. (opt-in) `tailnet_only_ssh`: only when an established TCP connection to the configured SSH port arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`; the peer is not authenticated), add `ufw allow in on tailscale0 … port N` and delete the world `allow`/`limit` rules. Otherwise say why and change nothing (`tailscale.rs:216-228`).
+4. (opt-in) `ssh`: `tailscale set --ssh`, detect `"RunSSH": true` in `tailscale debug prefs` (`tailscale.rs:35-36`, `:251-277`). Declared last; with `tailnet_only_ssh` on it waits until the cutover is done, since the cutover's proof is a TCP connection to sshd's port over the tailnet, which Tailscale SSH would take over. No `--accept-risk=lose-ssh`: if anvil's own session comes over the tailnet, tailscale refuses and the run reports `FAILED:` with the manual step. anvil never turns it off (`ssh = false` leaves the pref alone; rollback does not undo commands).
 
 ### Gaps and risks
 
-As found by the study (line references are to the code at that time). Since fixed: 1 (the gate is now an SSH session arriving on a tailnet IP, `tailscale.rs:194-202`) and 2 (`rollback_script` re-opens SSH, `tailscale.rs:38-61`, `:315-317`).
+As found by the study (line references are to the code at that time). Since fixed: 1 (the gate is now a TCP connection to the SSH port arriving on a tailnet IP, `tailscale.rs:194-202`) and 2 (`rollback_script` re-opens SSH, `tailscale.rs:38-61`, `:315-317`).
 
-1. **(Fixed: the gate is now a tailnet SSH session.) "Up" was not "reachable".** The study found the gate was `tailscale ip -4` non-empty, which is true as soon as the node has joined, even if:
+1. **(Fixed: the gate is now a TCP connection to the SSH port over the tailnet.) "Up" was not "reachable".** The study found the gate was `tailscale ip -4` non-empty, which is true as soon as the node has joined, even if:
    - the operator's laptop is not on the tailnet,
    - an ACL denies the operator,
    - the coordination server is unreachable from the operator.
 
-   The world rule is now deleted only when an established SSH session on the configured port arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`, `tailscale.rs:194-202`); a tailnet IP alone changes nothing. The remaining risk comes after cutover: if the operator later cannot reach the tailnet, new public SSH logins cannot reach the node. Established sessions survive (ufw's conntrack accept), but the next login does not.
+   The world rule is now deleted only when an established TCP connection to the configured SSH port arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`, `tailscale.rs:194-202`). The check does not authenticate the peer, so a connection that never logs in also triggers it. A tailnet IP alone changes nothing. The remaining risk comes after cutover: if the operator later cannot reach the tailnet, new public SSH logins cannot reach the node. Established sessions survive (ufw's conntrack accept), but the next login does not.
 2. **No rollback for tailscale.** The declaration has no `rollback_script` (`tailscale.rs:155-165`). `rollback --only tailscale` does nothing. A full rollback re-opens SSH only because firewall's rollback re-allows the restored `sshd -T` port. That is a side effect, not a design. Also `docs/03_operations.md` says commands are not undone.
 3. **Node stays joined after rollback.** Nothing logs the node out or removes it from the tailnet.
 4. **(Fixed: now `--auth-key file:…`.) `auth_key` was a one-shot secret in `tailscale up` args**, visible in process listings on the host while it runs. The value is single-quoted via `shell_escape` (good), but it is still on the command line.
@@ -473,7 +473,7 @@ Acceptance: all of 3–7 pass on the test box; 8–11 recorded (pass or document
 
 | # | Title | Size |
 |---|---|---|
-| T1 | tailscale: gate tailnet-only SSH on a verified tailnet session, not `tailscale ip -4` — **in review** | M |
+| T1 | tailscale: gate tailnet-only SSH on a TCP connection to the SSH port arriving over the tailnet, not `tailscale ip -4` — **shipped** | M |
 | T2 | tailscale: rollback script (re-open SSH port, optional logout) | S |
 | T3 | tailscale: `auth_key` out of argv (file-based) — only after verifying the flag | S |
 | T4 | tailscale: fail when `tailnet_only_ssh` set without a firewall module | S |
@@ -481,7 +481,7 @@ Acceptance: all of 3–7 pass on the test box; 8–11 recorded (pass or document
 | T6 | headscale: `base_domain` as config; TLS via ACME option; document ports | M |
 | T7 | headscale: bump default version after verifying CLI and policy syntax | S |
 | T8 | headscale: Headplane warning in docs (Docker socket); keep default off | S |
-| T9 | fail2ban (and crowdsec): never ban tailnet ranges — **in review**, automatic with `[tailscale]`, no field | S |
+| T9 | fail2ban (and crowdsec): never ban tailnet ranges — **shipped**, automatic with `[tailscale]`, no field | S |
 | T10 | hetzner: `keep_public_ssh` field (default true) | S |
 | T11 | netcup: spike — verify REST API firewall endpoints from the SCP docs; no code | S |
 | T12 | netcup: opt-in module (curl+jq against the REST API, read-only probe first) | L |
