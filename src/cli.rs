@@ -2017,6 +2017,31 @@ tls = "tailscale"                          # "acme" (default) | "tailscale" | "d
 # dns_provider = "infomaniak"              # tls = "dns": ACME DNS-01 (Caddy built on the host)
 # dns_token = "${INFOMANIAK_API_TOKEN}"    # written to a root-only env file, never the Caddyfile
 
+[[caddy.site]]
+domain = "plan.example.com"
+upstream = "127.0.0.1:3101"
+allow = ["203.0.113.0/24"]                 # you only, until itsaplan.owner_registered
+
+[[caddy.site]]
+domain = "plan-api.example.com"
+upstream = "127.0.0.1:3100"
+allow = ["203.0.113.0/24"]                 # you only, until itsaplan.owner_registered
+
+# It's a Plan (itsaplan.dev) under Docker Compose; web/api on 127.0.0.1 behind
+# the two [caddy] sites above. The first account to register becomes the
+# admin: keep both sites behind `allow`/`basic_auth` until you have registered,
+# then set owner_registered = true (anvil refuses open sites before that).
+[itsaplan]
+domain = "plan.example.com"
+api_domain = "plan-api.example.com"
+# version = "1.13.0"                       # pinned image tag; api_port = 3100, web_port = 3101
+postgres_password = "replace-me"           # each: "${ENV}", from `openssl rand -hex 32`
+better_auth_secret = "replace-me"
+app_encryption_key = "replace-me"          # never change: stored credentials become unreadable
+s3_access_key_id = "itsaplan"
+s3_secret_access_key = "replace-me"
+# owner_registered = true
+
 [beszel]
 key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithYourHubKey"
 # hub_url = "https://beszel.example.com"   # + token: agent connects out, no open port

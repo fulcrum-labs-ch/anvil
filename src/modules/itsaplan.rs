@@ -1,0 +1,414 @@
+//! The `itsaplan` module: [It's a Plan](https://itsaplan.dev), a self-hosted
+//! issue tracker, as the internal compose project `itsaplan`, built by the
+//! `containers` module's machinery (one restart/validate/rollback path, the
+//! loopback-publish guard, a 0600 `.env`).
+//!
+//! The compose file follows upstream's `docker-compose.yml` (v1.13.0) with
+//! the release's images pinned, no `build:`, and web/api published on
+//! 127.0.0.1 only: front them with two `[caddy]` sites. Domains, ports and
+//! the version are validated at load and sit in the static, diffable
+//! compose file; the five secrets live only in the `.env` (never diffed).
+//! Rollback takes the project down; its named volumes (database,
+//! attachments, pre-migration dumps) are kept.
+
+use crate::config::schema::{ComposeProject, ContainersSection, ItsaplanSection};
+use crate::engine::Declaration;
+
+use super::containers::ContainersModule;
+use super::Module;
+
+/// Compose project name (upstream's `name:`, so its volumes keep their names).
+const NAME: &str = "itsaplan";
+
+/// The session cookie's `Domain`: the deepest parent the two hostnames share
+/// (`.example.com` for `plan.` + `plan-api.`, and for an apex `example.com` +
+/// `api.`), or `None` when that parent is a public suffix (`.co.uk`, `.com`),
+/// which browsers refuse as a cookie domain.
+pub fn cookie_domain(domain: &str, api_domain: &str) -> Option<String> {
+    let (d, a) = (domain.to_ascii_lowercase(), api_domain.to_ascii_lowercase());
+    let mut common: Vec<&str> = d
+        .rsplit('.')
+        .zip(a.rsplit('.'))
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x)
+        .collect();
+    common.reverse();
+    let parent = common.join(".");
+    // No registrable domain inside a public suffix: browsers refuse it.
+    psl::domain_str(&parent)?;
+    Some(format!(".{parent}"))
+}
+
+pub struct ItsaplanModule {
+    cfg: ItsaplanSection,
+    docker_distro: bool,
+    in_apps_slice: bool,
+}
+
+impl ItsaplanModule {
+    pub fn new(cfg: ItsaplanSection) -> Self {
+        Self {
+            cfg,
+            docker_distro: false,
+            in_apps_slice: false,
+        }
+    }
+
+    /// `[docker] source = "distro"` (see `ensure_engine`).
+    pub fn docker_distro(mut self, on: bool) -> Self {
+        self.docker_distro = on;
+        self
+    }
+
+    /// `[apps_resources]`: the compose unit joins `apps.slice`.
+    pub fn in_apps_slice(mut self, on: bool) -> Self {
+        self.in_apps_slice = on;
+        self
+    }
+
+    /// Upstream's stack. `${VAR}` comes from the `.env` ([`Self::env`]).
+    pub fn compose_content(&self) -> String {
+        let c = &self.cfg;
+        let db = "postgres://itsaplan:${POSTGRES_PASSWORD:?}@postgres:5432/itsaplan";
+        let s3 = "\x20     S3_ENDPOINT: http://minio:9000\n\
+                  \x20     S3_BUCKET: planner-attachments\n\
+                  \x20     S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?}\n\
+                  \x20     S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?}\n\
+                  \x20     S3_REGION: us-east-1\n";
+        let after_migrate = "\x20   depends_on:\n\
+                             \x20     postgres: { condition: service_healthy }\n\
+                             \x20     migrate: { condition: service_completed_successfully }\n";
+        let y = format!(
+            "# Managed by anvil — do not edit by hand\n\
+             name: {NAME}\n\
+             services:\n\
+             \x20 postgres:\n\
+             \x20   image: postgres:17-alpine\n\
+             \x20   restart: unless-stopped\n\
+             \x20   environment:\n\
+             \x20     POSTGRES_USER: itsaplan\n\
+             \x20     POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:?}}\n\
+             \x20     POSTGRES_DB: itsaplan\n\
+             \x20   volumes: [\"postgres-data:/var/lib/postgresql/data\"]\n\
+             \x20   healthcheck:\n\
+             \x20     test: [\"CMD-SHELL\", \"pg_isready -U itsaplan -d itsaplan\"]\n\
+             \x20     interval: 5s\n\
+             \x20     timeout: 5s\n\
+             \x20     retries: 10\n\
+             \x20 minio:\n\
+             \x20   image: rustfs/rustfs:1.0.0\n\
+             \x20   restart: unless-stopped\n\
+             \x20   user: \"0:0\"\n\
+             \x20   environment:\n\
+             \x20     RUSTFS_ACCESS_KEY: ${{S3_ACCESS_KEY_ID:?}}\n\
+             \x20     RUSTFS_SECRET_KEY: ${{S3_SECRET_ACCESS_KEY:?}}\n\
+             \x20   volumes: [\"minio-data:/data\"]\n\
+             \x20   healthcheck:\n\
+             \x20     test: [\"CMD\", \"curl\", \"-fsS\", \"-o\", \"/dev/null\", \"http://127.0.0.1:9000/health\"]\n\
+             \x20     interval: 15s\n\
+             \x20     timeout: 5s\n\
+             \x20     retries: 5\n\
+             \x20     start_period: 20s\n\
+             \x20 minio-init:\n\
+             \x20   image: rustfs/rustfs:1.0.0\n\
+             \x20   restart: \"no\"\n\
+             \x20   depends_on:\n\
+             \x20     minio: {{ condition: service_healthy }}\n\
+             \x20   environment:\n\
+             \x20     S3_ACCESS_KEY_ID: ${{S3_ACCESS_KEY_ID:?}}\n\
+             \x20     S3_SECRET_ACCESS_KEY: ${{S3_SECRET_ACCESS_KEY:?}}\n\
+             \x20   entrypoint: [\"/bin/sh\", \"-c\", \"curl -fsS -X PUT --aws-sigv4 aws:amz:us-east-1:s3 \
+             --user \\\"$$S3_ACCESS_KEY_ID:$$S3_SECRET_ACCESS_KEY\\\" http://minio:9000/planner-attachments\"]\n\
+             \x20 migrate:\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-api:{v}\n\
+             \x20   restart: \"no\"\n\
+             \x20   command: [\"bun\", \"run\", \"packages/db/src/migrate.ts\"]\n\
+             \x20   depends_on:\n\
+             \x20     postgres: {{ condition: service_healthy }}\n\
+             \x20   environment:\n\
+             \x20     DATABASE_URL: {db}\n\
+             \x20   volumes: [\"db-backups:/backups\"]\n\
+             \x20 api:\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-api:{v}\n\
+             \x20   restart: unless-stopped\n\
+             \x20   command: [\"bun\", \"run\", \"apps/api/src/index.ts\"]\n\
+             \x20   depends_on:\n\
+             \x20     postgres: {{ condition: service_healthy }}\n\
+             \x20     migrate: {{ condition: service_completed_successfully }}\n\
+             \x20     minio-init: {{ condition: service_completed_successfully }}\n\
+             \x20   environment:\n\
+             \x20     NODE_ENV: production\n\
+             \x20     API_PORT: 3000\n\
+             \x20     DATABASE_URL: {db}\n\
+             \x20     BETTER_AUTH_SECRET: ${{BETTER_AUTH_SECRET:?}}\n\
+             \x20     APP_ENCRYPTION_KEY: ${{APP_ENCRYPTION_KEY:?}}\n\
+             \x20     API_URL: https://{api_domain}\n\
+             \x20     APP_URL: https://{domain}\n\
+             \x20     COOKIE_DOMAIN: \"{cookie}\"\n\
+             {s3}\
+             \x20   healthcheck:\n\
+             \x20     test: [\"CMD\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \"http://127.0.0.1:3000/\"]\n\
+             \x20     interval: 15s\n\
+             \x20     timeout: 5s\n\
+             \x20     retries: 5\n\
+             \x20     start_period: 30s\n\
+             \x20   ports: [\"127.0.0.1:{api_port}:3000\"]\n\
+             \x20 worker:\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-worker:{v}\n\
+             \x20   restart: unless-stopped\n\
+             {after_migrate}\
+             \x20   environment:\n\
+             \x20     NODE_ENV: production\n\
+             \x20     DATABASE_URL: {db}\n\
+             \x20     APP_ENCRYPTION_KEY: ${{APP_ENCRYPTION_KEY:?}}\n\
+             \x20     TELEMETRY_DISABLED: \"1\"\n\
+             {s3}\
+             \x20 bot:\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-bot:{v}\n\
+             \x20   restart: unless-stopped\n\
+             {after_migrate}\
+             \x20   environment:\n\
+             \x20     NODE_ENV: production\n\
+             \x20     DATABASE_URL: {db}\n\
+             \x20     APP_ENCRYPTION_KEY: ${{APP_ENCRYPTION_KEY:?}}\n\
+             \x20 web:\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-web:{v}\n\
+             \x20   restart: unless-stopped\n\
+             \x20   depends_on: [api]\n\
+             \x20   environment:\n\
+             \x20     NODE_ENV: production\n\
+             \x20     PORT: 3001\n\
+             \x20     HOSTNAME: 0.0.0.0\n\
+             \x20     API_URL: https://{api_domain}\n\
+             \x20     SERVICE_URL_API: http://api:3000\n\
+             \x20   healthcheck:\n\
+             \x20     test: [\"CMD\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \"http://127.0.0.1:3001/login\"]\n\
+             \x20     interval: 15s\n\
+             \x20     timeout: 5s\n\
+             \x20     retries: 5\n\
+             \x20     start_period: 20s\n\
+             \x20   ports: [\"127.0.0.1:{web_port}:3001\"]\n\
+             volumes:\n\
+             \x20 postgres-data:\n\
+             \x20 minio-data:\n\
+             \x20 db-backups:\n",
+            v = c.version,
+            // Browsers send lowercase origins; upstream compares them verbatim.
+            domain = c.domain.to_ascii_lowercase(),
+            api_domain = c.api_domain.to_ascii_lowercase(),
+            api_port = c.api_port,
+            web_port = c.web_port,
+            cookie = cookie_domain(&c.domain, &c.api_domain).unwrap_or_default(),
+        );
+        if !self.in_apps_slice {
+            return y;
+        }
+        // Every service has `restart:`; dockerd, not the unit, starts the containers.
+        y.replace(
+            "\n    restart: ",
+            &format!(
+                "\n    cgroup_parent: {}\n    restart: ",
+                super::apps_resources::SLICE
+            ),
+        )
+    }
+
+    /// The project's `.env`: the secrets only.
+    fn env(&self) -> std::collections::BTreeMap<String, String> {
+        let c = &self.cfg;
+        [
+            ("POSTGRES_PASSWORD", &c.postgres_password),
+            ("BETTER_AUTH_SECRET", &c.better_auth_secret),
+            ("APP_ENCRYPTION_KEY", &c.app_encryption_key),
+            ("S3_ACCESS_KEY_ID", &c.s3_access_key_id),
+            ("S3_SECRET_ACCESS_KEY", &c.s3_secret_access_key),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
+    }
+}
+
+impl Module for ItsaplanModule {
+    fn id(&self) -> &'static str {
+        "itsaplan"
+    }
+
+    fn declaration(&self) -> Declaration {
+        let project = ComposeProject {
+            content: self.compose_content(),
+            env: self.env(),
+        };
+        let section = ContainersSection {
+            compose: [(NAME.to_string(), project)].into(),
+            ..Default::default()
+        };
+        // The loopback-publish guard stays on (the default).
+        let mut decl = ContainersModule::new(section)
+            .docker_distro(self.docker_distro)
+            .in_apps_slice(self.in_apps_slice)
+            .declaration();
+        decl.module_id = NAME.into();
+        if let Some(g) = decl.reload.as_mut() {
+            g.describe = "itsaplan compose project".into();
+        }
+        decl
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn module() -> ItsaplanModule {
+        ItsaplanModule::new(
+            toml::from_str(
+                r#"
+                domain = "plan.example.com"
+                api_domain = "plan-api.example.com"
+                postgres_password = "pg$pass"
+                better_auth_secret = "auth"
+                app_encryption_key = "encr"
+                s3_access_key_id = "itsaplan"
+                s3_secret_access_key = "s3secret"
+                "#,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn compose_pins_images_binds_loopback_and_names_the_origins() {
+        let y = module().compose_content();
+        for img in ["api", "worker", "bot", "web"] {
+            assert!(y.contains(&format!("image: ghcr.io/croffasia/itsaplan-{img}:1.13.0\n")));
+        }
+        assert!(!y.contains("latest") && !y.contains("build:"));
+        assert!(y.contains("ports: [\"127.0.0.1:3100:3000\"]"));
+        assert!(y.contains("ports: [\"127.0.0.1:3101:3001\"]"));
+        assert_eq!(y.matches("ports:").count(), 2);
+        assert!(y.contains("API_URL: https://plan-api.example.com\n"));
+        assert!(y.contains("APP_URL: https://plan.example.com\n"));
+        assert!(!y.contains("pg$pass"), "secrets stay in .env");
+    }
+
+    #[test]
+    fn compose_content_parses_as_yaml() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        // A real YAML parser when the dev box has one (no docker needed).
+        let has_yaml = Command::new("python3")
+            .args(["-c", "import yaml"])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_yaml {
+            return;
+        }
+        let py = "import sys,yaml,json; s=yaml.safe_load(sys.stdin)['services']; \
+                  print(json.dumps([list(s), s['api']['depends_on']['migrate']['condition'], \
+                  s['minio-init']['entrypoint'][2], s['worker']['environment']['S3_BUCKET']]))";
+        let Ok(mut child) = Command::new("python3")
+            .args(["-c", py])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(module().compose_content().as_bytes());
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "compose.yaml did not parse: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!([
+                ["postgres", "minio", "minio-init", "migrate", "api", "worker", "bot", "web"],
+                "service_completed_successfully",
+                "curl -fsS -X PUT --aws-sigv4 aws:amz:us-east-1:s3 --user \
+                 \"$$S3_ACCESS_KEY_ID:$$S3_SECRET_ACCESS_KEY\" http://minio:9000/planner-attachments",
+                "planner-attachments"
+            ])
+        );
+    }
+
+    #[test]
+    fn cookie_domain_is_the_deepest_shared_parent() {
+        for (d, a, want) in [
+            (
+                "plan.example.com",
+                "plan-api.example.com",
+                Some(".example.com"),
+            ),
+            ("example.com", "api.example.com", Some(".example.com")),
+            ("Plan.Example.com", "api.example.COM", Some(".example.com")),
+            ("a.b.example.com", "c.b.example.com", Some(".b.example.com")),
+            ("plan.example.com", "api.other.com", None),
+            ("a.co.uk", "b.co.uk", None),
+            (
+                "plan.example.co.uk",
+                "api.example.co.uk",
+                Some(".example.co.uk"),
+            ),
+            ("example.co.uk", "api.example.co.uk", Some(".example.co.uk")),
+            ("a.github.io", "b.github.io", None),
+            (
+                "plan.me.github.io",
+                "api.me.github.io",
+                Some(".me.github.io"),
+            ),
+            ("a.foo.ck", "b.foo.ck", None),
+            ("a.xn--55qx5d.cn", "b.xn--55qx5d.cn", None),
+            (
+                "plan.example.xn--55qx5d.cn",
+                "api.example.xn--55qx5d.cn",
+                Some(".example.xn--55qx5d.cn"),
+            ),
+            ("plan.www.ck", "api.www.ck", Some(".www.ck")),
+            ("example.com", "api.other.com", None),
+        ] {
+            assert_eq!(cookie_domain(d, a).as_deref(), want, "{d} + {a}");
+        }
+        let mut upper = module();
+        upper.cfg.domain = "Plan.Example.com".into();
+        let y = upper.compose_content();
+        assert!(y.contains("APP_URL: https://plan.example.com\n"), "{y}");
+        assert!(module()
+            .compose_content()
+            .contains("COOKIE_DOMAIN: \".example.com\"\n"));
+    }
+
+    #[test]
+    fn every_service_joins_apps_slice_only_with_apps_resources() {
+        let off = module().compose_content();
+        assert!(!off.contains("cgroup_parent"));
+        let on = module().in_apps_slice(true).compose_content();
+        assert_eq!(on.matches("    cgroup_parent: apps.slice\n").count(), 8);
+        assert_eq!(on.matches("\n    restart: ").count(), 8);
+    }
+
+    #[test]
+    fn is_a_guarded_compose_project_with_a_secret_env() {
+        let d = module().declaration();
+        assert_eq!(d.module_id, "itsaplan");
+        let paths: Vec<_> = d.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"/etc/anvil/compose/itsaplan/compose.yaml"));
+        assert!(paths.contains(&"/etc/systemd/system/anvil-compose-itsaplan.service"));
+        let env = d
+            .files
+            .iter()
+            .find(|f| f.path == "/etc/anvil/compose/itsaplan/.env")
+            .unwrap();
+        assert!(env.static_content().is_none(), ".env must never be diffed");
+        let g = d.reload.as_ref().unwrap();
+        assert!(g.validate.contains("may publish a port beyond 127.0.0.1"));
+        assert!(d.render_apply().contains("POSTGRES_PASSWORD"));
+    }
+}

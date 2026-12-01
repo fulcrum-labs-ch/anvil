@@ -31,6 +31,7 @@ const CIS_CATEGORIES: &[(&str, &str)] = &[
     ("headscale", "2 Services"),
     ("tailscale", "2 Services"),
     ("greptimedb", "2 Services"),
+    ("itsaplan", "2 Services"),
     ("ci_resources", "2 Services"),
     ("apps_resources", "2 Services"),
     ("github_runner", "2 Services"),

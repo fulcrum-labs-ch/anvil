@@ -637,6 +637,65 @@ anvil never turns Tailscale SSH off — not for `ssh = false`, not on
 | `retention` | unset (TTLs untouched) — `"30d"` (`h`/`d`/`w`): every apply sets it as the TTL of every database, so older rows expire; needs `version` ≥ `"v0.12.0"`. Rollback leaves the TTL |
 | `memory_max` | unset — container memory limit, e.g. `"2G"` (`K`/`M`/`G`/`T`): compose `mem_limit`, Quadlet `MemoryMax=` |
 
+### `[itsaplan]`
+
+[It's a Plan](https://itsaplan.dev) under Docker Compose (project `itsaplan`,
+`/etc/anvil/compose/itsaplan/`). Web and api listen on 127.0.0.1 only; put a
+`[caddy]` site in front of each. The first account registered becomes the
+instance admin; email, SSO, the Telegram bot and the registration mode
+(`open` / `invite only` / `closed`) are set in its admin UI.
+
+**Claiming the instance.** Until `owner_registered = true`, anvil refuses any
+`[[caddy.site]]` whose upstream is the web or api port without `allow` or
+`basic_auth`, so a fresh deploy is never open to whoever registers first.
+Deploy with `allow` set to your own address, register, pick the registration
+mode, then set `owner_registered = true` and drop `allow` if the instance is
+public. (`basic_auth` on the api site breaks the web app's api calls; use
+`allow` there.) A proxy anvil does not manage is not checked.
+
+```toml
+[itsaplan]
+domain = "plan.example.com"
+api_domain = "plan-api.example.com"
+postgres_password = "${ITSAPLAN_POSTGRES_PASSWORD}"
+better_auth_secret = "${ITSAPLAN_BETTER_AUTH_SECRET}"
+app_encryption_key = "${ITSAPLAN_APP_ENCRYPTION_KEY}"
+s3_access_key_id = "itsaplan"
+s3_secret_access_key = "${ITSAPLAN_S3_SECRET_ACCESS_KEY}"
+
+[[caddy.site]]
+domain = "plan.example.com"
+upstream = "127.0.0.1:3101"
+allow = ["203.0.113.7/32"]   # you, until owner_registered = true
+
+[[caddy.site]]
+domain = "plan-api.example.com"
+upstream = "127.0.0.1:3100"
+allow = ["203.0.113.7/32"]   # you, until owner_registered = true
+```
+
+| Field | Default |
+|---|---|
+| `domain` / `api_domain` | required — two different hostnames: `APP_URL`/`API_URL` are `https://<name>`. They must share a parent domain that is not a public suffix (checked against the [Public Suffix List](https://publicsuffix.org) compiled into the `psl` crate, so `a.co.uk` + `b.co.uk` is refused), which becomes the session cookie's `COOKIE_DOMAIN` (`.example.com` for `plan.`/`plan-api.example.com`, or for an apex `example.com` + `api.example.com`) |
+| `version` | `"1.13.0"` — pinned `MAJOR.MINOR.PATCH` of the `ghcr.io/croffasia/itsaplan-*` images; an upgrade runs the database migrations (after a dump into the `db-backups` volume) |
+| `api_port` / `web_port` | `3100` / `3101` on 127.0.0.1 (not 3000: Forgejo's default) |
+| `postgres_password`, `better_auth_secret`, `app_encryption_key` (≥ 4 chars, so displayed scripts can mask them), `s3_access_key_id` (≥ 3), `s3_secret_access_key` (≥ 8) | required — pass each as `${ENV}` (`openssl rand -hex 32`; `postgres_password` must be URL-safe, it goes into `DATABASE_URL`); written only to the 0600 `.env`. Never change `app_encryption_key` |
+
+| `owner_registered` | `false` — set once you have registered the first (admin) account; until then every `[caddy]` site in front of the stack needs `allow` or `basic_auth` |
+
+With `[apps_resources]`, every container gets `cgroup_parent: apps.slice`.
+Telemetry is off. Rollback returns the project to how it was before anvil
+managed it, not to the previous release: a `compose.yaml` anvil created is
+removed and the project taken down; one that existed before is restored to
+that original content (restart the project yourself if the unit was removed
+too). The `postgres-data`, `minio-data` and
+`db-backups` volumes stay either way, and migrations are not undone (each
+upgrade dumps the database into `db-backups` first). To go back one release,
+set the old `version` and apply, if that release can run on the migrated
+schema; otherwise restore the dump. An existing compose project named
+`itsaplan` (e.g. from upstream's own compose file) is adopted with its
+volumes.
+
 ### `[ci_resources]`
 
 One systemd slice, `ci.slice`, for every CI runner and its jobs. It sits next

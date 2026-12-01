@@ -89,6 +89,8 @@ pub struct Config {
     #[serde(default)]
     pub greptimedb: Option<GreptimedbSection>,
     #[serde(default)]
+    pub itsaplan: Option<ItsaplanSection>,
+    #[serde(default)]
     pub vector: Option<VectorSection>,
     #[serde(default)]
     pub beszel: Option<BeszelSection>,
@@ -139,6 +141,7 @@ pub const MODULE_IDS: &[&str] = &[
     "headscale",
     "tailscale",
     "greptimedb",
+    "itsaplan",
     "vector",
     "beszel",
     "caddy",
@@ -235,6 +238,7 @@ impl Config {
         push!(self.headscale, "headscale");
         push!(self.tailscale, "tailscale");
         push!(self.greptimedb, "greptimedb");
+        push!(self.itsaplan, "itsaplan");
         push!(self.vector, "vector");
         push!(self.beszel, "beszel");
         if let Some(c) = &self.caddy {
@@ -293,6 +297,7 @@ impl Config {
                 .as_ref()
                 .is_some_and(|c| !c.compose.is_empty())
                 || self.greptimedb.is_some()
+                || self.itsaplan.is_some()
                 || self.headscale.as_ref().is_some_and(|h| h.headplane)
                 || self
                     .github_runner
@@ -993,6 +998,9 @@ impl Config {
                 ));
             }
         }
+        if let Some(i) = &self.itsaplan {
+            validate_itsaplan(i, podman, self.containers.as_ref(), self.caddy.as_ref())?;
+        }
         if let Some(b) = &self.beszel {
             self.validate_beszel(b)?;
         }
@@ -1607,6 +1615,113 @@ impl Config {
             Some(_) => Ok(()),
         }
     }
+}
+
+/// `[itsaplan]`: hostnames, version and ports land raw in the compose file;
+/// secrets in the `.env` (no control characters, RustFS's minimum lengths).
+/// The first account to register becomes instance admin, so until
+/// `owner_registered` every `[caddy]` site in front of it must be restricted.
+fn validate_itsaplan(
+    i: &ItsaplanSection,
+    podman: bool,
+    containers: Option<&ContainersSection>,
+    caddy: Option<&CaddySection>,
+) -> Result<()> {
+    if podman {
+        return Err(AnvilError::Validation(
+            "[itsaplan] runs under Docker Compose; this is a Podman host".into(),
+        ));
+    }
+    if containers.is_some_and(|c| c.compose.contains_key("itsaplan")) {
+        return Err(AnvilError::Validation(
+            "[containers.compose.itsaplan] is reserved for [itsaplan]; rename it".into(),
+        ));
+    }
+    for (f, d) in [
+        ("itsaplan.domain", &i.domain),
+        ("itsaplan.api_domain", &i.api_domain),
+    ] {
+        if !is_hostname(d) {
+            return Err(invalid(f, d, "a DNS hostname, e.g. \"plan.example.com\""));
+        }
+    }
+    if i.domain.eq_ignore_ascii_case(&i.api_domain) {
+        return Err(invalid(
+            "itsaplan.api_domain",
+            &i.api_domain,
+            "a hostname other than domain (the api needs its own [caddy] site)",
+        ));
+    }
+    if crate::modules::itsaplan::cookie_domain(&i.domain, &i.api_domain).is_none() {
+        return Err(invalid(
+            "itsaplan.api_domain",
+            &i.api_domain,
+            "a hostname sharing a parent domain with domain that is not a public suffix such as .co.uk (the session cookie spans both), \
+             e.g. \"plan-api.example.com\" beside \"plan.example.com\"",
+        ));
+    }
+    let ver_ok = i.version.split('.').count() == 3
+        && i.version
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if !ver_ok {
+        return Err(invalid(
+            "itsaplan.version",
+            &i.version,
+            "a pinned MAJOR.MINOR.PATCH, e.g. \"1.13.0\"",
+        ));
+    }
+    if i.api_port == 0 || i.web_port == 0 || i.api_port == i.web_port {
+        return Err(AnvilError::Validation(format!(
+            "itsaplan.api_port ({}) and web_port ({}) must be two different non-zero ports",
+            i.api_port, i.web_port
+        )));
+    }
+    // Lands unencoded in DATABASE_URL (`postgres://user:<pw>@...`).
+    let url_safe = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
+    if !i.postgres_password.chars().all(url_safe) {
+        return Err(AnvilError::Validation(
+            "itsaplan.postgres_password must be URL-safe ([A-Za-z0-9-._~]); it goes into \
+             DATABASE_URL — generate it with `openssl rand -hex 32`"
+                .into(),
+        ));
+    }
+    for (f, v, min) in [
+        // 4: `Declaration::secret` masks nothing shorter in displayed scripts.
+        ("postgres_password", &i.postgres_password, 4),
+        ("better_auth_secret", &i.better_auth_secret, 4),
+        ("app_encryption_key", &i.app_encryption_key, 4),
+        ("s3_access_key_id", &i.s3_access_key_id, 3),
+        ("s3_secret_access_key", &i.s3_secret_access_key, 8),
+    ] {
+        if v.chars().count() < min || v.chars().any(|c| c.is_control()) {
+            return Err(AnvilError::Validation(format!(
+                "itsaplan.{f} must be at least {min} characters without control characters \
+                 (pass it as ${{ENV}}; generate with `openssl rand -hex 32`)"
+            )));
+        }
+    }
+    if !i.owner_registered {
+        // Parsed, not string-matched: Caddy reads `:03100` as port 3100.
+        let fronts = |up: &str| {
+            up.rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .is_some_and(|p| p == i.web_port || p == i.api_port)
+        };
+        let open = caddy
+            .into_iter()
+            .flat_map(|c| &c.sites)
+            .find(|s| fronts(&s.upstream) && s.allow.is_empty() && s.basic_auth.is_none());
+        if let Some(s) = open {
+            return Err(AnvilError::Validation(format!(
+                "[[caddy.site]] {} fronts [itsaplan] for everyone, and the first account to \
+                 register becomes instance admin: give the site `allow` (or `basic_auth`) \
+                 until you have registered, then set itsaplan.owner_registered = true",
+                s.domain
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A DNS hostname (`[A-Za-z0-9.-]`, no leading `.`/`-`, no `..`): safe in an
@@ -4403,6 +4518,116 @@ mod tests {
             err.to_string().contains("reserved for [greptimedb]"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn itsaplan_values_that_reach_compose_and_env_are_checked() {
+        let ok = "[itsaplan]\ndomain = \"plan.example.com\"\napi_domain = \"api.example.com\"\n\
+                  postgres_password = \"pppp\"\nbetter_auth_secret = \"bbbb\"\napp_encryption_key = \"kkkk\"\n\
+                  s3_access_key_id = \"abc\"\ns3_secret_access_key = \"12345678\"\n";
+        host_plus(ok).validate().expect("valid");
+        for (bad, field) in [
+            ("domain = \"a b\"", "itsaplan.domain"),
+            ("api_domain = \"x\\\"y\"", "itsaplan.api_domain"),
+            ("api_domain = \"plan.example.com\"", "itsaplan.api_domain"),
+            ("api_domain = \"Plan.Example.com\"", "itsaplan.api_domain"),
+            ("api_domain = \"api.other.com\"", "itsaplan.api_domain"),
+            ("postgres_password = \"p7Q\"", "itsaplan.postgres_password"),
+            (
+                "better_auth_secret = \"abc\"",
+                "itsaplan.better_auth_secret",
+            ),
+            (
+                "app_encryption_key = \"abc\"",
+                "itsaplan.app_encryption_key",
+            ),
+            ("version = \"latest\"", "itsaplan.version"),
+            ("version = \"1.13\"", "itsaplan.version"),
+            ("version = \"1..0\"", "itsaplan.version"),
+            ("api_port = 3101", "web_port"),
+            ("web_port = 0", "web_port"),
+            ("api_port = 0", "web_port"),
+            ("postgres_password = \"\"", "itsaplan.postgres_password"),
+            ("postgres_password = \"a/b\"", "itsaplan.postgres_password"),
+            ("postgres_password = \"a@b\"", "itsaplan.postgres_password"),
+            (
+                "better_auth_secret = \"a\\nb\"",
+                "itsaplan.better_auth_secret",
+            ),
+            ("app_encryption_key = \"\"", "itsaplan.app_encryption_key"),
+            ("s3_access_key_id = \"ab\"", "itsaplan.s3_access_key_id"),
+            (
+                "s3_secret_access_key = \"1234567\"",
+                "itsaplan.s3_secret_access_key",
+            ),
+        ] {
+            let key = bad.split(' ').next().unwrap();
+            let body: String = ok
+                .lines()
+                .filter(|l| !l.starts_with(&format!("{key} ")))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let err = host_plus(&format!("{body}{bad}\n"))
+                .validate()
+                .expect_err(bad);
+            assert!(err.to_string().contains(field), "{bad}: {err}");
+        }
+        let hosts = |d: &str, a: &str| {
+            ok.replace("plan.example.com", d)
+                .replace("api.example.com", a)
+        };
+        let err = host_plus(&hosts("a.co.uk", "b.co.uk"))
+            .validate()
+            .expect_err("public suffix .co.uk");
+        assert!(err.to_string().contains("itsaplan.api_domain"), "{err}");
+        host_plus(&hosts("plan.example.co.uk", "api.example.co.uk"))
+            .validate()
+            .expect("shared parent example.co.uk");
+        let err = host_plus(&format!(
+            "{ok}[containers.compose.itsaplan]\ncontent = \"s\"\n"
+        ))
+        .validate()
+        .expect_err("clash");
+        assert!(err.to_string().contains("reserved for [itsaplan]"), "{err}");
+        let err = host_plus(&format!("{ok}[podman]\n"))
+            .validate()
+            .expect_err("podman");
+        assert!(err.to_string().contains("Podman host"), "{err}");
+    }
+
+    #[test]
+    fn itsaplan_behind_an_open_caddy_site_needs_owner_registered() {
+        let ok = "[itsaplan]\ndomain = \"plan.example.com\"\napi_domain = \"api.example.com\"\n\
+                  postgres_password = \"pppp\"\nbetter_auth_secret = \"bbbb\"\napp_encryption_key = \"kkkk\"\n\
+                  s3_access_key_id = \"abc\"\ns3_secret_access_key = \"12345678\"\n";
+        let site = |domain: &str, port: u16, extra: &str| {
+            format!(
+                "[[caddy.site]]\ndomain = \"{domain}\"\nupstream = \"127.0.0.1:{port}\"\n{extra}"
+            )
+        };
+        let open_api = format!("{ok}[caddy]\n{}", site("api.example.com", 3100, ""));
+        let err = host_plus(&open_api).validate().expect_err("open api site");
+        assert!(err.to_string().contains("api.example.com"), "{err}");
+        assert!(err.to_string().contains("owner_registered"), "{err}");
+        let open_web = format!("{ok}[caddy]\n{}", site("plan.example.com", 3101, ""));
+        assert!(host_plus(&open_web).validate().is_err(), "open web site");
+        let zero_padded = open_web.replace(":3101", ":03101");
+        assert!(host_plus(&zero_padded).validate().is_err(), "port 03101");
+        // Restricted sites, an unrelated open site, or no caddy at all pass.
+        let restricted = format!(
+            "{ok}[caddy]\n{}{}{}",
+            site("api.example.com", 3100, "allow = [\"192.0.2.0/24\"]\n"),
+            site(
+                "plan.example.com",
+                3101,
+                "[caddy.site.basic_auth]\nuser = \"me\"\npassword_hash = \"$2a$14$x\"\n"
+            ),
+            site("other.example.com", 8080, ""),
+        );
+        host_plus(&restricted).validate().expect("restricted");
+        host_plus(ok).validate().expect("no caddy");
+        let claimed = open_api.replacen("[caddy]", "owner_registered = true\n[caddy]", 1);
+        host_plus(&claimed).validate().expect("owner registered");
     }
 
     #[test]

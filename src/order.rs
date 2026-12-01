@@ -46,6 +46,7 @@ pub fn default_order(id: &str) -> i64 {
         "headscale" => 60,
         "tailscale" => 61,
         "greptimedb" => 62,
+        "itsaplan" => 62,
         "vector" => 63,
         // After firewall (its ufw rule needs an active ufw) and tailscale.
         "beszel" => 64,
@@ -108,7 +109,14 @@ pub fn resolve_order(
     add_edge("ci_resources", "github_runner", &mut edges);
     add_edge("ci_resources", "forgejo_runner", &mut edges);
     // The apps' units/drop-ins put Slice= on the slice this writes.
-    for app in ["caddy", "forgejo", "greptimedb", "vector", "containers"] {
+    for app in [
+        "caddy",
+        "forgejo",
+        "greptimedb",
+        "itsaplan",
+        "vector",
+        "containers",
+    ] {
         add_edge("apps_resources", app, &mut edges);
     }
     // The engine's containers.conf drop-in (netavark iptables driver)
@@ -407,6 +415,7 @@ mod tests {
             "headscale",
             "tailscale",
             "greptimedb",
+            "itsaplan",
             "vector",
             "beszel",
             "restic",
@@ -445,6 +454,7 @@ mod tests {
             "restic",
             "beszel",
             "vector",
+            "itsaplan",
             "greptimedb",
             "tailscale",
             "headscale",

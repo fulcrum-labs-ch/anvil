@@ -332,6 +332,7 @@ fn podman_host(mut cfg: Config) -> Config {
         c.runtime = Some("podman".into());
         c.compose.clear();
     }
+    cfg.itsaplan = None; // Docker Compose only
     cfg
 }
 
