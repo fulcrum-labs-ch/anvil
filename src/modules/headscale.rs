@@ -27,15 +27,15 @@ use crate::config::Engine;
 
 /// Files this module owns (Fixed Contract for drift/rollback).
 /// Pinned release and its `.deb` checksums (from the release's checksums.txt).
-pub const DEFAULT_VERSION: &str = "0.23.0";
+pub const DEFAULT_VERSION: &str = "0.29.8";
 /// Every headscale CLI call runs as the service user: as root, `configtest`
 /// (and any command that opens the state) creates `db.sqlite` and
 /// `noise_private.key` root-owned, and `headscale serve` then cannot read them.
 const HS: &str = "runuser -u headscale -- headscale";
 const DEFAULT_SHA256_AMD64: &str =
-    "3a610d3941de367a57b63b277054e02dee90084d3a6f6112a57709ec5cdd7b75";
+    "11033dcbf681ff0d143fa1f4f9360ac69fe87d52e09228d4bd51c5d68577be50";
 const DEFAULT_SHA256_ARM64: &str =
-    "d6f8e6562fa0efeba7c21df34148a7e7968cbcee0c3a3b247ef345db5a6e7b68";
+    "9b81f14bd06486b2dc4b9eb3ef05e6df693cb6c0cbcf052fa09a1e05fd458b3d";
 
 /// Load-time check: pins are 64 hex, and a non-default `version` needs both.
 pub fn validate_pins(c: &HeadscaleSection) -> Result<()> {
@@ -171,7 +171,20 @@ impl HeadscaleModule {
         s.push_str("metrics_listen_addr: \"127.0.0.1:9090\"\n");
         s.push_str("grpc_listen_addr: \"127.0.0.1:50443\"\n");
         s.push_str("grpc_allow_insecure: false\n\n");
-        s.push_str("private_key_path: /var/lib/headscale/private.key\n");
+        if let (Some(cert), Some(key)) = (&c.tls_cert_path, &c.tls_key_path) {
+            s.push_str(&format!("tls_cert_path: {}\n", yaml_str(cert)));
+            s.push_str(&format!("tls_key_path: {}\n\n", yaml_str(key)));
+        }
+        if let Some(host) = &c.tls_letsencrypt_hostname {
+            s.push_str(&format!("tls_letsencrypt_hostname: {}\n", yaml_str(host)));
+            s.push_str(&format!(
+                "tls_letsencrypt_challenge_type: {}\n",
+                yaml_str(&c.tls_letsencrypt_challenge_type)
+            ));
+            s.push_str("tls_letsencrypt_listen: \":http\"\n");
+            // Upstream's default (/var/www/.cache) is not the service user's.
+            s.push_str("tls_letsencrypt_cache_dir: /var/lib/headscale/cache\n\n");
+        }
         s.push_str("noise:\n");
         s.push_str("  private_key_path: /var/lib/headscale/noise_private.key\n\n");
         s.push_str("prefixes:\n");
@@ -195,6 +208,8 @@ impl HeadscaleModule {
         s.push_str("  level: info\n\n");
         s.push_str("dns:\n");
         s.push_str("  magic_dns: true\n");
+        // Clients keep their own resolvers; `true` needs nameservers.global.
+        s.push_str("  override_local_dns: false\n");
         s.push_str(&format!("  base_domain: {}\n", c.base_domain));
         if let Some(path) = self.policy_path() {
             s.push_str("\npolicy:\n");
@@ -386,6 +401,7 @@ impl HeadscaleModule {
     /// (amd64/arm64); anything else fails fast instead of 404-ing.
     fn install_command(&self) -> ManagedCommand {
         let ver = shell_escape(&self.cfg.version);
+        let db = shell_escape(&self.cfg.db_path);
         let (amd64, arm64) = self.checksums();
         let (amd64, arm64) = (shell_escape(&amd64), shell_escape(&arm64));
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
@@ -399,6 +415,12 @@ impl HeadscaleModule {
              \x20 arm64) __hs_sha={arm64} ;;\n\
              \x20 *) printf '{MARK_FAILED} headscale: unsupported architecture %s (release .debs exist for amd64 and arm64 only)\\n' \"$__hs_arch\"; exit 1 ;;\n\
              esac\n\
+             __hs_old=$({{ headscale version 2>/dev/null || true; }} | sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
+             __hs_new=$(printf '%s\\n' \"$__hs_ver\" | sed -n 's/^0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
+             if [ -n \"$__hs_old\" ] && [ -n \"$__hs_new\" ] && [ -e {db} ] && [ \"$__hs_new\" -gt $((__hs_old + 1)) ]; then\n\
+             \x20 printf '{MARK_FAILED} headscale 0.%s -> %s skips a minor release: its database migrates one minor at a time; apply the latest patch of each minor in between first (version + sha256 pins)\\n' \"$__hs_old\" \"$__hs_ver\"\n\
+             \x20 exit 1\n\
+             fi\n\
              __hs_tmp=\"$(mktemp -p \"$__rundir\")\"\n\
              curl -fsSL -o \"$__hs_tmp\" \
              \"https://github.com/juanfont/headscale/releases/download/v${{__hs_ver}}/\
@@ -486,26 +508,7 @@ impl HeadscaleModule {
                  sleep 1; done\n"
             ));
             for k in &self.cfg.auth_keys {
-                let name = shell_escape(&k.name);
-                let marker = shell_escape(&key_path(&k.name));
-                r.push_str(&format!(
-                    "{HS} users list 2>/dev/null | awk -F'|' -v n={name} \
-                     '{{gsub(/^[ \\t]+|[ \\t]+$/, \"\", $2)}} $2==n {{f=1}} END {{exit !f}}' \
-                     || {HS} users create {name}\n"
-                ));
-                // Into a temp file first: a failed create never leaves a
-                // marker that would pass the freshness check.
-                r.push_str(&format!(
-                    "if ! {fresh}; then\n\
-                     \x20 {HS} preauthkeys create --user {name} {args} > {marker}.tmp\n\
-                     \x20 mv -f {marker}.tmp {marker}\n\
-                     \x20 printf '%s\\n' {spec} > {spec_path}\n\
-                     fi\n",
-                    fresh = key_fresh(k),
-                    args = key_args(k),
-                    spec = shell_escape(&key_args(k)),
-                    spec_path = shell_escape(&spec_path(&k.name)),
-                ));
+                r.push_str(&provision_key(k));
             }
         }
         if self.cfg.headplane {
@@ -536,7 +539,43 @@ fn spec_path(name: &str) -> String {
     format!("/var/lib/headscale/preauth-{name}.spec")
 }
 
-/// Escaped `preauthkeys create` flags after `--user` (v0.23.0 syntax).
+/// `__hs_uid=<numeric id of user name>`, empty when there is no such user.
+/// `--name` matches exactly; `|| true` keeps a down server from aborting.
+fn user_id(name: &str) -> String {
+    format!(
+        "__hs_uid=$({{ {HS} users list --name {name} -o json-line 2>/dev/null || true; }} \
+         | sed -n 's/^\\[{{\"id\":\\([0-9][0-9]*\\)[,}}].*$/\\1/p')"
+    )
+}
+
+/// Reload step for one key: ensure its user, then (re)create the key when
+/// stale. `preauthkeys create --user` takes the user's ID (0.26+).
+fn provision_key(k: &AuthKeySpec) -> String {
+    let name = shell_escape(&k.name);
+    let marker = shell_escape(&key_path(&k.name));
+    // Into a temp file first: a failed create never leaves a marker that
+    // would pass the freshness check.
+    format!(
+        "{uid}\n\
+         if [ -z \"$__hs_uid\" ]; then\n\
+         \x20 {HS} users create {name}\n\
+         \x20 {uid}\n\
+         fi\n\
+         if ! {fresh}; then\n\
+         \x20 if [ -z \"$__hs_uid\" ]; then printf '{MARK_FAILED} headscale user %s: no id\\n' {name}; exit 1; fi\n\
+         \x20 {HS} preauthkeys create --user \"$__hs_uid\" {args} > {marker}.tmp\n\
+         \x20 mv -f {marker}.tmp {marker}\n\
+         \x20 printf '%s\\n' {spec} > {spec_path}\n\
+         fi\n",
+        uid = user_id(&name),
+        fresh = key_fresh(k),
+        args = key_args(k),
+        spec = shell_escape(&key_args(k)),
+        spec_path = shell_escape(&spec_path(&k.name)),
+    )
+}
+
+/// Escaped `preauthkeys create` flags after `--user <id>`.
 fn key_args(k: &AuthKeySpec) -> String {
     let mut a = format!("--expiration {}", shell_escape(&k.expiration));
     if k.reusable {
@@ -686,6 +725,10 @@ mod tests {
             listen_addr: "0.0.0.0:8080".into(),
             db_path: "/var/lib/headscale/db.sqlite".into(),
             base_domain: "headscale.internal".into(),
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_letsencrypt_hostname: None,
+            tls_letsencrypt_challenge_type: "HTTP-01".into(),
             acl_policy: None,
             acl_policy_path: None,
             auth_keys: Vec::new(),
@@ -718,11 +761,48 @@ mod tests {
              auto_update_enabled: true\n  update_frequency: 24h\n"
         ));
         assert!(conf.contains("  base_domain: headscale.internal\n"));
+        // 0.26+ defaults override_local_dns to true and then refuses to start
+        // without global nameservers: keep the clients' own resolvers.
+        assert!(conf.contains("  override_local_dns: false\n"), "{conf}");
+        // The pre-noise top-level key is long gone upstream.
+        assert!(!conf.contains("\nprivate_key_path:"), "{conf}");
+        assert!(!conf.contains("tls_"), "no TLS unless configured:\n{conf}");
         let custom = module(|c| c.base_domain = "ts.example.net".into()).config_content();
         assert!(
             custom.contains("  base_domain: ts.example.net\n"),
             "{custom}"
         );
+    }
+
+    #[test]
+    fn tls_is_rendered_when_configured() {
+        let files = module(|c| {
+            c.tls_cert_path = Some("/etc/ssl/hs.pem".into());
+            c.tls_key_path = Some("/etc/ssl/hs.key".into());
+        })
+        .config_content();
+        assert!(
+            files.contains(
+                "tls_cert_path: \"/etc/ssl/hs.pem\"\ntls_key_path: \"/etc/ssl/hs.key\"\n"
+            ),
+            "{files}"
+        );
+        assert!(!files.contains("letsencrypt"), "{files}");
+        let le = module(|c| {
+            c.tls_letsencrypt_hostname = Some("hs.example.com".into());
+            c.tls_letsencrypt_challenge_type = "TLS-ALPN-01".into();
+        })
+        .config_content();
+        assert!(
+            le.contains(
+                "tls_letsencrypt_hostname: \"hs.example.com\"\n\
+                 tls_letsencrypt_challenge_type: \"TLS-ALPN-01\"\n\
+                 tls_letsencrypt_listen: \":http\"\n\
+                 tls_letsencrypt_cache_dir: /var/lib/headscale/cache\n"
+            ),
+            "{le}"
+        );
+        assert!(!le.contains("tls_cert_path"), "{le}");
     }
 
     #[test]
@@ -790,8 +870,9 @@ mod tests {
         // Fail closed: mismatch on arm64, and the built-in pin on amd64.
         let out = run_install(&m, "arm64");
         assert!(
-            out.contains("FAILED: headscale 0.23.0: SHA-256 mismatch")
-                && !out.contains("INSTALLED"),
+            out.contains(&format!(
+                "FAILED: headscale {DEFAULT_VERSION}: SHA-256 mismatch"
+            )) && !out.contains("INSTALLED"),
             "{out}"
         );
         let out = run_install(&module(|_| {}), "amd64");
@@ -885,12 +966,15 @@ mod tests {
                 "{sub}: {as_user}/{all} as headscale"
             );
         }
-        assert!(apply.contains("--user 'ci' --expiration '24h' --reusable >"));
-        assert!(apply.contains("--user 'laptop' --expiration '90d' >"));
+        // 0.26+: `--user` takes the user's numeric ID, looked up by name.
+        assert!(apply.contains("users list --name 'ci' -o json-line"));
+        assert!(apply.contains("users list --name 'laptop' -o json-line"));
+        assert!(apply
+            .contains("preauthkeys create --user \"$__hs_uid\" --expiration '24h' --reusable >"));
+        assert!(apply.contains("preauthkeys create --user \"$__hs_uid\" --expiration '90d' >"));
         // Not reusable => no flag.
-        assert!(!apply.contains("--user 'laptop' --expiration '90d' --reusable"));
+        assert!(!apply.contains("--expiration '90d' --reusable"));
         // Idempotency guards.
-        assert!(apply.contains("awk -F'|' -v n='ci'"));
         assert!(apply.contains("preauth-ci.key"));
     }
 
@@ -906,7 +990,7 @@ mod tests {
         let d = module(|c| c.auth_keys = vec![key.clone()]).declaration();
         let apply = d.render_apply();
         assert!(
-            apply.contains("--user 'srv' --expiration '1h30m' --reusable --ephemeral --tags 'tag:server,tag:prod' >"),
+            apply.contains("--user \"$__hs_uid\" --expiration '1h30m' --reusable --ephemeral --tags 'tag:server,tag:prod' >"),
             "{apply}"
         );
         // Stale after 90 minutes; the probe sees it (read-only).
@@ -950,29 +1034,72 @@ mod tests {
     }
 
     #[test]
-    fn user_lookup_matches_the_exact_name_column() {
-        // An existing `web-prod` must not satisfy the lookup for `web`.
-        // Runs the rendered users-list line against a stubbed `headscale`.
-        let apply = module(|c| {
-            c.auth_keys = vec![AuthKeySpec {
-                name: "web".into(),
-                reusable: false,
-                expiration: "1h".into(),
-                tags: Vec::new(),
-                ephemeral: false,
-            }];
-        })
-        .declaration()
-        .render_apply();
-        let line = apply
-            .lines()
-            .find(|l| l.contains("headscale users list 2>/dev/null"))
-            .expect("user lookup line")
-            .trim();
-        let run = |table: &str| {
+    fn key_is_created_for_the_user_id_looked_up_by_name() {
+        // `preauthkeys create --user` takes the numeric ID (0.26+); `users
+        // list --name` matches exactly, so `web-prod` never stands in for
+        // `web`. Runs the rendered block against a stubbed `headscale`.
+        let key = AuthKeySpec {
+            name: "web".into(),
+            reusable: false,
+            expiration: "1h".into(),
+            tags: Vec::new(),
+            ephemeral: false,
+        };
+        let dir = std::env::temp_dir().join(format!("anvil-hs-uid-{}", std::process::id()));
+        let run = |users: &str| {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let block = provision_key(&key).replace("/var/lib/headscale", &dir.to_string_lossy());
             let script = format!(
-                "runuser() {{ shift 3; \"$@\"; }}\nheadscale() {{ if [ \"$1\" = users ] && [ \"$2\" = list ]; then printf '%s' {t}; else echo CREATED; fi; }}\n{line}\n",
-                t = shell_escape(table)
+                "set -euo pipefail\n__db={users}\n\
+                 runuser() {{ shift 3; \"$@\"; }}\n\
+                 headscale() {{ case \"$1 $2\" in\n\
+                 'users list') for e in $__db; do if [ \"${{e%%=*}}\" = \"$4\" ]; then \
+                 printf '[{{\"id\":%s,\"name\":\"%s\",\"created_at\":{{\"seconds\":1}}}}]\\n' \"${{e#*=}}\" \"$4\"; return; fi; done; echo '[]' ;;\n\
+                 'users create') echo CREATED; __db=\"$__db $3=9\" ;;\n\
+                 'preauthkeys create') echo \"key-of-$4\" ;;\n\
+                 esac; }}\n{block}\n",
+                users = shell_escape(users)
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .expect("run bash");
+            let key = std::fs::read_to_string(dir.join("preauth-web.key")).unwrap_or_default();
+            (String::from_utf8_lossy(&out.stdout).into_owned(), key)
+        };
+        let (out, k) = run("web-prod=1 web=2");
+        assert!(!out.contains("CREATED") && k == "key-of-2\n", "{out} / {k}");
+        let (out, k) = run("web-prod=1");
+        assert!(out.contains("CREATED") && k == "key-of-9\n", "{out} / {k}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_refuses_to_skip_a_minor_release() {
+        // headscale migrates its database one minor release at a time; 0.29
+        // cannot open a 0.23 database. Stubbed `headscale version` / `dpkg`.
+        let dir = std::env::temp_dir().join(format!("anvil-hs-up-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("db.sqlite");
+        let run = |installed: &str, version: &str, db_exists: bool| {
+            if db_exists {
+                std::fs::write(&db, "x").unwrap();
+            } else {
+                let _ = std::fs::remove_file(&db);
+            }
+            let m = module(|c| {
+                c.version = version.into();
+                c.db_path = db.to_string_lossy().into_owned();
+            });
+            let script = format!(
+                "set -euo pipefail\n__rundir={dir}\n\
+                 headscale() {{ printf '%s\\n' {installed}; }}\n\
+                 curl() {{ :; }}\nsha256sum() {{ cat >/dev/null; }}\n\
+                 dpkg() {{ [ \"$1\" = --print-architecture ] && echo amd64 || echo INSTALLED; }}\n{c}",
+                dir = shell_escape(&dir.to_string_lossy()),
+                installed = shell_escape(installed),
+                c = m.install_command().converge
             );
             let out = std::process::Command::new("bash")
                 .args(["-c", &script])
@@ -980,11 +1107,29 @@ mod tests {
                 .expect("run bash");
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        let header = "ID | Name     | Created\n";
-        assert!(run(&format!("{header}1  | web-prod | 2024\n")).contains("CREATED"));
+        let out = run("v0.23.0", "0.29.8", true);
         assert!(
-            !run(&format!("{header}1  | web-prod | 2024\n2  | web | 2024\n")).contains("CREATED")
+            out.contains("FAILED: headscale 0.23 -> 0.29.8 skips a minor release")
+                && !out.contains("INSTALLED"),
+            "{out}"
         );
+        // Both version formats (0.23 prints a bare tag, 0.29 a sentence).
+        let out = run("headscale version v0.27.1\ncommit: x", "0.29.8", true);
+        assert!(
+            out.contains("FAILED") && !out.contains("INSTALLED"),
+            "{out}"
+        );
+        for (installed, version, db) in [
+            ("headscale version v0.28.0", "0.29.8", true),
+            ("headscale version v0.29.7", "0.29.8", true),
+            ("v0.23.0", "0.24.3", true),
+            ("v0.23.0", "0.29.8", false), // no database to migrate
+            ("", "0.29.8", true),         // not installed
+        ] {
+            let out = run(installed, version, db);
+            assert_eq!(out, "INSTALLED\n", "{installed} -> {version}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

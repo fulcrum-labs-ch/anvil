@@ -7,6 +7,18 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Breaking
 
+- `[headscale]`: the default `version` is now 0.29.8 (was 0.23.0). headscale
+  migrates its database one minor release at a time, so an existing 0.23
+  host must step through each minor in between (latest patch of each, with
+  `version` and its `sha256_*` pins); the install refuses a jump that skips
+  one while a database exists. ACL policies must follow upstream's policy v2
+  (users written as `name@`, `*` means tailnet addresses only), and node
+  MagicDNS names that had a random suffix change. `config.yaml` now sets
+  `dns.override_local_dns: false` (0.26+ would otherwise need global
+  nameservers) and drops the unused top-level `private_key_path`. Pre-auth
+  keys are created with the user's numeric ID, as `preauthkeys create`
+  requires since 0.26.
+
 - `[greptimedb]` runs as the internal compose project `greptimedb`
   (`/etc/anvil/compose/greptimedb/compose.yaml`,
   `anvil-compose-greptimedb.service`, replacing `greptimedb.service`; use the
@@ -68,6 +80,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   was accepted before may now fail with `invalid config`.
 
 ### Added
+
+- `[headscale]` TLS without a reverse proxy: `tls_cert_path` +
+  `tls_key_path` (PEM files headscale serves), or
+  `tls_letsencrypt_hostname` (the `server_url` host) with
+  `tls_letsencrypt_challenge_type = "HTTP-01"` (default) or `"TLS-ALPN-01"`.
+  Unset (the default), headscale serves plain HTTP as before.
 
 - `[itsaplan]`: [It's a Plan](https://itsaplan.dev) as the compose project
   `itsaplan` (pinned release images, web/api on 127.0.0.1 behind `[caddy]`,

@@ -380,7 +380,7 @@ impl Config {
             }
         }
         if let Some(h) = &self.headscale {
-            // T6: headscale has no TLS here; clients need https:// in front.
+            // T6: clients need https://, from headscale itself or a proxy.
             if !h.server_url.starts_with("https://") {
                 w.push(format!(
                     "headscale.server_url = {:?} is not https://: clients send their \
@@ -392,7 +392,8 @@ impl Config {
                 .listen_addr
                 .parse::<std::net::SocketAddr>()
                 .is_ok_and(|a| !a.ip().is_loopback());
-            if public {
+            let own_tls = h.tls_cert_path.is_some() || h.tls_letsencrypt_hostname.is_some();
+            if public && !own_tls {
                 w.push(format!(
                     "headscale.listen_addr = {:?} serves plain HTTP beyond loopback; behind \
                      [caddy] or [tls] use \"127.0.0.1:8080\"",
@@ -716,6 +717,7 @@ impl Config {
                     h.base_domain
                 )));
             }
+            validate_headscale_tls(h)?;
             validate_semver("headscale.version", &h.version)?;
             crate::modules::headscale::validate_pins(h)?;
             if let Some(hv) = &h.headplane_version {
@@ -2386,6 +2388,52 @@ fn url_host(url: &str) -> String {
     host.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
+/// headscale's own TLS: a cert/key pair (absolute paths, inert in YAML) or a
+/// Let's Encrypt certificate for the `server_url` host — not both.
+fn validate_headscale_tls(h: &HeadscaleSection) -> Result<()> {
+    let paths = [
+        ("headscale.tls_cert_path", &h.tls_cert_path),
+        ("headscale.tls_key_path", &h.tls_key_path),
+    ];
+    for (field, p) in paths {
+        if let Some(p) = p {
+            if !p.starts_with('/') || p.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err(invalid(field, p, "an absolute path without whitespace"));
+            }
+        }
+    }
+    let missing = match (&h.tls_cert_path, &h.tls_key_path) {
+        (Some(_), None) => Some(("headscale.tls_key_path", "headscale.tls_cert_path")),
+        (None, Some(_)) => Some(("headscale.tls_cert_path", "headscale.tls_key_path")),
+        _ => None,
+    };
+    if let Some((field, other)) = missing {
+        return Err(AnvilError::Validation(format!(
+            "{field} is required with {other} (set both, or neither)"
+        )));
+    }
+    validate_enum(
+        "headscale.tls_letsencrypt_challenge_type",
+        &h.tls_letsencrypt_challenge_type,
+        &["HTTP-01", "TLS-ALPN-01"],
+    )?;
+    if let Some(le) = &h.tls_letsencrypt_hostname {
+        if h.tls_cert_path.is_some() {
+            return Err(AnvilError::Validation(
+                "headscale: set tls_letsencrypt_hostname or tls_cert_path/tls_key_path, not both"
+                    .into(),
+            ));
+        }
+        let host = url_host(&h.server_url);
+        if !is_hostname(le) || le.to_ascii_lowercase() != host {
+            return Err(AnvilError::Validation(format!(
+                "headscale.tls_letsencrypt_hostname = {le:?} must be the server_url host {host:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_headscale_server_url(url: &str) -> Result<()> {
     if url.trim().is_empty() {
         return Err(AnvilError::Validation(
@@ -3766,11 +3814,11 @@ mod tests {
 
         // headplane_version reuses the semver validator (server_url is required).
         validate_body(
-            "[headscale]\nserver_url = \"https://hs.example\"\nversion = \"0.23.0\"\nheadplane_version = \"0.2.0\"",
+            "[headscale]\nserver_url = \"https://hs.example\"\nversion = \"0.29.8\"\nheadplane_version = \"0.2.0\"",
         )
         .unwrap();
         assert!(validate_body(
-            "[headscale]\nserver_url = \"https://hs.example\"\nversion = \"0.23.0\"\nheadplane_version = \"latest\""
+            "[headscale]\nserver_url = \"https://hs.example\"\nversion = \"0.29.8\"\nheadplane_version = \"latest\""
         )
         .is_err());
 
@@ -4307,6 +4355,48 @@ mod tests {
             w.contains("headscale.server_url") && w.contains("headscale.listen_addr"),
             "{w}"
         );
+        // Headscale's own TLS: a public listen_addr is the point, not a leak.
+        for tls in [
+            "tls_letsencrypt_hostname = \"hs.example.com\"\n",
+            "tls_cert_path = \"/c.pem\"\ntls_key_path = \"/k.pem\"\n",
+        ] {
+            let w = warns(&format!(
+                "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:443\"\n{tls}"
+            ));
+            assert!(!w.contains("headscale"), "{tls}: {w}");
+        }
+    }
+
+    #[test]
+    fn headscale_tls_options_are_validated() {
+        let cfg = |extra: &str| {
+            host_plus(&format!(
+                "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:443\"\n{extra}"
+            ))
+            .validate()
+        };
+        cfg("tls_cert_path = \"/etc/ssl/hs.pem\"\ntls_key_path = \"/etc/ssl/hs.key\"\n")
+            .expect("cert + key");
+        cfg("tls_letsencrypt_hostname = \"HS.example.com\"\n").expect("LE for the server_url host");
+        cfg("tls_letsencrypt_hostname = \"hs.example.com\"\ntls_letsencrypt_challenge_type = \"TLS-ALPN-01\"\n")
+            .expect("TLS-ALPN-01");
+        for (bad, needle) in [
+            ("tls_cert_path = \"/c\"\n", "headscale.tls_key_path"),
+            ("tls_key_path = \"/k\"\n", "headscale.tls_cert_path"),
+            ("tls_cert_path = \"c.pem\"\ntls_key_path = \"/k\"\n", "headscale.tls_cert_path"),
+            ("tls_cert_path = \"/c\"\ntls_key_path = \"/k\\n\"\n", "headscale.tls_key_path"),
+            ("tls_cert_path = \"/c\\u0001\"\ntls_key_path = \"/k\"\n", "headscale.tls_cert_path"),
+            (
+                "tls_cert_path = \"/c\"\ntls_key_path = \"/k\"\ntls_letsencrypt_hostname = \"hs.example.com\"\n",
+                "not both",
+            ),
+            ("tls_letsencrypt_hostname = \"other.example.com\"\n", "server_url host"),
+            ("tls_letsencrypt_hostname = \"hs.example.com/x\"\n", "server_url host"),
+            ("tls_letsencrypt_challenge_type = \"DNS-01\"\n", "tls_letsencrypt_challenge_type"),
+        ] {
+            let err = cfg(bad).expect_err(bad).to_string();
+            assert!(err.contains(needle), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -4399,7 +4489,7 @@ mod tests {
         }
         let h = |v: &str| {
             validate_body(&format!(
-                "[headscale]\nserver_url = \"https://hs.example\"\nversion = \"0.23.0\"\nheadplane_listen = {v:?}"
+                "[headscale]\nserver_url = \"https://hs.example\"\nversion = \"0.29.8\"\nheadplane_listen = {v:?}"
             ))
         };
         h("0.0.0.0:3000").expect("IPv4:port valid");

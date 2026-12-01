@@ -922,6 +922,20 @@ pub struct HeadscaleSection {
     /// contain `server_url`'s host.
     #[serde(default = "HeadscaleSection::d_base_domain")]
     pub base_domain: String,
+    /// headscale serves TLS itself from this PEM certificate and key (both
+    /// or neither; readable by the `headscale` user). Unset: plain HTTP.
+    #[serde(default)]
+    pub tls_cert_path: Option<String>,
+    #[serde(default)]
+    pub tls_key_path: Option<String>,
+    /// headscale gets a Let's Encrypt certificate for this name (the
+    /// `server_url` host) itself; not with `tls_cert_path`.
+    #[serde(default)]
+    pub tls_letsencrypt_hostname: Option<String>,
+    /// `"HTTP-01"` (listens on :80) or `"TLS-ALPN-01"` (on `listen_addr`,
+    /// which must then be :443).
+    #[serde(default = "HeadscaleSection::d_challenge")]
+    pub tls_letsencrypt_challenge_type: String,
     #[serde(default)]
     pub acl_policy: Option<String>,
     #[serde(default)]
@@ -957,6 +971,9 @@ impl HeadscaleSection {
     }
     fn d_headplane_listen() -> String {
         "127.0.0.1:3000".into()
+    }
+    fn d_challenge() -> String {
+        "HTTP-01".into()
     }
 }
 
@@ -2090,11 +2107,13 @@ jwt_secret = "j"
     #[test]
     fn headscale_defaults_are_pinned() {
         let h: HeadscaleSection = empty();
-        assert_eq!(h.version, "0.23.0");
+        assert_eq!(h.version, "0.29.8");
         assert_eq!(h.listen_addr, "0.0.0.0:8080");
         assert_eq!(h.db_path, "/var/lib/headscale/db.sqlite");
         assert_eq!(h.headplane_listen, "127.0.0.1:3000");
         assert!(!h.headplane_docker_socket);
+        assert!(h.tls_cert_path.is_none() && h.tls_letsencrypt_hostname.is_none());
+        assert_eq!(h.tls_letsencrypt_challenge_type, "HTTP-01");
     }
 
     #[test]

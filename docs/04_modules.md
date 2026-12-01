@@ -197,7 +197,8 @@ These constraints are **hard edges** that no `order_override` or
   [Forgejo](modules/forgejo.md).
 - **headscale** — SHA-256-verified `.deb` at pinned version, `/etc/headscale/config.yaml`,
   optional ACL policy, systemd unit, pre-auth keys; optional Headplane UI.
-  Headscale serves plain HTTP: put `[caddy]` (or `[tls]`) in front.
+  Headscale serves plain HTTP unless given a certificate or a Let's Encrypt
+  hostname: otherwise put `[caddy]` (or `[tls]`) in front.
 - **tailscale** — install + `tailscale up` (login server, auth key, routes);
   optional `ssh = true` turns on Tailscale SSH (`tailscale set --ssh`).
   `tailnet_only_ssh` re-scopes the firewall's SSH allow to `tailscale0` only

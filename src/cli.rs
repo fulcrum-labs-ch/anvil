@@ -1976,7 +1976,7 @@ rules = [{ direction = "in", protocol = "tcp", port = "443" }]
 
 [headscale]
 server_url = "https://headscale.example.com"
-listen_addr = "127.0.0.1:8080"             # behind [caddy] or [tls]; headscale has no TLS
+listen_addr = "127.0.0.1:8080"             # behind [caddy] or [tls]; or tls_letsencrypt_hostname on :443
 base_domain = "tailnet.example.com"        # MagicDNS suffix; not the server_url host
 # sha256_amd64 = "<64 hex>"                # .deb checksums; required with a non-default version
 # sha256_arm64 = "<64 hex>"
