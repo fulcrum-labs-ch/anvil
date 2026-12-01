@@ -388,10 +388,14 @@ impl Config {
                     h.server_url
                 ));
             }
-            let public = h
-                .listen_addr
-                .parse::<std::net::SocketAddr>()
-                .is_ok_and(|a| !a.ip().is_loopback());
+            // Host-less (":8080") binds every address.
+            let public =
+                crate::modules::headscale::listen_parts(&h.listen_addr).is_some_and(|(host, _)| {
+                    host.is_empty()
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| !ip.is_loopback())
+                });
             let own_tls = h.tls_cert_path.is_some() || h.tls_letsencrypt_hostname.is_some();
             if public && !own_tls {
                 w.push(format!(
@@ -718,10 +722,14 @@ impl Config {
                 )));
             }
             validate_headscale_tls(h)?;
-            let port = h
-                .listen_addr
-                .parse::<std::net::SocketAddr>()
-                .map(|a| a.port());
+            // Also host-less (":443", all addresses): headscale hands it to Go.
+            let Some((_, port)) = crate::modules::headscale::listen_parts(&h.listen_addr) else {
+                return Err(invalid(
+                    "headscale.listen_addr",
+                    &h.listen_addr,
+                    "IP:port, [IPv6]:port, host:port or :port (e.g. \"127.0.0.1:8080\")",
+                ));
+            };
             // Headscale's own TLS listener must not share a front door's port.
             let own_tls = h.tls_cert_path.is_some() || h.tls_letsencrypt_hostname.is_some();
             let mut taken = Vec::new();
@@ -731,7 +739,7 @@ impl Config {
             if self.tls.is_some() {
                 taken.extend([80, 443]); // nginx
             }
-            if own_tls && port.as_ref().is_ok_and(|p| taken.contains(p)) {
+            if own_tls && taken.contains(&port) {
                 return Err(AnvilError::Validation(format!(
                     "headscale.listen_addr = {:?} serves TLS on the port [caddy] or [tls] uses: \
                      move one of them, or front headscale with that proxy instead",
@@ -739,23 +747,23 @@ impl Config {
                 )));
             }
             if h.tls_letsencrypt_hostname.is_some() {
-                if h.tls_letsencrypt_challenge_type == "TLS-ALPN-01" && port != Ok(443) {
+                if h.tls_letsencrypt_challenge_type == "TLS-ALPN-01" && port != 443 {
                     return Err(AnvilError::Validation(format!(
                         "headscale.tls_letsencrypt_challenge_type = \"TLS-ALPN-01\" is answered on \
                          listen_addr, which must then use port 443 (got {:?})",
                         h.listen_addr
                     )));
                 }
-                // HTTP-01: headscale binds :80 itself.
-                let web =
-                    self.tls.is_some() || self.caddy.as_ref().is_some_and(|c| c.http_port == 80);
-                if h.tls_letsencrypt_challenge_type == "HTTP-01" && web {
-                    return Err(AnvilError::Validation(
+                // HTTP-01: headscale binds :80 itself, beside its TLS listener.
+                if h.tls_letsencrypt_challenge_type == "HTTP-01"
+                    && (taken.contains(&80) || port == 80)
+                {
+                    return Err(AnvilError::Validation(format!(
                         "headscale.tls_letsencrypt_hostname with the HTTP-01 challenge binds port 80, \
-                         which [tls] or [caddy] already uses: front headscale with that proxy \
-                         instead (or use TLS-ALPN-01 or a cert/key pair on a port it leaves free)"
-                            .into(),
-                    ));
+                         which [tls], [caddy] or headscale.listen_addr ({:?}) already uses: \
+                         use TLS-ALPN-01 on 443, or front headscale with the proxy instead",
+                        h.listen_addr
+                    )));
                 }
             }
             validate_semver("headscale.version", &h.version)?;
@@ -4395,6 +4403,13 @@ mod tests {
             w.contains("headscale.server_url") && w.contains("headscale.listen_addr"),
             "{w}"
         );
+        let w = warns(
+            "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \":8080\"\n",
+        );
+        assert!(
+            w.contains("headscale.listen_addr"),
+            "host-less is public: {w}"
+        );
         // Headscale's own TLS: a public listen_addr is the point, not a leak.
         for tls in [
             "tls_letsencrypt_hostname = \"hs.example.com\"\n",
@@ -4456,6 +4471,19 @@ mod tests {
         let err = http01("").expect_err("caddy on 80").to_string();
         assert!(err.contains("HTTP-01 challenge binds port 80"), "{err}");
         http01("http_port = 8080\n").expect("caddy off 80");
+        let err = http01("http_port = 8080\nhttps_port = 80\n")
+            .expect_err("caddy HTTPS on 80")
+            .to_string();
+        assert!(err.contains("HTTP-01 challenge binds port 80"), "{err}");
+        // headscale itself on 80 next to its HTTP-01 server, no proxy at all.
+        let err = host_plus(
+            "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \":80\"\n\
+             tls_letsencrypt_hostname = \"hs.example.com\"\n",
+        )
+        .validate()
+        .expect_err("listener on 80")
+        .to_string();
+        assert!(err.contains("HTTP-01 challenge binds port 80"), "{err}");
         // A cert/key pair on Caddy's HTTPS port clashes; elsewhere it does not.
         let pair = |listen: &str| {
             host_plus(&format!(
@@ -4468,6 +4496,14 @@ mod tests {
         let err = pair("0.0.0.0:443").expect_err("shares 443").to_string();
         assert!(err.contains("headscale.listen_addr"), "{err}");
         pair("0.0.0.0:80").expect_err("shares Caddy's HTTP port");
+        // Host-less (all addresses) is still checked, not skipped.
+        let err = pair(":443").expect_err("host-less 443").to_string();
+        assert!(err.contains("headscale.listen_addr"), "{err}");
+        pair(":8443").expect("host-less own port");
+        for bad in ["0.0.0.0", "a b:80", ":0", "x:y"] {
+            let err = pair(bad).expect_err(bad).to_string();
+            assert!(err.contains("headscale.listen_addr"), "{bad}: {err}");
+        }
         pair("0.0.0.0:8443").expect("own port");
         // [tls] (nginx 80/443) counts even beside a Caddy on other ports.
         let both = |listen: &str| {

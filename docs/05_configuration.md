@@ -540,10 +540,10 @@ needs `tailscale`). Recovery from a mistake is the SCP console.
 |---|---|
 | `version` | `"0.29.8"`. The `.deb` is SHA-256-verified before install; another version needs `sha256_amd64` and `sha256_arm64` (from the release's `checksums.txt`) |
 | `server_url` | `""` (validated URL) |
-| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP; use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise) |
+| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP; use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits up to 90 s for headscale to answer there (`/health`, or the bind alone with Let's Encrypt) and fails the guarded reload otherwise |
 | `db_path` | `"/var/lib/headscale/db.sqlite"` |
 | `base_domain` | `"headscale.internal"` — MagicDNS suffix (`<node>.<base_domain>`); must not contain the `server_url` host |
-| `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them |
+| `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them as PEM (checked before the restart; a mismatched pair shows up as headscale not serving) |
 | `tls_letsencrypt_hostname` | – : headscale gets a Let's Encrypt certificate for this name itself; must be the `server_url` host; not with `tls_cert_path` |
 | `tls_letsencrypt_challenge_type` | `"HTTP-01"` (headscale binds port 80; refused next to `[tls]` or a `[caddy]` on 80) or `"TLS-ALPN-01"` (on `listen_addr`, which must then use port 443) |
 | `acl_policy` / `acl_policy_path` | – (inline HuJSON anvil installs, or the path of a policy file already on the host); headscale's policy v2 syntax: users as `name@`, `*` means tailnet addresses |
@@ -590,9 +590,12 @@ your own certificate (`tls_cert_path`/`tls_key_path`) or a Let's Encrypt one
 Upgrading `version`: headscale migrates its database one minor release at a
 time (0.27 → 0.28 → 0.29), so apply the latest patch of each minor in
 between; the install fails rather than skip one while a database exists,
-or when it cannot read the installed or target version. It trusts the
-installed package's version as the database's: after a failed upgrade, make
-sure headscale ran on the new version before stepping to the next.
+or when it cannot read the installed or target version. It steps from the
+minor that last served (recorded in `/var/lib/headscale/anvil-served-minor`
+once headscale answers after a restart, i.e. after its migrations ran), so a
+package that was installed but never served does not count; a daemon still
+running a replaced binary is restarted. Without that record (hosts set up
+before it) it falls back to the installed package's version.
 
 ### `[tailscale]`
 
