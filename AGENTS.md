@@ -41,7 +41,8 @@ When the task is unclear, stop and ask.
 - One change per commit; touch only the paths it needs.
 - Gate before every commit (CI runs the same):
   `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo nextest run && cargo test --doc`.
-  New logic should also survive `cargo mutants --in-diff <(git diff origin/main)`.
+  New logic should also survive `cargo mutants --in-diff <(git diff origin/main)`;
+  run `git add -N <file>` on new files first so the diff includes them.
 - Work is tracked in GitHub issues; reference them as `#N`.
 - Commits, PRs and issues are public: never include real hostnames, IPs,
   tokens or personal details.
