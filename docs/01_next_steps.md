@@ -17,8 +17,11 @@ Linux login system), auditd, fail2ban, `/tmp` noexec, a SUID audit (checks
 programs that run with their owner's rights), and security updates. The
 example adds a 04:00 reboot window for updates that need one.
 
-Copy the example and set your address and admin public key. Keep the admin
-account declared so anvil continues to manage its SSH key and sudo rule:
+Copy the example, then carry over the connection and managed account from
+`harden.toml`: set `[host]` `address`, `user` and `identity_file`, and give
+`[[users.create]]` the same `name` and public key as the admin you created.
+Keep that account declared so anvil continues to manage its SSH key and sudo
+rule:
 
 ```bash
 cp examples/fresh-vps-cis.toml fresh-vps-cis.toml
@@ -87,16 +90,24 @@ locked; `faillock --user <name> --reset` unlocks early). SSH key logins are
 not affected.
 
 Reboot once and check again. Hardening that breaks at boot is the kind you want
-to find now, not at 04:00:
+to find now, not at 04:00. Replace `<admin>` and the identity path with the
+values from `harden.toml`. Run this in a subshell so a failed boot-ID read or
+reboot request stops the sequence instead of polling the old boot:
 
 ```console
-$ before=$(ssh admin@203.0.113.10 'cat /proc/sys/kernel/random/boot_id')
-$ ssh admin@203.0.113.10 sudo systemctl reboot
-$ until after=$(ssh -o ConnectTimeout=2 admin@203.0.113.10 \
-      'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [ "$after" != "$before" ]
-  do sleep 2; done
-$ echo "reboot confirmed: $after"
-$ anvil check -c fresh-vps-cis.toml       # all 14 aligned
+$ (
+    set -e
+    before=$(ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+      'cat /proc/sys/kernel/random/boot_id')
+    test -n "$before"
+    ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+      'sudo systemctl reboot --no-block'
+    until after=$(ssh -i ~/.ssh/id_ed25519 -o ConnectTimeout=2 \
+        <admin>@203.0.113.10 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) \
+        && [ "$after" != "$before" ]; do sleep 2; done
+    echo "reboot confirmed: $after"
+    anvil check -c fresh-vps-cis.toml       # all 14 aligned
+  )
 ```
 
 ## Optional: CrowdSec
