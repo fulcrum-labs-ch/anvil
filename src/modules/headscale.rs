@@ -386,6 +386,15 @@ impl HeadscaleModule {
         )
     }
 
+    /// Before 0.26, `preauthkeys create --user` takes a name, not an ID.
+    fn user_by_name(&self) -> bool {
+        let mut v = self.cfg.version.split('.');
+        v.next() == Some("0")
+            && v.next()
+                .and_then(|m| m.parse::<u32>().ok())
+                .is_some_and(|m| m < 26)
+    }
+
     /// Per-arch `.deb` checksums: configured, else built in for the default
     /// version; `validate_pins` guarantees one of the two.
     fn checksums(&self) -> (String, String) {
@@ -508,7 +517,7 @@ impl HeadscaleModule {
                  sleep 1; done\n"
             ));
             for k in &self.cfg.auth_keys {
-                r.push_str(&provision_key(k));
+                r.push_str(&provision_key(k, self.user_by_name()));
             }
         }
         if self.cfg.headplane {
@@ -549,25 +558,41 @@ fn user_id(name: &str) -> String {
 }
 
 /// Reload step for one key: ensure its user, then (re)create the key when
-/// stale. `preauthkeys create --user` takes the user's ID (0.26+).
-fn provision_key(k: &AuthKeySpec) -> String {
+/// stale. `preauthkeys create --user` takes the user's ID from 0.26 on and
+/// its name before (the versions an upgrade steps through).
+fn provision_key(k: &AuthKeySpec, by_name: bool) -> String {
     let name = shell_escape(&k.name);
     let marker = shell_escape(&key_path(&k.name));
+    let (ensure, user, check) = if by_name {
+        (
+            format!(
+                "{HS} users list 2>/dev/null | awk -F'|' -v n={name} \
+                 '{{gsub(/^[ \\t]+|[ \\t]+$/, \"\", $2)}} $2==n {{f=1}} END {{exit !f}}' \
+                 || {HS} users create {name}\n"
+            ),
+            name.clone(),
+            String::new(),
+        )
+    } else {
+        let uid = user_id(&name);
+        (
+            format!("{uid}\nif [ -z \"$__hs_uid\" ]; then\n\x20 {HS} users create {name}\n\x20 {uid}\nfi\n"),
+            "\"$__hs_uid\"".to_string(),
+            format!(
+                "\x20 if [ -z \"$__hs_uid\" ]; then printf '{MARK_FAILED} headscale user %s: no id\\n' {name}; exit 1; fi\n"
+            ),
+        )
+    };
     // Into a temp file first: a failed create never leaves a marker that
     // would pass the freshness check.
     format!(
-        "{uid}\n\
-         if [ -z \"$__hs_uid\" ]; then\n\
-         \x20 {HS} users create {name}\n\
-         \x20 {uid}\n\
-         fi\n\
+        "{ensure}\
          if ! {fresh}; then\n\
-         \x20 if [ -z \"$__hs_uid\" ]; then printf '{MARK_FAILED} headscale user %s: no id\\n' {name}; exit 1; fi\n\
-         \x20 {HS} preauthkeys create --user \"$__hs_uid\" {args} > {marker}.tmp\n\
+         {check}\
+         \x20 {HS} preauthkeys create --user {user} {args} > {marker}.tmp\n\
          \x20 mv -f {marker}.tmp {marker}\n\
          \x20 printf '%s\\n' {spec} > {spec_path}\n\
          fi\n",
-        uid = user_id(&name),
         fresh = key_fresh(k),
         args = key_args(k),
         spec = shell_escape(&key_args(k)),
@@ -683,6 +708,17 @@ impl Module for HeadscaleModule {
             });
         }
         let mut validate = format!("{HS} configtest -c {CONFIG_PATH}");
+        // configtest does not open the TLS pair; `serve` would fail on it
+        // only after the restart.
+        for p in [&self.cfg.tls_cert_path, &self.cfg.tls_key_path]
+            .into_iter()
+            .flatten()
+        {
+            validate.push_str(&format!(
+                " && runuser -u headscale -- test -r {}",
+                shell_escape(p)
+            ));
+        }
         if self.podman() {
             validate.push_str(" && ");
             validate.push_str(&containers::quadlet_converts(
@@ -1049,7 +1085,8 @@ mod tests {
         let run = |users: &str| {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let block = provision_key(&key).replace("/var/lib/headscale", &dir.to_string_lossy());
+            let block =
+                provision_key(&key, false).replace("/var/lib/headscale", &dir.to_string_lossy());
             let script = format!(
                 "set -euo pipefail\n__db={users}\n\
                  runuser() {{ shift 3; \"$@\"; }}\n\
@@ -1130,6 +1167,72 @@ mod tests {
             assert_eq!(out, "INSTALLED\n", "{installed} -> {version}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_versions_create_keys_by_exact_user_name() {
+        // An upgrade steps through 0.24/0.25, whose `--user` takes the name.
+        assert!(module(|c| c.version = "0.25.1".into()).user_by_name());
+        for v in ["0.26.0", "0.29.8", "1.2.0"] {
+            assert!(!module(|c| c.version = v.into()).user_by_name(), "{v}");
+        }
+        let apply = module(|c| {
+            c.version = "0.25.1".into();
+            c.auth_keys = vec![AuthKeySpec {
+                name: "web".into(),
+                reusable: false,
+                expiration: "1h".into(),
+                tags: Vec::new(),
+                ephemeral: false,
+            }];
+        })
+        .declaration()
+        .render_apply();
+        assert!(apply.contains("preauthkeys create --user 'web' --expiration '1h' >"));
+        assert!(!apply.contains("__hs_uid"));
+        // An existing `web-prod` must not satisfy the lookup for `web`.
+        let line = apply
+            .lines()
+            .find(|l| l.contains("headscale users list 2>/dev/null"))
+            .expect("user lookup line")
+            .trim();
+        let run = |table: &str| {
+            let script = format!(
+                "runuser() {{ shift 3; \"$@\"; }}\nheadscale() {{ if [ \"$1\" = users ] && [ \"$2\" = list ]; then printf '%s' {t}; else echo CREATED; fi; }}\n{line}\n",
+                t = shell_escape(table)
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .expect("run bash");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let header = "ID | Name     | Created\n";
+        assert!(run(&format!("{header}1  | web-prod | 2024\n")).contains("CREATED"));
+        assert!(
+            !run(&format!("{header}1  | web-prod | 2024\n2  | web | 2024\n")).contains("CREATED")
+        );
+    }
+
+    #[test]
+    fn guard_checks_the_tls_pair_is_readable_by_headscale() {
+        let g = module(|c| {
+            c.tls_cert_path = Some("/etc/ssl/hs.pem".into());
+            c.tls_key_path = Some("/etc/ssl/hs.key".into());
+        })
+        .declaration()
+        .reload
+        .unwrap();
+        assert!(
+            g.validate.ends_with(
+                " && runuser -u headscale -- test -r '/etc/ssl/hs.pem' \
+                 && runuser -u headscale -- test -r '/etc/ssl/hs.key'"
+            ),
+            "{}",
+            g.validate
+        );
+        let plain = module(|_| {}).declaration().reload.unwrap();
+        assert!(!plain.validate.contains("test -r"));
     }
 
     #[test]
