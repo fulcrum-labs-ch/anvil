@@ -25,7 +25,7 @@ that config.
 | `[github_runner]` v1 `docker = "group"` | ✔ installs Docker | Refused |
 | `[github_runner]` v1 `docker = "podman"` | Refused (`needs a Podman host`) | ✔ rootless Podman in each runner's unit |
 | `[github_runner]` v1 `docker = "rootless"` | ✔ rootless dockerd in each runner's unit | ✔ as `"podman"` |
-| `[github_runner]` v2 `mode = "ephemeral"` | ✔ installs Docker + sysbox | ✔ Podman sandbox per job |
+| `[github_runner]` v2 `mode = "ephemeral"` | ✔ installs Docker; sysbox or rootless sandbox per job | ✔ Podman sandbox per job |
 | `[forgejo_runner]` `docker = "none"` | ✔ | ✔ |
 | `[forgejo_runner]` `docker = "group"` | ✔ installs Docker | Refused |
 | `[forgejo_runner]` `docker = "podman"` | Refused (`needs a Podman host`) | ✔ rootless Podman in the runner's unit |
@@ -74,6 +74,7 @@ running containers restart. `rollback` keeps images.
 ```toml
 [github_runner]
 mode = "ephemeral"               # installs Docker + sysbox
+sandbox_runtime = "sysbox-runc"  # explicit; the default is docker-rootless
 app_id = 123456
 installation_id = 7654321
 app_key = "${GITHUB_APP_KEY}"
@@ -146,4 +147,4 @@ On the Podman host above:
 On a Docker host, Forgejo compose without `[docker]` or a v2 runner:
 `invalid config: forgejo.deploy = "compose" needs Docker: add [docker] (or a [github_runner] with mode = "ephemeral")`.
 On a Docker host, `sandbox_runtime = "podman"`:
-`invalid config: github_runner.sandbox_runtime = "podman" needs a Podman host ([podman] or [containers] runtime = "podman"); on a Docker host drop it (default "sysbox-runc")`.
+`invalid config: github_runner.sandbox_runtime = "podman" needs a Podman host ([podman] or [containers] runtime = "podman"); on a Docker host drop it (default "docker-rootless")`.

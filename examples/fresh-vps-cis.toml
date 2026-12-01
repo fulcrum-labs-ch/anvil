@@ -1,6 +1,8 @@
-# examples/fresh-vps-cis.toml — the second config in docs/01_tutorial.md
-# (section 3): the built-in CIS Level 1 baseline on the box from
-# examples/fresh-vps.toml (14 modules). Local keys override the profile.
+# examples/fresh-vps-cis.toml — the CIS Level 1 follow-on to fresh-vps.toml.
+# Start: the host from fresh-vps.toml, with admin key SSH + NOPASSWD sudo.
+# Edit: host and key; keep the admin account declared.
+# Verify: a fresh login, reboot, `anvil check` and `anvil score`.
+# Guide: docs/01_next_steps.md. Local keys override the profile's 14 modules.
 
 profile = "cis-level1"
 # The profile enables, with hardened defaults: sshd, ssh_crypto, firewall,

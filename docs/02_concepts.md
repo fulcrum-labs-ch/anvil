@@ -59,9 +59,10 @@ pre-anvil original, never an earlier anvil version.
 
 - **Undo commands.** Packages and data are never removed: installed
   packages stay installed, and data (backup repositories, databases) is
-  never touched. Created users,
-  enabled services and ufw rules stay. (`libpam-pwquality` stays too, so
-  password quality falls back to its package defaults.)
+  never touched. Created users, enabled services and ufw rules normally stay;
+  module-specific cleanup can remove service users that a module created.
+  (`libpam-pwquality` stays too, so password quality falls back to its package
+  defaults.)
 - **Keep later hand edits** to a file anvil manages: rollback restores the
   pre-anvil original, not your edit made after anvil.
 - **Act as a server backup.** It covers only what anvil changed. Take a

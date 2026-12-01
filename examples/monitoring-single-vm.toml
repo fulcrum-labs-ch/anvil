@@ -1,4 +1,7 @@
 # examples/monitoring-single-vm.toml — one server that monitors itself.
+# Start: existing admin with key SSH + NOPASSWD sudo.
+# Edit: host; no ports or secrets are needed.
+# Verify: tunnel to the hub, create its admin, then add the local system.
 #
 #   anvil validate -c examples/monitoring-single-vm.toml
 #   anvil apply    -c examples/monitoring-single-vm.toml

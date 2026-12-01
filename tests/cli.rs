@@ -2183,6 +2183,14 @@ fn every_example_config_validates() {
             .args(["validate", "-c"])
             .arg(&path)
             .env("RESTIC_PASSWORD", "test-only") // examples/backup.toml
+            .env("APP_DB_PASSWORD", "test-only") // examples/containers.toml
+            .env("FORGEJO_SECRET_KEY", "test-only")
+            .env("FORGEJO_INTERNAL_TOKEN", "test-only")
+            .env(
+                "FORGEJO_JWT_SECRET",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            )
+            .env("FORGEJO_ADMIN_PASSWORD", "test-only")
             .env(
                 "GITHUB_APP_KEY", // examples/github-runner-ephemeral.toml
                 "-----BEGIN RSA PRIVATE KEY-----\ntest-only\n-----END RSA PRIVATE KEY-----",
@@ -2198,6 +2206,23 @@ fn every_example_config_validates() {
         n += 1;
     }
     assert!(n >= 5, "expected the example configs, found {n}");
+}
+
+#[test]
+fn examples_do_not_ship_weak_secret_defaults() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains(":-change-me"),
+            "{} ships a weak secret default",
+            path.display()
+        );
+    }
 }
 
 #[test]

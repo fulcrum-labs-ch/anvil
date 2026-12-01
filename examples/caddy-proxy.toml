@@ -1,4 +1,7 @@
 # examples/caddy-proxy.toml — publish localhost services over HTTPS with Caddy.
+# Start: existing admin, localhost services, DNS and provider ports 80/443 open.
+# Edit: host, domains, upstreams and email; add a password hash if needed.
+# Verify: open each HTTPS domain, then `anvil check -c examples/caddy-proxy.toml`.
 #
 #   anvil validate -c examples/caddy-proxy.toml
 #   anvil diff     -c examples/caddy-proxy.toml    # shows the generated Caddyfile

@@ -6,12 +6,14 @@ Task-shaped recipes. The reference material lives in
 ## First run on a fresh host
 
 ```bash
-anvil init --output harden.toml     # starter config: sshd, firewall, updates
-$EDITOR harden.toml                  # set [host] address/user; add sections
+cp examples/fresh-vps.toml harden.toml
+$EDITOR harden.toml                  # set address, keys and the new admin account
 anvil validate -c harden.toml       # parse, validate, show resolved run order
+anvil doctor -c harden.toml         # confirm SSH access before changing it
 anvil apply -c harden.toml --dry-run | less   # read the exact bash it will run
 anvil diff -c harden.toml           # per-file preview (most files: "create")
 anvil apply -c harden.toml          # converge
+# Set [host] user = "admin" and verify a new SSH + sudo login first.
 anvil check -c harden.toml          # should now exit 0, everything aligned
 ```
 
@@ -27,8 +29,9 @@ Two things to check before the first `apply`:
   than hanging on a password prompt.
 
 What lands on the host: the managed files listed in
-[04_modules.md](04_modules.md), a `<path>.anvil.bak` backup next to every file
-that existed before, and a run manifest under `/var/lib/anvil/runs/`.
+[04_modules.md](04_modules.md), backups or original-line records for files that
+existed before ([details](02_concepts.md#how-each-kind-of-change-is-made-and-recorded)),
+and a run manifest under `/var/lib/anvil/runs/`.
 
 Re-running `apply` is the idempotency check: the second run probes, finds
 no drift, and reports every module `ok` without touching anything.
@@ -58,7 +61,8 @@ the single source of truth.
 
 ## Rolling out to a fleet
 
-Keep one baseline and give each host only its identity:
+Start from [`examples/fleet.toml`](../examples/fleet.toml), or keep one baseline
+and give each host only its identity:
 
 ```toml
 # fleet.toml
@@ -116,8 +120,10 @@ from your Hetzner rules on the next apply).
 
 ## When a run fails partway
 
-Failure containment is built in: if `sshd`, `ssh_crypto` or `tailscale` fails, the
-firewall (and `hetzner`) is `skipped` (its JSON entry names the failed dependency), and
+Failure containment is built in: a pending `firewall`, `hetzner` or `netcup`
+step is `skipped` after an `sshd`, `ssh_crypto` or `tailscale` failure (its JSON
+entry names the failed dependency). In the default order `firewall` runs before
+`tailscale`, so a tailscale failure normally fences only the provider firewalls.
 `updates` only runs after a clean run. A failed sshd change reverts itself —
 modified files restored from backup, files created by the failed run
 removed, no reload — so the daemon keeps running on its previous config.
@@ -139,8 +145,9 @@ anvil rollback -c harden.toml --only sshd # or just one module
 
 Before you run it on a live host:
 
-- **Commands are not undone.** Installed packages, created users and ufw
-  rules stay.
+- **Commands are not generally undone.** Installed packages, created users
+  and ufw rules normally stay; module-specific cleanup can remove service
+  users that a module created.
 - **Rolling back `sshd` re-allows root and password login at once**, if the
   original config allowed them. Keep a second session open.
 - **`users` is refused** while anvil logs in as an account it created,
@@ -155,7 +162,8 @@ Before you run it on a live host:
 
 ## Backups and restore
 
-`[restic]` backs the host up on a timer (see
+Start with [`examples/backup.toml`](../examples/backup.toml). `[restic]` backs
+the host up on a timer (see
 [05_configuration.md](05_configuration.md#restic)). `anvil check` reports
 `restic` as drifted when the newest snapshot is older than
 `max_age_hours`, so a dead backup job shows up next to every other drift.
@@ -198,18 +206,22 @@ tolerate that. Images and containers are not backed up: rebuild them.
 never touches the repository or its snapshots. The restic binary and the
 cache in `/var/cache/restic` stay; the cache is safe to delete.
 
-## Gating CI / compliance on a hardening score
+## Gating CI on hardening checks
+
+`score` reports Lynis's hardening index. `report` shows which anvil modules are
+enabled by CIS category; it does not evaluate every benchmark control. Neither
+result by itself establishes CIS certification or compliance.
 
 ```bash
 # Fail the pipeline if any host scores below 80:
 anvil score -c fleet.toml --parallel 0 --threshold 80 --output json
 
 # Human-readable coverage report with live drift, for the audit folder:
-anvil report -c harden.toml --check --output markdown > compliance.md
+anvil report -c harden.toml --check --output markdown > coverage.md
 ```
 
 A host whose Lynis output yields no recognizable index never passes a
-threshold — unreachable is not compliant.
+threshold — unreachable is not a passing hardening check.
 
 ## Debugging a module
 

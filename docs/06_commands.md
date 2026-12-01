@@ -48,9 +48,11 @@ Flags: `--dry-run` prints the exact scripts instead of connecting;
 `drift` field — nothing was probed); `--only mod1,mod2` narrows selection;
 `--verbose` includes each module's remote output (indented) in human mode.
 
-**Failure containment:** if `sshd`/`ssh_crypto`/`tailscale` fails, the firewall
-(and `hetzner`) step is skipped (`"status": "skipped"` with a reason naming the failed dependency);
-`updates` only runs after a clean run.
+**Failure containment:** a pending `firewall`, `hetzner` or `netcup` step is
+skipped after an `sshd`, `ssh_crypto` or `tailscale` failure (`"status":
+"skipped"`, with the failed dependency named). In the default order `firewall`
+runs before `tailscale`, so a tailscale failure normally fences only the
+provider firewalls. `updates` only runs after a clean run.
 
 ```json
 [{ "host": "10.0.0.9", "modules": [
@@ -102,7 +104,8 @@ An unreadable host yields `{ "host": …, "error": … }` and exit `1`.
 
 Return each selected module to how the host was **before anvil first touched
 it**: restore original files, delete files anvil created, and reload the
-affected services. Commands are not undone. Details: [02_concepts.md](02_concepts.md).
+affected services. Commands are not generally undone; module-specific cleanup
+can remove service users. Details: [02_concepts.md](02_concepts.md).
 
 - `--only a,b` rolls back just those modules; `--dry-run` prints the scripts
   without connecting.
@@ -125,12 +128,13 @@ A host whose output contains no recognizable index never passes.
 ## `report`
 
 CIS-category coverage table of available vs enabled modules (default output:
-markdown). `--check` probes each enabled module and overlays a live drift
-verdict (`aligned` / `drifted` / `failed`); probe failures make the exit code
-`1`.
+markdown). It measures anvil module coverage, not every benchmark control or
+CIS certification. `--check` probes each enabled module and overlays a live
+drift verdict (`aligned` / `drifted` / `failed`); probe failures make the exit
+code `1`.
 
 ```json
-{ "available": 24, "enabled": 3, "checked": true, "categories": [
+{ "available": 36, "enabled": 3, "checked": true, "categories": [
   { "category": "5 Access, Authentication and Authorization",
     "modules": [ { "module": "sshd", "enabled": true, "drift": "aligned" } ] }
 ]}

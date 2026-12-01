@@ -1,4 +1,8 @@
 # examples/netcup-firewall.toml — a hardened netcup server behind its SCP firewall.
+# Start: existing admin plus curl, jq and an SCP refresh token on this machine.
+# Edit: host, server and rules; run `anvil apply` before enabling DROP_ALL.
+# Verify: after apply, enable DROP_ALL once in the SCP console, then check the
+# attached policy and run `anvil check`.
 #
 #   export NETCUP_SCP_REFRESH_TOKEN=...   # SCP device flow, client_id scp
 #   anvil validate -c examples/netcup-firewall.toml
@@ -7,8 +11,8 @@
 # [netcup] runs on THIS machine (curl + jq), not on the server. anvil owns
 # one SCP user policy ("anvil"): it keeps SSH open on the effective port and
 # adds the rules below, then attaches the policy next to any policy you
-# already attached. Switch the SCP firewall on (implicit ingress DROP_ALL)
-# once in the SCP console; anvil leaves that setting alone.
+# already attached. After the first apply, switch the SCP firewall on
+# (implicit ingress DROP_ALL) once in the SCP console; anvil leaves it alone.
 profile = "minimal"
 
 [host]

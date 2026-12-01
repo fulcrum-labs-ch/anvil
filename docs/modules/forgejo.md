@@ -126,8 +126,8 @@ minutes, once) and installs it only if its SHA-256 matches the pin. Keep the
 
 To run Forgejo Actions jobs on this host, see the
 [Forgejo runner guide](forgejo-runner.md) (`[forgejo_runner]`, needs `actions = true`).
-`mode = "ephemeral"` runs each job in a fresh sysbox sandbox with a runner
-registered for that one job (Docker host).
+`mode = "ephemeral"` runs each job in a fresh rootless-Docker or sysbox
+sandbox with a runner registered for that one job (Docker host).
 
 ## Security
 

@@ -18,8 +18,8 @@ Modules run in a topologically sorted order seeded by per-module waves:
 
 ```
 users → packages → sshd → ssh_crypto → kernel → kernel_modules → pam →
-process → dns → suid → filesystem → auditd → fail2ban → crowdsec →
-firewall → docker → apps_resources → tls → caddy → ci_resources → containers → forgejo → github_runner →
+process → dns → suid → filesystem → auditd → crowdsec →
+firewall → docker / podman → apps_resources → tls → caddy → ci_resources → containers → forgejo → fail2ban → github_runner →
 forgejo_runner → headscale → tailscale → greptimedb → vector → beszel → restic → hetzner →
 netcup → coding_agents → lynis → updates
 ```
@@ -83,7 +83,7 @@ These constraints are **hard edges** that no `order_override` or
 - **kernel** — network-hardening sysctls in `/etc/sysctl.d/99-anvil-kernel.conf`
   (plus `dmesg`/kptr restrictions and `extra_sysctl`); keys the running
   kernel rejects are tolerated.
-- **hetzner** — the one **local** module: drives the `hcloud` CLI to create/
+- **hetzner** — a **local** module: drives the `hcloud` CLI to create/
   update a Hetzner Cloud firewall and apply it to the server. Keeps the
   effective SSH port open, and TCP 22 during a port cutover, unless
   `keep_public_ssh = false` (tailnet-only nodes; see
@@ -159,7 +159,7 @@ These constraints are **hard edges** that no `order_override` or
   `docker compose up -d`. A project is reloaded only when its own files
   changed; a file that fails `docker compose config` is reverted. Rollback
   takes removed projects down (volumes are kept). Published ports skip ufw:
-  publish on `127.0.0.1` — see `examples/containers.toml`. While Docker owns
+  publish on `127.0.0.1` — see [examples/containers.toml](../examples/containers.toml). While Docker owns
   iptables (`[docker] iptables_off = false` or no `[docker]`), a project that
   publishes on any other address fails validation (checked on
   `docker compose config`) and is reverted.
@@ -198,7 +198,8 @@ These constraints are **hard edges** that no `order_override` or
 - **headscale** — SHA-256-verified `.deb` at pinned version, `/etc/headscale/config.yaml`,
   optional ACL policy, systemd unit, pre-auth keys; optional Headplane UI.
   Headscale serves plain HTTP: put `[caddy]` (or `[tls]`) in front.
-- **tailscale** — install + `tailscale up` (login server, auth key, routes).
+- **tailscale** — install + `tailscale up` (login server, auth key, routes);
+  optional `ssh = true` turns on Tailscale SSH (`tailscale set --ssh`).
   `tailnet_only_ssh` re-scopes the firewall's SSH allow to `tailscale0` only
   once SSH is proven to work over the tailnet (anvil's own session arrives on
   the node's tailnet address).
@@ -241,7 +242,7 @@ These constraints are **hard edges** that no `order_override` or
   only**: a pinned, verified runner as an unprivileged user in a hardened unit
   (no sudo, read-only system, workspace wiped after each job), optionally
   capped in CPU, memory and disk. `mode = "ephemeral"` instead runs each job
-  in a fresh sysbox sandbox with its own Docker, minted with a GitHub App. See
+  in a fresh sysbox, rootless-Docker or Podman sandbox, minted with a GitHub App. See
   the [GitHub Actions runner guide](modules/github-runner.md).
 - **ci_resources** — one systemd slice, `/etc/systemd/system/ci.slice`,
   holding every `github_runner` and `forgejo_runner` unit (they get

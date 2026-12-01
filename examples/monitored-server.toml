@@ -1,4 +1,7 @@
 # examples/monitored-server.toml — a hardened server reporting to a Beszel hub.
+# Start: existing admin, a Beszel hub and a working tailnet.
+# Edit: host, login_server and the hub's public key; export auth/token if used.
+# Verify: the system appears in Beszel, then `anvil check`.
 #
 #   anvil validate -c examples/monitored-server.toml
 #   anvil apply    -c examples/monitored-server.toml --dry-run
