@@ -14,7 +14,7 @@ Thanks for helping. Bugs and ideas: open an issue. Security problems: see
 
   CI also mutation-tests the lines your PR changes (`cargo mutants --in-diff`).
 - TOML section and field names, drop-in paths and unit names are a public
-  contract. Renaming one needs an issue first.
+  contract: don't rename them. If you think one must change, open an issue.
 - Changed install or detect logic? Run `scripts/acceptance.sh` against a
   **disposable** Debian 13 or Ubuntu 26.04 box and say so in the PR.
 - PRs from forks wait for a maintainer to approve their CI run.

@@ -35,7 +35,7 @@ Status: **decided 2026-10-31** — Tailscale SaaS now, Headscale later. See "Dec
 Commands it runs on the host:
 
 1. Install from the pinned `pkgs.tailscale.com` apt repo, `signed-by=` keyring (`tailscale.rs:40-55`). Good: no `curl | sh`.
-2. `tailscale up …`. Detect is `tailscale status` **plus** a `tailscale debug prefs` grep for the configured `ControlURL` (`tailscale.rs:87-93`). This catches a node joined to the wrong server.
+2. `tailscale up …`. Detect is `tailscale status` **plus** a `tailscale debug prefs` grep for the configured `ControlURL` (`tailscale.rs:140-149`). This catches a node joined to the wrong server.
 3. (opt-in) `tailnet_only_ssh`: if `tailscale ip -4` returns an address, add `ufw allow in on tailscale0 … port N` and delete the world `allow`/`limit` rules. Otherwise print "tailnet not confirmed up" and change nothing (`tailscale.rs:131-137`).
 
 ### Gaps and risks
@@ -287,9 +287,9 @@ expiration = "1h"
 
 ### Idempotent detect / converge
 
-- **Detect for tailnet-only** requires: confirmed reachability (§3 tailscale 1), ufw active, scoped rule present, world rules absent (already true for the existing detect at `tailscale.rs:119-127`).
+- **Detect for tailnet-only** requires: confirmed reachability (§3 tailscale 1), ufw active, scoped rule present, world rules absent (already true for the existing detect at `tailscale.rs:209-215`).
 - **Converge** only changes ufw when all of the above hold; otherwise it reports and leaves the world rule. Same shape as today.
-- **Probes stay read-only** (AGENTS.md, §engine). Do not run `tailscale up` in a probe; the existing up-detect (`tailscale.rs:87-93`) is already read-only.
+- **Probes stay read-only** (AGENTS.md, §engine). Do not run `tailscale up` in a probe; the existing up-detect (`tailscale.rs:140-149`) is already read-only.
 
 ### Rollback behaviour
 

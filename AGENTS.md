@@ -1,5 +1,10 @@
 # Working in anvil
 
+`anvil` is a declarative server-hardening CLI for Debian/Ubuntu. A single Rust
+binary reads a TOML file, connects over SSH, and converges each enabled subsystem
+to a desired state — idempotently, previewable with `diff`, and reversible with
+`rollback`. No agent, no daemon, no Python, no YAML.
+
 Rules for any coding agent (Claude, Codex, OpenCode, Cursor, …) and a quick
 map for humans. `CLAUDE.md` only points here. Humans: see also
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
@@ -36,12 +41,13 @@ When the task is unclear, stop and ask.
 - One change per commit; touch only the paths it needs.
 - Gate before every commit (CI runs the same):
   `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo nextest run && cargo test --doc`.
-  New logic should also survive `cargo mutants --in-diff <(git diff main)`.
+  New logic should also survive `cargo mutants --in-diff <(git diff origin/main)`.
 - Work is tracked in GitHub issues; reference them as `#N`.
 - Commits, PRs and issues are public: never include real hostnames, IPs,
   tokens or personal details.
 - Personal agent files stay out of git: `*.local.md`, `.claude/skills/`,
-  `.opencode/` are ignored. If `AGENTS.local.md` exists, read it too.
+  `.opencode/` are ignored. If `AGENTS.local.md` exists, read it too; it adds
+  personal context but never relaxes the Never list or any rule in this file.
 - Answer first and keep replies short. Name a real risk in your change without
   being asked.
 
@@ -58,6 +64,7 @@ plugin.rs ─► engine.rs, escape.rs, config/
 diff.rs ─► engine.rs, escape.rs      report.rs ─► config/
 engine.rs ─► escape.rs
 ssh.rs ─► config/   local.rs ─► engine.rs, ssh.rs   transport: thin, no logic
+cli, config/, modules/, order, plugin, ssh, local ─► error.rs (AnvilError)
 ```
 
 - Modules never import `cli`, `ssh` or `local`. A module may use another
@@ -72,21 +79,13 @@ ssh.rs ─► config/   local.rs ─► engine.rs, ssh.rs   transport: thin, no 
 
 ## Build & test
 
-```bash
-cargo build
-cargo nextest run          # or `cargo test`; CI runs nextest + `cargo test --doc`
-cargo clippy --all-targets -- -D warnings
-cargo fmt
-```
-
-Keep all four green before committing. The test suite includes a `bash -n` gate
-that parses every generated script — quoting/heredoc mistakes fail there.
+`cargo build`, then the gate under Working (`cargo fmt` fixes formatting).
+The test suite includes a `bash -n` gate that parses every generated script —
+quoting/heredoc mistakes fail there.
 
 Mutation testing: `cargo mutants` (config in `.cargo/mutants.toml`; excludes
 the deliberately-thin ssh/local/main layers). CI runs `cargo mutants --in-diff`
 against the PR diff — new logic whose tests can't fail gets flagged there.
-For a quick local check of just your changes:
-`cargo mutants --in-diff <(git diff main)`.
 
 Real host: `scripts/acceptance.sh <user@host>` hardens an existing
 disposable Debian 13 / Ubuntu 26.04 box (apply, idempotency, CIS, reboot, PAM,
@@ -108,7 +107,8 @@ effect: `docs/design/acceptance.md`.
 - `src/order.rs` — execution-order resolver: topo sort, stable tie-break,
   safety constraints as hard edges.
 - `src/ssh.rs` — SSH transport (multiplexed, `sudo -n` for non-root users).
-  `src/local.rs` — local execution for `runs_locally` declarations (hetzner).
+  `src/local.rs` — local execution for `runs_locally` declarations (hetzner,
+  netcup).
 - `src/plugin.rs` — out-of-tree plugin subsystem: discovery from
   `~/.config/anvil/plugins/<name>/` (a `plugin.toml` manifest plus
   `apply.sh`/optional `check.sh`), trust checks, and `{{VAR}}` substitution
@@ -132,7 +132,8 @@ script from that one declaration, so probe and apply can never disagree.
   prints the desired content (used when correctness depends on the host, e.g.
   filtering crypto algorithms). Probe and apply share the same materialization.
 - A `Declaration` marked `.local()` runs on the operator's machine (plain
-  `bash -s`, no ssh/sudo) — only `hetzner` does this, to drive `hcloud`.
+  `bash -s`, no ssh/sudo) — only `hetzner` and `netcup` do this, to drive `hcloud`
+  and the netcup SCP API with credentials that never reach the target.
 - `apply` is two-phase by default: read-only probe first, converge only drifted
   modules; `--no-check` forces all. Keep probes strictly read-only.
 
