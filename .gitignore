@@ -6,16 +6,14 @@
 # agent worktrees (Claude Code)
 /.claude/worktrees/
 # machine-specific agent notes (never committed)
-/*.local.md
+*.local.md
 
-# python bytecode (skill scripts)
-__pycache__/
+# personal agent skills and config (never committed)
+/.opencode/
+/.claude/skills/
 
-# private ops repo and the paths .ops/link.sh links from it (never public)
+# retired private ops paths (kept ignored in case an old checkout still has them)
 /.ops/
 /docs/plan
 /docs/capabilities
 /tasks.md
-/AGENTS.md
-/.opencode/
-/.claude/skills/
