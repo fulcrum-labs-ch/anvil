@@ -11,53 +11,101 @@
 
 **A fresh VPS to a hardened server in one command, from one TOML file.**
 
-One binary, your own `ssh`, nothing installed on the server. Preview with
-`diff`, undo with `rollback`.
+One binary on your machine, your own `ssh`, and no anvil agent or daemon on
+the server. Modules can install the packages they need. Preview managed files
+with `diff`, inspect the exact scripts with `--dry-run`, and restore managed
+files and settings with `rollback`.
 
 <p align="center"><img src="docs/terminal.svg" alt="anvil apply changes four modules; anvil check then reports them aligned" width="720"></p>
 
-## Quick start
+**Status:** 0.1, well tested, young in the field. Start with a disposable host
+or a provider snapshot, and read `diff` first.
 
-```toml
-# harden.toml — each section you add is switched on
-[host]
-address = "203.0.113.10"
-user = "root"
+## Requirements
 
-[[users.create]]
-name = "admin"
-sudo = true
-ssh_authorized_keys = ["ssh-ed25519 AAAA… admin@laptop"]
+On **your machine** (the operator machine): Git, a Rust toolchain with Cargo,
+and an OpenSSH client. The **target server** must run Debian 12+ or Ubuntu
+22.04+. You need key-based SSH as root or as a user with passwordless sudo.
+For a password-only fresh VPS,
+[bootstrap key access first](docs/01_tutorial.md#1-get-key-access).
 
-[sshd]
-[firewall]
-[updates]
-```
+## Install
 
 ```bash
+git clone https://github.com/fulcrum-labs-ch/anvil.git
+cd anvil
 cargo install --path .
-anvil diff  -c harden.toml    # see what changes
-anvil apply -c harden.toml    # make it so
 ```
 
-## Why it's safe
+## Quick start: harden your first VPS
 
-- **Can't lock you out.** SSH is allowed before the firewall turns on; sshd changes are tested and auto-reverted.
-- **Reversible.** `rollback` restores every file it touched.
-- **No surprises.** Every remote step is plain bash; `--dry-run` prints it.
+Copy [`examples/fresh-vps.toml`](examples/fresh-vps.toml), then set the server
+address, key paths, admin name and public key:
+
+```bash
+cp examples/fresh-vps.toml harden.toml
+$EDITOR harden.toml
+```
+
+The example creates a sudo admin **before** disabling root and password SSH.
+Take a snapshot and keep your current SSH session open until you have verified
+a new login in a second terminal.
+
+```bash
+anvil validate -c harden.toml    # parse and check; nothing connects
+anvil doctor   -c harden.toml    # check SSH and sudo access
+anvil diff     -c harden.toml    # preview managed file changes
+anvil apply    -c harden.toml --dry-run | less   # inspect the full scripts
+anvil apply    -c harden.toml
+```
+
+After the first apply, change `[host]` to `user = "admin"`, verify that account
+in a new terminal, then check the result:
+
+```bash
+ssh admin@203.0.113.10 'sudo -n true && echo sudo ok'
+anvil check -c harden.toml       # everything should be aligned
+```
+
+The [full tutorial](docs/01_tutorial.md) explains each step, expected output,
+recovery options and the CIS profile.
+
+## Safety model and limits
+
+- **SSH lockout guards.** SSH is allowed before the firewall turns on; sshd
+  changes are tested and auto-reverted. Keep a spare session anyway: provider,
+  Tailscale and account misconfiguration can still require console recovery.
+- **Inspectable.** Every remote step is plain bash; `--dry-run` prints it.
+- **Scoped rollback.** `rollback` restores managed files and settings. It does
+  not generally undo package installs, created users, commands or data.
+  [Exactly what rollback covers →](docs/02_concepts.md#what-rollback-does-not-do)
+- **Opt-in modules.** An absent section is not managed. Existing servers are
+  supported; take a snapshot before the first run.
 
 ## What it does
 
-35 opt-in modules: SSH, firewall, PAM, kernel, auditing and updates up to
-**CIS Level 1**, plus Docker or Podman, self-hosted **CI runners in throwaway
-sandboxes**, Forgejo, **coding agents** (Claude Code, OpenCode, Orca),
+36 opt-in modules: SSH, firewall, PAM, kernel, auditing and updates through a
+**CIS Level 1 profile**, plus Docker or Podman, self-hosted **CI runners in
+throwaway sandboxes**, Forgejo, **coding agents** (Claude Code, OpenCode, Orca),
 monitoring and backups. [Full list →](docs/04_modules.md)
+
+The CIS profile, Lynis score and coverage report measure different things;
+none by itself establishes CIS certification or full benchmark compliance.
+
+## Next tasks
+
+[Find an example by goal →](examples/README.md): public HTTPS, containers,
+backups and test restores, monitoring, fleets, CI runners, or Forgejo.
 
 ## Docs
 
-[Tutorial](docs/01_tutorial.md) · [Concepts](docs/02_concepts.md) ·
-[Configuration](docs/05_configuration.md) · [Commands](docs/06_commands.md) ·
-[Module guides](docs/modules/README.md) · [Plugins](docs/07_plugins.md)
+- **Start:** [Tutorial](docs/01_tutorial.md) · [Examples](examples/README.md) ·
+  [Operations cookbook](docs/03_operations.md)
+- **Reference:** [Configuration](docs/05_configuration.md) ·
+  [Commands](docs/06_commands.md) · [Modules](docs/04_modules.md) ·
+  [Concepts and rollback](docs/02_concepts.md)
+- **Advanced:** [Module guides](docs/modules/README.md) ·
+  [Plugins](docs/07_plugins.md) · [Architecture](docs/08_architecture.md) ·
+  [Development](docs/09_development.md)
 
-**Status:** 0.1, well tested, young in the field. Read `diff` first.
 Apache-2.0.

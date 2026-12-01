@@ -1,16 +1,24 @@
-# examples/web-server.toml — a public HTTPS server.
+# examples/web-server.toml — a public HTTPS server with nginx.
+# Starting point: an existing admin account with key SSH + NOPASSWD sudo, and
+# DNS A/AAAA records for example.com and www.example.com pointing at this host.
 #
 #   anvil validate -c examples/web-server.toml
 #   anvil diff     -c examples/web-server.toml    # per-file preview before applying
+#   anvil apply    -c examples/web-server.toml
+#   anvil check    -c examples/web-server.toml
+#   curl -I https://example.com
 #
-# Hardened SSH, a host firewall with HTTP/HTTPS open, brute-force banning,
-# TLS certificates, and unattended security updates. Module order is resolved
-# automatically and safely: sshd runs before the firewall, and the firewall
+# Hardened SSH, nginx, a host firewall with HTTP/HTTPS open, brute-force
+# banning, TLS certificates, and unattended security updates. Module order is
+# resolved automatically and safely: sshd runs before the firewall, and the firewall
 # allows the SSH port before it enables; updates run last.
 
 [host]
 address = "203.0.113.20"
 user = "admin"
+
+[packages]
+install = ["nginx"]           # required for webroot issuance and the TLS server block
 
 # Hardened SSH daemon (drop-in under /etc/ssh/sshd_config.d/, validated with
 # `sshd -t` and auto-reverted if validation fails).

@@ -20,7 +20,7 @@ Every diagram here is a PNG still of a self-contained SVG page in
 | Module registry | `src/modules/` | one `Module` per enabled section; each returns a `Declaration` |
 | Plan | `src/order.rs` | topological sort with the safety edges: firewall after sshd, updates last |
 | Engine | `src/engine.rs` | renders probe, apply and rollback bash from a `Declaration`; parses the marker lines |
-| Transport | `src/ssh.rs`, `src/local.rs` | system `ssh` with ControlMaster, script on stdin, `sudo -n` when not root; plain `bash -s` for the one local module |
+| Transport | `src/ssh.rs`, `src/local.rs` | system `ssh` with ControlMaster, script on stdin, `sudo -n` when not root; plain `bash -s` for local provider modules (`hetzner`, `netcup`) |
 
 Nothing runs on the host but bash under `set -euo pipefail`. The host keeps
 the managed files, a `<path>.anvil.bak` beside each one that existed before,
@@ -42,7 +42,7 @@ and a per-run manifest under `/var/lib/anvil/runs/`.
    validation restores the backups it took, deletes the files it created, and
    reports `FAILED:` without reloading.
 5. Containment: after an sshd, ssh_crypto or tailscale failure the firewall
-   and hetzner are skipped,
+   and provider firewalls (hetzner, netcup) are skipped,
    and `updates` runs only after a clean run.
 6. Report per host. Exit 1 if anything failed.
 

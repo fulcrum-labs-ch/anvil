@@ -1,11 +1,18 @@
 # Tutorial: harden a fresh VPS
 
-From a brand-new Debian/Ubuntu server with root and a password to a CIS Level 1
-baseline you can check, re-apply and roll back. Every output below comes from
-a real run against a fresh Debian 13 VPS (address and keys replaced).
-Allow about 15 minutes.
+From a brand-new Debian/Ubuntu server with root and a password to a hardened
+server you can check, re-apply and roll back, followed by an optional CIS
+Level 1 profile. Every output below comes from a real run against a fresh
+Debian 13 VPS (address and keys replaced).
+Allow about 15 minutes for the first hardening run; the later sections are
+optional follow-on tasks.
+
+Here **CIS Level 1** names anvil's built-in hardening profile. `score` reports
+a Lynis hardening index and `report` shows anvil module coverage by CIS
+category; neither establishes full benchmark compliance or certification.
 
 You need: `anvil` on your machine, the server's root password, and a terminal.
+Install it with the [README](../README.md#install).
 
 ## 1. Get key access
 
@@ -90,11 +97,14 @@ Running `apply` again is the idempotency test
 ([terms](02_concepts.md#terms)): every module reports `ok` and nothing is
 touched.
 
+The first hardening run is complete. The remaining sections add optional
+hardening, monitoring and recovery tasks.
+
 ## 3. Second config: the CIS Level 1 baseline
 
 [`examples/fresh-vps-cis.toml`](../examples/fresh-vps-cis.toml) switches to
-`profile = "cis-level1"`, a preset that follows the CIS Level 1 baseline (a
-public list of hardening rules). It turns on SSH crypto, kernel settings
+`profile = "cis-level1"`, anvil's preset of CIS Level 1-oriented hardening
+rules. It turns on SSH crypto, kernel settings
 (sysctl), a module blacklist, PAM password rules and lockout (PAM is the
 Linux login system), auditd, fail2ban, `/tmp` noexec, a SUID audit (checks
 programs that run with their owner's rights), and security updates. The

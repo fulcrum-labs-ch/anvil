@@ -5,6 +5,10 @@
 #   anvil apply    -c examples/backup.toml
 #   anvil check    -c examples/backup.toml   # drifted if the newest snapshot is > 30h old
 #
+# Finish with a test restore, not just a successful backup:
+#   ssh admin@203.0.113.10 'sudo anvil-restic restore latest --target /root/restore --include /etc/hostname'
+# See docs/03_operations.md#backups-and-restore before restoring over live files.
+#
 # The password never goes into this file: ${RESTIC_PASSWORD} is read from
 # your environment and written only to /etc/restic/env (mode 0600) on the host.
 [host]

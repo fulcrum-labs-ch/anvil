@@ -4,7 +4,7 @@
 #
 # For PRIVATE repositories only: on a public repo, any pull request can run
 # code on this host. The registration token is valid for one hour and is only
-# needed for the first apply (or after changing url, labels or group):
+# needed for the first apply (or after changing url, labels, group or auto_update):
 #
 #   export GITHUB_RUNNER_TOKEN=$(gh api -X POST orgs/acme/actions/runners/registration-token --jq .token)
 #   anvil apply -c examples/github-runner.toml

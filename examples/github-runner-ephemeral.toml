@@ -1,5 +1,5 @@
 # examples/github-runner-ephemeral.toml — ephemeral GitHub runners: one job
-# per sysbox sandbox with its own Docker (mode = "ephemeral", amd64).
+# per explicitly selected sysbox sandbox with its own Docker.
 #
 #   export GITHUB_APP_KEY="$(cat github-app.pem)"
 #   anvil apply -c examples/github-runner-ephemeral.toml
@@ -22,6 +22,7 @@ memory_max = "20G"
 
 [github_runner]
 mode = "ephemeral"
+sandbox_runtime = "sysbox-runc" # explicit: the Docker-host default is docker-rootless
 app_id = 123456
 installation_id = 7654321
 app_key = "${GITHUB_APP_KEY}"

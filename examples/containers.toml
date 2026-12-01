@@ -39,6 +39,5 @@ volumes:
   db:
 '''
 # Values come from your shell's environment at load time, so the secret is
-# not in this file. Drop the `:-change-me` default in a real config: then a
-# missing variable stops the run instead of deploying a weak password.
-env = { DB_PASSWORD = "${APP_DB_PASSWORD:-change-me}" }
+# not in this file. A missing variable stops the run.
+env = { DB_PASSWORD = "${APP_DB_PASSWORD}" }

@@ -49,7 +49,7 @@ Flags: `--dry-run` prints the exact scripts instead of connecting;
 `--verbose` includes each module's remote output (indented) in human mode.
 
 **Failure containment:** if `sshd`/`ssh_crypto`/`tailscale` fails, the firewall
-(and `hetzner`) step is skipped (`"status": "skipped"` with a reason naming the failed dependency);
+and provider firewalls (`hetzner`, `netcup`) are skipped (`"status": "skipped"` with a reason naming the failed dependency);
 `updates` only runs after a clean run.
 
 ```json
@@ -125,12 +125,13 @@ A host whose output contains no recognizable index never passes.
 ## `report`
 
 CIS-category coverage table of available vs enabled modules (default output:
-markdown). `--check` probes each enabled module and overlays a live drift
-verdict (`aligned` / `drifted` / `failed`); probe failures make the exit code
-`1`.
+markdown). It measures anvil module coverage, not every benchmark control or
+CIS certification. `--check` probes each enabled module and overlays a live
+drift verdict (`aligned` / `drifted` / `failed`); probe failures make the exit
+code `1`.
 
 ```json
-{ "available": 24, "enabled": 3, "checked": true, "categories": [
+{ "available": 36, "enabled": 3, "checked": true, "categories": [
   { "category": "5 Access, Authentication and Authorization",
     "modules": [ { "module": "sshd", "enabled": true, "drift": "aligned" } ] }
 ]}

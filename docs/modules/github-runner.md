@@ -7,8 +7,8 @@ repos** where only trusted people push.
 
 | Mode | Use it for | Credential on the host | Docker in jobs |
 |---|---|---|---|
-| **v1** (default; no `mode` field) | Private repos, trusted pushers | None (one-hour token, used once) | `none`, `rootless` (the host's engine, rootless as the runner user), `group` (Docker host; jobs are root on the host) or `podman` (`rootless` on a Podman host) |
-| **v2** `mode = "ephemeral"` | Docker jobs, private repos | GitHub App key, root-only | Own Docker in a sysbox sandbox per job |
+| **Persistent** (v1; default, no `mode` field) | Private repos, trusted pushers | None (one-hour token, used once) | `none`, `rootless` (the host's engine, rootless as the runner user), `group` (Docker host; jobs are root on the host) or `podman` (`rootless` on a Podman host) |
+| **Ephemeral** (v2; `mode = "ephemeral"`) | Docker jobs, private repos | GitHub App key, root-only | A fresh sysbox, rootless-Docker or Podman sandbox per job |
 
 **Docker host:** v1 and v2 both run (v1 `docker = "group"` and v2 install
 Docker). **Podman host** (`[podman]` or `[containers] runtime = "podman"`):
@@ -172,12 +172,14 @@ refused: `github_runner docker = "podman" needs a Podman host`.
 
 ## v2: ephemeral runners (`mode = "ephemeral"`)
 
-Each job runs in a fresh sysbox sandbox with its own Docker; nothing
+Each job runs in a fresh sandbox with its own container engine; nothing
 survives between jobs. Root inside the sandbox is an unprivileged user on
-the host, and the host's Docker socket is not reachable. anvil runs once and
-exits, so a root **minter** per slot asks GitHub for a new one-job runner
-before every job. It needs a long-lived credential: a **GitHub App** private
-key, root-only, outside every sandbox. amd64 and arm64; runners are org runners.
+the host, and the host's system container socket is not reachable. On a Docker
+host the default runtime is `docker-rootless`; `sysbox-runc` is opt-in. On a
+Podman host the default is `podman`. anvil runs once and exits, so a root
+**minter** per slot asks GitHub for a new one-job runner before every job. It
+needs a long-lived credential: a **GitHub App** private key, root-only, outside
+every sandbox. amd64 and arm64; runners are org runners.
 
 One-time owner setup:
 
@@ -207,11 +209,14 @@ url = "https://github.com/acme"  # org URL
 labels = ["anvil"]
 ```
 
-Full example: [examples/github-runner-ephemeral.toml](../../examples/github-runner-ephemeral.toml).
+Full example (explicit sysbox runtime):
+[examples/github-runner-ephemeral.toml](../../examples/github-runner-ephemeral.toml).
 Workflows use `runs-on: [self-hosted, anvil]`; every runner also gets
-`self-hosted`, `Linux` and `X64`.
+`self-hosted`, `Linux` and `X64`/`ARM64`.
 
-What anvil puts on the host:
+### sysbox-runc
+
+With `sandbox_runtime = "sysbox-runc"`, anvil puts these pieces on the host:
 
 | Piece | What |
 |---|---|
@@ -229,9 +234,13 @@ its `/var/lib/docker` and `_work`), and after the job removes it with its
 volumes. Tokens never appear in a command line or log. API errors back off
 from 10 s to 10 min.
 
-- **Limits:** `sandbox_*` per sandbox; `[ci_resources]` caps all of them
-  together. A full `sandbox_disk` fails the job, not the host. Writes to the
-  sandbox's root filesystem outside those two paths are not capped.
+- **Limits:** `sandbox_*` applies per sandbox. With `sysbox-runc` or `podman`,
+  `[ci_resources]` also caps their sum. With `docker-rootless`, the sandboxes
+  run under their slot users rather than `ci.slice`, so the aggregate CPU,
+  memory and task caps do not bound them; `cpu_weight` still lets CI yield to
+  system services. A full `sandbox_disk` fails the job, not the host. Writes to
+  the sandbox's root filesystem outside the engine data and `_work` paths are
+  not capped.
 - **Logs:** `journalctl -u anvil-github-runner-<name>-<i>`: the runner's
   terminal lines (jobs, results, errors). The full trace stays in the
   sandbox's `_diag` and goes with it.
