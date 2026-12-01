@@ -2017,6 +2017,26 @@ tls = "tailscale"                          # "acme" (default) | "tailscale" | "d
 # dns_provider = "infomaniak"              # tls = "dns": ACME DNS-01 (Caddy built on the host)
 # dns_token = "${INFOMANIAK_API_TOKEN}"    # written to a root-only env file, never the Caddyfile
 
+[[caddy.site]]
+domain = "plan.example.com"
+upstream = "127.0.0.1:3101"
+
+[[caddy.site]]
+domain = "plan-api.example.com"
+upstream = "127.0.0.1:3100"
+
+# It's a Plan (itsaplan.dev) under Docker Compose; web/api on 127.0.0.1 behind
+# the two [caddy] sites above. First account registered becomes the admin.
+[itsaplan]
+domain = "plan.example.com"
+api_domain = "plan-api.example.com"
+# version = "1.13.0"                       # pinned image tag; api_port = 3100, web_port = 3101
+postgres_password = "replace-me"           # each: "${ENV}", from `openssl rand -base64 32`
+better_auth_secret = "replace-me"
+app_encryption_key = "replace-me"          # never change: stored credentials become unreadable
+s3_access_key_id = "itsaplan"
+s3_secret_access_key = "replace-me"
+
 [beszel]
 key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithYourHubKey"
 # hub_url = "https://beszel.example.com"   # + token: agent connects out, no open port

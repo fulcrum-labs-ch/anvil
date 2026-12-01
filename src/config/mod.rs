@@ -89,6 +89,8 @@ pub struct Config {
     #[serde(default)]
     pub greptimedb: Option<GreptimedbSection>,
     #[serde(default)]
+    pub itsaplan: Option<ItsaplanSection>,
+    #[serde(default)]
     pub vector: Option<VectorSection>,
     #[serde(default)]
     pub beszel: Option<BeszelSection>,
@@ -139,6 +141,7 @@ pub const MODULE_IDS: &[&str] = &[
     "headscale",
     "tailscale",
     "greptimedb",
+    "itsaplan",
     "vector",
     "beszel",
     "caddy",
@@ -235,6 +238,7 @@ impl Config {
         push!(self.headscale, "headscale");
         push!(self.tailscale, "tailscale");
         push!(self.greptimedb, "greptimedb");
+        push!(self.itsaplan, "itsaplan");
         push!(self.vector, "vector");
         push!(self.beszel, "beszel");
         if let Some(c) = &self.caddy {
@@ -293,6 +297,7 @@ impl Config {
                 .as_ref()
                 .is_some_and(|c| !c.compose.is_empty())
                 || self.greptimedb.is_some()
+                || self.itsaplan.is_some()
                 || self.headscale.as_ref().is_some_and(|h| h.headplane)
                 || self
                     .github_runner
@@ -993,6 +998,9 @@ impl Config {
                 ));
             }
         }
+        if let Some(i) = &self.itsaplan {
+            validate_itsaplan(i, podman, self.containers.as_ref())?;
+        }
         if let Some(b) = &self.beszel {
             self.validate_beszel(b)?;
         }
@@ -1607,6 +1615,72 @@ impl Config {
             Some(_) => Ok(()),
         }
     }
+}
+
+/// `[itsaplan]`: hostnames, version and ports land raw in the compose file;
+/// secrets in the `.env` (no control characters, RustFS's minimum lengths).
+fn validate_itsaplan(
+    i: &ItsaplanSection,
+    podman: bool,
+    containers: Option<&ContainersSection>,
+) -> Result<()> {
+    if podman {
+        return Err(AnvilError::Validation(
+            "[itsaplan] runs under Docker Compose; this is a Podman host".into(),
+        ));
+    }
+    if containers.is_some_and(|c| c.compose.contains_key("itsaplan")) {
+        return Err(AnvilError::Validation(
+            "[containers.compose.itsaplan] is reserved for [itsaplan]; rename it".into(),
+        ));
+    }
+    for (f, d) in [
+        ("itsaplan.domain", &i.domain),
+        ("itsaplan.api_domain", &i.api_domain),
+    ] {
+        if !is_hostname(d) {
+            return Err(invalid(f, d, "a DNS hostname, e.g. \"plan.example.com\""));
+        }
+    }
+    if i.domain == i.api_domain {
+        return Err(invalid(
+            "itsaplan.api_domain",
+            &i.api_domain,
+            "a hostname other than domain (the api needs its own [caddy] site)",
+        ));
+    }
+    let ver_ok = i.version.split('.').count() == 3
+        && i.version
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if !ver_ok {
+        return Err(invalid(
+            "itsaplan.version",
+            &i.version,
+            "a pinned MAJOR.MINOR.PATCH, e.g. \"1.13.0\"",
+        ));
+    }
+    if i.api_port == 0 || i.web_port == 0 || i.api_port == i.web_port {
+        return Err(AnvilError::Validation(format!(
+            "itsaplan.api_port ({}) and web_port ({}) must be two different non-zero ports",
+            i.api_port, i.web_port
+        )));
+    }
+    for (f, v, min) in [
+        ("postgres_password", &i.postgres_password, 1),
+        ("better_auth_secret", &i.better_auth_secret, 1),
+        ("app_encryption_key", &i.app_encryption_key, 1),
+        ("s3_access_key_id", &i.s3_access_key_id, 3),
+        ("s3_secret_access_key", &i.s3_secret_access_key, 8),
+    ] {
+        if v.chars().count() < min || v.chars().any(|c| c.is_control()) {
+            return Err(AnvilError::Validation(format!(
+                "itsaplan.{f} must be at least {min} characters without control characters \
+                 (pass it as ${{ENV}}; generate with `openssl rand -base64 32`)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A DNS hostname (`[A-Za-z0-9.-]`, no leading `.`/`-`, no `..`): safe in an
@@ -4403,6 +4477,57 @@ mod tests {
             err.to_string().contains("reserved for [greptimedb]"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn itsaplan_values_that_reach_compose_and_env_are_checked() {
+        let ok = "[itsaplan]\ndomain = \"plan.example.com\"\napi_domain = \"api.example.com\"\n\
+                  postgres_password = \"p\"\nbetter_auth_secret = \"b\"\napp_encryption_key = \"k\"\n\
+                  s3_access_key_id = \"abc\"\ns3_secret_access_key = \"12345678\"\n";
+        host_plus(ok).validate().expect("valid");
+        for (bad, field) in [
+            ("domain = \"a b\"", "itsaplan.domain"),
+            ("api_domain = \"x\\\"y\"", "itsaplan.api_domain"),
+            ("api_domain = \"plan.example.com\"", "itsaplan.api_domain"),
+            ("version = \"latest\"", "itsaplan.version"),
+            ("version = \"1.13\"", "itsaplan.version"),
+            ("version = \"1..0\"", "itsaplan.version"),
+            ("api_port = 3101", "web_port"),
+            ("web_port = 0", "web_port"),
+            ("api_port = 0", "web_port"),
+            ("postgres_password = \"\"", "itsaplan.postgres_password"),
+            (
+                "better_auth_secret = \"a\\nb\"",
+                "itsaplan.better_auth_secret",
+            ),
+            ("app_encryption_key = \"\"", "itsaplan.app_encryption_key"),
+            ("s3_access_key_id = \"ab\"", "itsaplan.s3_access_key_id"),
+            (
+                "s3_secret_access_key = \"1234567\"",
+                "itsaplan.s3_secret_access_key",
+            ),
+        ] {
+            let key = bad.split(' ').next().unwrap();
+            let body: String = ok
+                .lines()
+                .filter(|l| !l.starts_with(&format!("{key} ")))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let err = host_plus(&format!("{body}{bad}\n"))
+                .validate()
+                .expect_err(bad);
+            assert!(err.to_string().contains(field), "{bad}: {err}");
+        }
+        let err = host_plus(&format!(
+            "{ok}[containers.compose.itsaplan]\ncontent = \"s\"\n"
+        ))
+        .validate()
+        .expect_err("clash");
+        assert!(err.to_string().contains("reserved for [itsaplan]"), "{err}");
+        let err = host_plus(&format!("{ok}[podman]\n"))
+            .validate()
+            .expect_err("podman");
+        assert!(err.to_string().contains("Podman host"), "{err}");
     }
 
     #[test]

@@ -69,6 +69,9 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[itsaplan]`: [It's a Plan](https://itsaplan.dev) as the compose project
+  `itsaplan` (pinned release images, web/api on 127.0.0.1 behind `[caddy]`,
+  secrets in a 0600 `.env`). Docker hosts only.
 - `[coding_agents] claude_code_mode`: sets Claude Code's experimental Code
   Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`) in the agent user's
   `~/.claude/settings.json` `env`, as its own step: toggling it never re-runs

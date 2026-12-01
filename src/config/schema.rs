@@ -1523,6 +1523,49 @@ pub struct GithubRunner {
     pub group: String,
 }
 
+// --- [itsaplan] -------------------------------------------------------------
+
+/// It's a Plan (itsaplan.dev) as the compose project `itsaplan`: web and api
+/// published on 127.0.0.1 for a reverse proxy (`[caddy]` sites for `domain`
+/// and `api_domain`). Secrets come from `${ENV}` into the project's 0600 `.env`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItsaplanSection {
+    /// Public hostname of the web app (`APP_URL = https://<domain>`).
+    pub domain: String,
+    /// Public hostname of the api (`API_URL = https://<api_domain>`).
+    pub api_domain: String,
+    /// Release tag of the four `ghcr.io/croffasia/itsaplan-*` images.
+    #[serde(default = "ItsaplanSection::d_version")]
+    pub version: String,
+    /// 127.0.0.1 port for the api (not 3000: Forgejo's default).
+    #[serde(default = "ItsaplanSection::d_api_port")]
+    pub api_port: u16,
+    #[serde(default = "ItsaplanSection::d_web_port")]
+    pub web_port: u16,
+    pub postgres_password: String,
+    pub better_auth_secret: String,
+    /// Encrypts stored credentials; changing it makes them unreadable.
+    pub app_encryption_key: String,
+    /// The attachment store's (RustFS) root credentials.
+    pub s3_access_key_id: String,
+    pub s3_secret_access_key: String,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
+impl ItsaplanSection {
+    fn d_version() -> String {
+        "1.13.0".into()
+    }
+    fn d_api_port() -> u16 {
+        3100
+    }
+    fn d_web_port() -> u16 {
+        3101
+    }
+}
+
 // --- [ci_resources] ---------------------------------------------------------
 
 /// One systemd slice, `ci.slice`, holding every CI runner unit: the

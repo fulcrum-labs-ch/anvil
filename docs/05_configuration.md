@@ -637,6 +637,42 @@ anvil never turns Tailscale SSH off — not for `ssh = false`, not on
 | `retention` | unset (TTLs untouched) — `"30d"` (`h`/`d`/`w`): every apply sets it as the TTL of every database, so older rows expire; needs `version` ≥ `"v0.12.0"`. Rollback leaves the TTL |
 | `memory_max` | unset — container memory limit, e.g. `"2G"` (`K`/`M`/`G`/`T`): compose `mem_limit`, Quadlet `MemoryMax=` |
 
+### `[itsaplan]`
+
+[It's a Plan](https://itsaplan.dev) under Docker Compose (project `itsaplan`,
+`/etc/anvil/compose/itsaplan/`). Web and api listen on 127.0.0.1 only; put a
+`[caddy]` site in front of each. The first account registered becomes the
+instance admin; email, SSO and the Telegram bot are set in its admin UI.
+
+```toml
+[itsaplan]
+domain = "plan.example.com"
+api_domain = "plan-api.example.com"
+postgres_password = "${ITSAPLAN_POSTGRES_PASSWORD}"
+better_auth_secret = "${ITSAPLAN_BETTER_AUTH_SECRET}"
+app_encryption_key = "${ITSAPLAN_APP_ENCRYPTION_KEY}"
+s3_access_key_id = "itsaplan"
+s3_secret_access_key = "${ITSAPLAN_S3_SECRET_ACCESS_KEY}"
+
+[[caddy.site]]
+domain = "plan.example.com"
+upstream = "127.0.0.1:3101"
+
+[[caddy.site]]
+domain = "plan-api.example.com"
+upstream = "127.0.0.1:3100"
+```
+
+| Field | Default |
+|---|---|
+| `domain` / `api_domain` | required — two different hostnames: `APP_URL`/`API_URL` are `https://<name>` |
+| `version` | `"1.13.0"` — pinned `MAJOR.MINOR.PATCH` of the `ghcr.io/croffasia/itsaplan-*` images; an upgrade runs the database migrations (after a dump into the `db-backups` volume) |
+| `api_port` / `web_port` | `3100` / `3101` on 127.0.0.1 (not 3000: Forgejo's default) |
+| `postgres_password`, `better_auth_secret`, `app_encryption_key`, `s3_access_key_id` (≥ 3 chars), `s3_secret_access_key` (≥ 8) | required — pass each as `${ENV}` (`openssl rand -base64 32`); written only to the 0600 `.env`. Never change `app_encryption_key` |
+
+Telemetry is off. Rollback stops and removes the containers; the
+`postgres-data`, `minio-data` and `db-backups` volumes stay.
+
 ### `[ci_resources]`
 
 One systemd slice, `ci.slice`, for every CI runner and its jobs. It sits next

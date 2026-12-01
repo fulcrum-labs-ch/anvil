@@ -23,6 +23,7 @@ pub mod github_runner_ephemeral;
 pub mod greptimedb;
 pub mod headscale;
 pub mod hetzner;
+pub mod itsaplan;
 pub mod kernel;
 pub mod kernel_modules;
 pub mod lynis;
@@ -475,6 +476,9 @@ fn build_module(id: &str, config: &Config) -> Option<Box<dyn Module>> {
         "greptimedb" => m!(greptimedb, |c| greptimedb::GreptimedbModule::new(c)
             .docker_distro(docker_distro)
             .engine(config.host_engine())
+            .in_apps_slice(in_apps_slice)),
+        "itsaplan" => m!(itsaplan, |c| itsaplan::ItsaplanModule::new(c)
+            .docker_distro(docker_distro)
             .in_apps_slice(in_apps_slice)),
         "ci_resources" => m!(ci_resources, ci_resources::CiResourcesModule::new),
         "apps_resources" => m!(apps_resources, apps_resources::AppsResourcesModule::new),

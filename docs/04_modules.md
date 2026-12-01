@@ -20,7 +20,7 @@ Modules run in a topologically sorted order seeded by per-module waves:
 users → packages → sshd → ssh_crypto → kernel → kernel_modules → pam →
 process → dns → suid → filesystem → auditd → crowdsec →
 firewall → docker / podman → apps_resources → tls → caddy → ci_resources → containers → forgejo → fail2ban → github_runner →
-forgejo_runner → headscale → tailscale → greptimedb → vector → beszel → restic → hetzner →
+forgejo_runner → headscale → tailscale → greptimedb → itsaplan → vector → beszel → restic → hetzner →
 netcup → coding_agents → lynis → updates
 ```
 
@@ -34,8 +34,8 @@ These constraints are **hard edges** that no `order_override` or
    the tailnet for SSH (`keep_public_ssh = false`).
 5. `ci_resources` before `github_runner` and `forgejo_runner` — their units
    run in the slice it writes.
-6. `apps_resources` before `caddy`, `forgejo`, `greptimedb`, `vector` and
-   `containers` — their units/drop-ins name `apps.slice`.
+6. `apps_resources` before `caddy`, `forgejo`, `greptimedb`, `itsaplan`,
+   `vector` and `containers` — their units/drop-ins name `apps.slice`.
 7. `forgejo` before `fail2ban` — the forgejo jail needs Forgejo's log file.
 8. `updates` (and any reboot) last — after every module and plugin.
 
@@ -211,6 +211,12 @@ These constraints are **hard edges** that no `order_override` or
   compose project starts on the same `data_dir`; rollback brings the old
   unit back. `[containers.compose.greptimedb]` is reserved. Imports four
   Perses dashboards (`/etc/anvil/greptimedb-dashboards/`) after each start.
+- **itsaplan** — [It's a Plan](https://itsaplan.dev) (issue tracker) as the
+  internal compose project `itsaplan` (same machinery as **containers**):
+  Postgres, RustFS and the four release images pinned to `version`; web and
+  api published on 127.0.0.1 only, for two `[caddy]` sites. Secrets go to the
+  0600 `.env`. Docker hosts only; rollback takes the project down and keeps
+  its volumes. `[containers.compose.itsaplan]` is reserved.
 - **vector** — Vector config `/etc/vector/vector.toml` + unit, shipping
   the journal, host and cgroup metrics into GreptimeDB (pinned apt repo —
   never `curl | sh`); rollback stops it. See [Monitoring](modules/monitoring.md).
