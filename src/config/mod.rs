@@ -1666,6 +1666,15 @@ fn validate_itsaplan(
             i.api_port, i.web_port
         )));
     }
+    // Lands unencoded in DATABASE_URL (`postgres://user:<pw>@...`).
+    let url_safe = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
+    if !i.postgres_password.chars().all(url_safe) {
+        return Err(AnvilError::Validation(
+            "itsaplan.postgres_password must be URL-safe ([A-Za-z0-9-._~]); it goes into \
+             DATABASE_URL — generate it with `openssl rand -hex 32`"
+                .into(),
+        ));
+    }
     for (f, v, min) in [
         ("postgres_password", &i.postgres_password, 1),
         ("better_auth_secret", &i.better_auth_secret, 1),
@@ -1676,7 +1685,7 @@ fn validate_itsaplan(
         if v.chars().count() < min || v.chars().any(|c| c.is_control()) {
             return Err(AnvilError::Validation(format!(
                 "itsaplan.{f} must be at least {min} characters without control characters \
-                 (pass it as ${{ENV}}; generate with `openssl rand -base64 32`)"
+                 (pass it as ${{ENV}}; generate with `openssl rand -hex 32`)"
             )));
         }
     }
@@ -4496,6 +4505,8 @@ mod tests {
             ("web_port = 0", "web_port"),
             ("api_port = 0", "web_port"),
             ("postgres_password = \"\"", "itsaplan.postgres_password"),
+            ("postgres_password = \"a/b\"", "itsaplan.postgres_password"),
+            ("postgres_password = \"a@b\"", "itsaplan.postgres_password"),
             (
                 "better_auth_secret = \"a\\nb\"",
                 "itsaplan.better_auth_secret",

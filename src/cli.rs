@@ -2031,7 +2031,7 @@ upstream = "127.0.0.1:3100"
 domain = "plan.example.com"
 api_domain = "plan-api.example.com"
 # version = "1.13.0"                       # pinned image tag; api_port = 3100, web_port = 3101
-postgres_password = "replace-me"           # each: "${ENV}", from `openssl rand -base64 32`
+postgres_password = "replace-me"           # each: "${ENV}", from `openssl rand -hex 32`
 better_auth_secret = "replace-me"
 app_encryption_key = "replace-me"          # never change: stored credentials become unreadable
 s3_access_key_id = "itsaplan"

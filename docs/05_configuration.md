@@ -668,7 +668,7 @@ upstream = "127.0.0.1:3100"
 | `domain` / `api_domain` | required — two different hostnames: `APP_URL`/`API_URL` are `https://<name>` |
 | `version` | `"1.13.0"` — pinned `MAJOR.MINOR.PATCH` of the `ghcr.io/croffasia/itsaplan-*` images; an upgrade runs the database migrations (after a dump into the `db-backups` volume) |
 | `api_port` / `web_port` | `3100` / `3101` on 127.0.0.1 (not 3000: Forgejo's default) |
-| `postgres_password`, `better_auth_secret`, `app_encryption_key`, `s3_access_key_id` (≥ 3 chars), `s3_secret_access_key` (≥ 8) | required — pass each as `${ENV}` (`openssl rand -base64 32`); written only to the 0600 `.env`. Never change `app_encryption_key` |
+| `postgres_password`, `better_auth_secret`, `app_encryption_key`, `s3_access_key_id` (≥ 3 chars), `s3_secret_access_key` (≥ 8) | required — pass each as `${ENV}` (`openssl rand -hex 32`; `postgres_password` must be URL-safe, it goes into `DATABASE_URL`); written only to the 0600 `.env`. Never change `app_encryption_key` |
 
 Telemetry is off. Rollback stops and removes the containers; the
 `postgres-data`, `minio-data` and `db-backups` volumes stay.
