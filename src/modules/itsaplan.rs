@@ -20,6 +20,26 @@ use super::Module;
 /// Compose project name (upstream's `name:`, so its volumes keep their names).
 const NAME: &str = "itsaplan";
 
+/// The session cookie's `Domain`: the deepest parent the two hostnames share
+/// (`.example.com` for `plan.` + `plan-api.`, and for an apex `example.com` +
+/// `api.`), or `None` when they share fewer than two labels.
+/// shortcut: no public-suffix list, so `a.co.uk` + `b.co.uk` passes and the
+/// browser drops the cookie; add one if that ever bites.
+pub fn cookie_domain(domain: &str, api_domain: &str) -> Option<String> {
+    let (d, a) = (domain.to_ascii_lowercase(), api_domain.to_ascii_lowercase());
+    let mut common: Vec<&str> = d
+        .rsplit('.')
+        .zip(a.rsplit('.'))
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x)
+        .collect();
+    if common.len() < 2 {
+        return None;
+    }
+    common.reverse();
+    Some(format!(".{}", common.join(".")))
+}
+
 pub struct ItsaplanModule {
     cfg: ItsaplanSection,
     docker_distro: bool,
@@ -59,7 +79,7 @@ impl ItsaplanModule {
         let after_migrate = "\x20   depends_on:\n\
                              \x20     postgres: { condition: service_healthy }\n\
                              \x20     migrate: { condition: service_completed_successfully }\n";
-        format!(
+        let y = format!(
             "# Managed by anvil — do not edit by hand\n\
              name: {NAME}\n\
              services:\n\
@@ -125,6 +145,7 @@ impl ItsaplanModule {
              \x20     APP_ENCRYPTION_KEY: ${{APP_ENCRYPTION_KEY:?}}\n\
              \x20     API_URL: https://{api_domain}\n\
              \x20     APP_URL: https://{domain}\n\
+             \x20     COOKIE_DOMAIN: \"{cookie}\"\n\
              {s3}\
              \x20   healthcheck:\n\
              \x20     test: [\"CMD\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \"http://127.0.0.1:3000/\"]\n\
@@ -177,6 +198,18 @@ impl ItsaplanModule {
             api_domain = c.api_domain,
             api_port = c.api_port,
             web_port = c.web_port,
+            cookie = cookie_domain(&c.domain, &c.api_domain).unwrap_or_default(),
+        );
+        if !self.in_apps_slice {
+            return y;
+        }
+        // Every service has `restart:`; dockerd, not the unit, starts the containers.
+        y.replace(
+            "\n    restart: ",
+            &format!(
+                "\n    cgroup_parent: {}\n    restart: ",
+                super::apps_resources::SLICE
+            ),
         )
     }
 
@@ -235,7 +268,7 @@ mod tests {
                 api_domain = "plan-api.example.com"
                 postgres_password = "pg$pass"
                 better_auth_secret = "auth"
-                app_encryption_key = "enc"
+                app_encryption_key = "encr"
                 s3_access_key_id = "itsaplan"
                 s3_secret_access_key = "s3secret"
                 "#,
@@ -264,6 +297,14 @@ mod tests {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
         // A real YAML parser when the dev box has one (no docker needed).
+        let has_yaml = Command::new("python3")
+            .args(["-c", "import yaml"])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_yaml {
+            return;
+        }
         let py = "import sys,yaml,json; s=yaml.safe_load(sys.stdin)['services']; \
                   print(json.dumps([list(s), s['api']['depends_on']['migrate']['condition'], \
                   s['minio-init']['entrypoint'][2], s['worker']['environment']['S3_BUCKET']]))";
@@ -271,7 +312,7 @@ mod tests {
             .args(["-c", py])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
         else {
             return;
@@ -280,9 +321,11 @@ mod tests {
             let _ = stdin.write_all(module().compose_content().as_bytes());
         }
         let out = child.wait_with_output().unwrap();
-        if !out.status.success() {
-            return; // python3 without PyYAML: skip
-        }
+        assert!(
+            out.status.success(),
+            "compose.yaml did not parse: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             v,
@@ -294,6 +337,36 @@ mod tests {
                 "planner-attachments"
             ])
         );
+    }
+
+    #[test]
+    fn cookie_domain_is_the_deepest_shared_parent() {
+        for (d, a, want) in [
+            (
+                "plan.example.com",
+                "plan-api.example.com",
+                Some(".example.com"),
+            ),
+            ("example.com", "api.example.com", Some(".example.com")),
+            ("Plan.Example.com", "api.example.COM", Some(".example.com")),
+            ("a.b.example.com", "c.b.example.com", Some(".b.example.com")),
+            ("plan.example.com", "api.other.com", None),
+            ("example.com", "api.other.com", None),
+        ] {
+            assert_eq!(cookie_domain(d, a).as_deref(), want, "{d} + {a}");
+        }
+        assert!(module()
+            .compose_content()
+            .contains("COOKIE_DOMAIN: \".example.com\"\n"));
+    }
+
+    #[test]
+    fn every_service_joins_apps_slice_only_with_apps_resources() {
+        let off = module().compose_content();
+        assert!(!off.contains("cgroup_parent"));
+        let on = module().in_apps_slice(true).compose_content();
+        assert_eq!(on.matches("    cgroup_parent: apps.slice\n").count(), 8);
+        assert_eq!(on.matches("\n    restart: ").count(), 8);
     }
 
     #[test]

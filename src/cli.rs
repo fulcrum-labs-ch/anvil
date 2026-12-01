@@ -2020,13 +2020,17 @@ tls = "tailscale"                          # "acme" (default) | "tailscale" | "d
 [[caddy.site]]
 domain = "plan.example.com"
 upstream = "127.0.0.1:3101"
+allow = ["203.0.113.0/24"]                 # you only, until itsaplan.owner_registered
 
 [[caddy.site]]
 domain = "plan-api.example.com"
 upstream = "127.0.0.1:3100"
+allow = ["203.0.113.0/24"]                 # you only, until itsaplan.owner_registered
 
 # It's a Plan (itsaplan.dev) under Docker Compose; web/api on 127.0.0.1 behind
-# the two [caddy] sites above. First account registered becomes the admin.
+# the two [caddy] sites above. The first account to register becomes the
+# admin: keep both sites behind `allow`/`basic_auth` until you have registered,
+# then set owner_registered = true (anvil refuses open sites before that).
 [itsaplan]
 domain = "plan.example.com"
 api_domain = "plan-api.example.com"
@@ -2036,6 +2040,7 @@ better_auth_secret = "replace-me"
 app_encryption_key = "replace-me"          # never change: stored credentials become unreadable
 s3_access_key_id = "itsaplan"
 s3_secret_access_key = "replace-me"
+# owner_registered = true
 
 [beszel]
 key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithYourHubKey"

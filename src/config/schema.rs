@@ -1550,6 +1550,11 @@ pub struct ItsaplanSection {
     /// The attachment store's (RustFS) root credentials.
     pub s3_access_key_id: String,
     pub s3_secret_access_key: String,
+    /// The first account to register becomes instance admin. Until this is
+    /// `true`, every `[caddy]` site in front of the stack needs `allow` or
+    /// `basic_auth`; set it once you have registered.
+    #[serde(default)]
+    pub owner_registered: bool,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
