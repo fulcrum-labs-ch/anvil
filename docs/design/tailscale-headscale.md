@@ -44,12 +44,12 @@ Commands it runs on the host:
 
 As found by the study (line references are to the code at that time). Since fixed: 1 (the gate is now an SSH session arriving on a tailnet IP, `tailscale.rs:194-202`) and 2 (`rollback_script` re-opens SSH, `tailscale.rs:38-61`, `:315-317`).
 
-1. **"Up" is not "reachable".** The gate at `tailscale.rs:118`/`:131` is `tailscale ip -4` non-empty. That is true as soon as the node has joined, even if:
+1. **(Fixed: the gate is now a tailnet SSH session.) "Up" was not "reachable".** The study found the gate was `tailscale ip -4` non-empty, which is true as soon as the node has joined, even if:
    - the operator's laptop is not on the tailnet,
    - an ACL denies the operator,
    - the coordination server is unreachable from the operator.
 
-   The world rule is then deleted and new public SSH connections fail. Established sessions survive (ufw's conntrack accept), but the next login does not. This is the largest risk in the current code.
+   The world rule is now deleted only when an established SSH session on the configured port arrives on one of the node's tailnet IPs (`ss` vs `tailscale ip`, `tailscale.rs:194-202`); a tailnet IP alone changes nothing. The remaining risk comes after cutover: if the operator later cannot reach the tailnet, new public SSH logins cannot reach the node. Established sessions survive (ufw's conntrack accept), but the next login does not.
 2. **No rollback for tailscale.** The declaration has no `rollback_script` (`tailscale.rs:155-165`). `rollback --only tailscale` does nothing. A full rollback re-opens SSH only because firewall's rollback re-allows the restored `sshd -T` port. That is a side effect, not a design. Also `docs/03_operations.md` says commands are not undone.
 3. **Node stays joined after rollback.** Nothing logs the node out or removes it from the tailnet.
 4. **(Fixed: now `--auth-key file:…`.) `auth_key` was a one-shot secret in `tailscale up` args**, visible in process listings on the host while it runs. The value is single-quoted via `shell_escape` (good), but it is still on the command line.
