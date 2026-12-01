@@ -139,6 +139,23 @@ with open(p + ".tmp", "w") as f:
 os.replace(p + ".tmp", p)
 "#;
 
+/// Sets `env.<argv[2]>` to `argv[3]` in the Claude Code settings `argv[1]`;
+/// other keys stay (Claude itself writes this file). Invalid JSON fails, untouched.
+const CLAUDE_ENV_PY: &str = r#"import json, os, sys
+p, k, v = sys.argv[1:4]
+try:
+    with open(p) as f:
+        c = json.load(f)
+except FileNotFoundError:
+    c = {}
+c.setdefault("env", {})[k] = v
+os.makedirs(os.path.dirname(p), exist_ok=True)
+with open(p + ".tmp", "w") as f:
+    json.dump(c, f, indent=2)
+    f.write("\n")
+os.replace(p + ".tmp", p)
+"#;
+
 /// Relative to the agent's home.
 const MARKER: &str = ".agents/.anvil-coding-agents";
 const SETUP_DIR: &str = ".local/share/anvil/setup";
@@ -392,6 +409,14 @@ impl CodingAgentsModule {
                 e(&serde_json::Value::from(cmd.clone()).to_string())
             ));
         }
+        if let Some(on) = c.claude_code_mode {
+            // Settings, not profile.d: Orca starts claude from a non-login `bash --rcfile`.
+            s.push_str(&format!(
+                "run python3 -c {} \"$HOME/.claude/settings.json\" CLAUDE_CODE_EXPERIMENTAL_CODE_MODE {}\n",
+                e(CLAUDE_ENV_PY),
+                if on { 1 } else { 0 }
+            ));
+        }
         if let Some(st) = &c.setup {
             let (url, rev, run) = (e(&st.url), e(&st.rev), e(&format!("./{}", st.run)));
             let agents = e(&self.agents().join(" "));
@@ -427,7 +452,7 @@ impl CodingAgentsModule {
     /// both update themselves, and every update would re-run the installers.
     fn marker_hash(&self) -> String {
         let c = &self.cfg;
-        let spec = serde_json::json!({
+        let mut spec = serde_json::json!({
             "skills": c.skills,
             "claude_marketplaces": c.claude_marketplaces,
             "claude_plugins": c.claude_plugins,
@@ -436,8 +461,12 @@ impl CodingAgentsModule {
             // Bumped when an item's install changes, so hosts re-run it.
             "format": 2,
             "setup": c.setup,
-        })
-        .to_string();
+        });
+        // Only when set, so hosts without it keep their marker and skip a re-run.
+        if let Some(on) = c.claude_code_mode {
+            spec["claude_code_mode"] = on.into();
+        }
+        let spec = spec.to_string();
         format!(
             "__want=$(printf '%s\\n' {} | sha256sum | cut -d' ' -f1)",
             shell_escape(&spec)
@@ -1821,5 +1850,51 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         assert_ne!(h(""), h("skills = [{ source = \"o/r\" }]"));
         // Both agents update themselves: no version reaches the marker.
         assert_eq!(h(""), h("opencode = \"2.3.0\"\nclaude_code = \"latest\""));
+        let (on, off) = (h("claude_code_mode = true"), h("claude_code_mode = false"));
+        assert!(on != h("") && off != h("") && on != off);
+    }
+
+    #[test]
+    fn claude_code_mode_sets_settings_env_only_when_configured() {
+        let line = |v: u8| {
+            format!(
+                "run python3 -c {} \"$HOME/.claude/settings.json\" CLAUDE_CODE_EXPERIMENTAL_CODE_MODE {v}\n",
+                shell_escape(CLAUDE_ENV_PY)
+            )
+        };
+        assert!(module("claude_code_mode = true")
+            .agent_script()
+            .contains(&line(1)));
+        assert!(module("claude_code_mode = false")
+            .agent_script()
+            .contains(&line(0)));
+        assert!(!module("").agent_script().contains("CODE_MODE"));
+    }
+
+    #[test]
+    fn claude_env_is_merged_keeping_other_keys() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("anvil-clenv-{}", std::process::id()));
+        let p = dir.join(".claude/settings.json");
+        let run = |v: &str| {
+            Command::new("python3")
+                .args(["-c", CLAUDE_ENV_PY, p.to_str().unwrap(), "K", v])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(run("1"));
+        std::fs::write(&p, r#"{"model":"opus","env":{"A":"b","K":"1"}}"#).unwrap();
+        assert!(run("0"));
+        let c: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(
+            c,
+            serde_json::json!({"model": "opus", "env": {"A": "b", "K": "0"}})
+        );
+        std::fs::write(&p, "// c\n{}").unwrap();
+        assert!(!run("1"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "// c\n{}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

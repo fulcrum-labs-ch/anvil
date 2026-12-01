@@ -1731,6 +1731,10 @@ pub struct CodingAgentsSection {
     /// MCP server name → command and arguments.
     #[serde(default)]
     pub opencode_mcp: BTreeMap<String, Vec<String>>,
+    /// Claude Code's experimental Code Mode in the user's `~/.claude/settings.json`
+    /// `env`: `true` = on, `false` = off (`"0"` wins over any `"1"`); unset = untouched.
+    #[serde(default)]
+    pub claude_code_mode: Option<bool>,
     /// A setup repo run after the lists, at a pinned commit.
     #[serde(default)]
     pub setup: Option<AgentSetup>,

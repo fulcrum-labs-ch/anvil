@@ -764,6 +764,7 @@ directory, unit and GitHub runner name — don't rename once applied):
 | `opencode` | `"latest"`; a version for the v2 installer's `--version` (used at install), or `"none"` |
 | `skills` | `[]` — `{ source = "owner/repo" or https URL, names = [...], agents = ["claude-code", "opencode"] }` |
 | `claude_marketplaces`, `claude_plugins`, `opencode_plugins`, `opencode_mcp` | empty — plugins as `<name>@<marketplace>`; `opencode_mcp = { name = ["cmd", "arg"] }` |
+| `claude_code_mode` | unset — `true`/`false` sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` to `"1"`/`"0"` in the user's `~/.claude/settings.json` `env` (other keys kept); unset leaves it alone |
 | `setup` | unset — `{ url = "https://…", rev = "<40 hex>", run = "<relative path>" }`, run as the user after the lists |
 | `cpu_quota` / `memory_max` / `tasks_max` | unset — caps on the user's `user-<uid>.slice` |
 | `docker` | `"none"`; `"rootless"` runs the host's engine as the user (rootless dockerd, or rootless Podman on a Podman host) with `DOCKER_HOST` set; needs `[docker] source = "vendor"` on a Docker host |

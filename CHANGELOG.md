@@ -69,6 +69,9 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[coding_agents] claude_code_mode`: sets Claude Code's experimental Code
+  Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`) in the agent user's
+  `~/.claude/settings.json` `env`.
 - `[tailscale] ssh = true`: enables Tailscale SSH (`tailscale set --ssh`).
   `tailscale up` passes the node's current `--ssh` value and never changes
   it. With `tailnet_only_ssh`, it waits until the cutover is done. anvil

@@ -88,6 +88,20 @@ package. On a Docker host, the first apply may upgrade `docker-ce` with
 `docker-ce-rootless-extras` (their versions must match). That restarts the
 system dockerd, and every container on it unless `[docker] live_restore` is on.
 
+## Code Mode (`claude_code_mode = true`)
+
+Claude Code's experimental [Code Mode](https://code.claude.com/docs/en/code-mode)
+is set in the user's `~/.claude/settings.json` `env`, not `profile.d`: Orca
+starts `claude` from a non-login `bash --rcfile`, which skips `profile.d`. It
+needs Claude Code ≥ 2.1.327 with plugins that hook tool calls, a 5.5-family
+model, an interactive terminal (Orca panes, `ssh -t`; not `-p`), and no
+`apiKeyHelper`, OpenTelemetry or `DISABLE_TELEMETRY`. The first session asks
+once to confirm **Yes, turn on Code Mode**; sessions started with it resume only
+while it stays on. `false` writes `"0"`, which wins over any `"1"`.
+
+OpenCode v2 has no switch: Code Mode is already the default for every
+`opencode_mcp` server (per server `codemode = false` turns it off).
+
 ## Log in, once per host
 
 | Agent | Command | Then |
