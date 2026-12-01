@@ -42,6 +42,8 @@ Commands it runs on the host:
 
 ### Gaps and risks
 
+As found by the study (line references are to the code at that time). Since fixed: 1 (the gate is now an SSH session arriving on a tailnet IP, `tailscale.rs:194-202`) and 2 (`rollback_script` re-opens SSH, `tailscale.rs:38-61`, `:315-317`).
+
 1. **"Up" is not "reachable".** The gate at `tailscale.rs:118`/`:131` is `tailscale ip -4` non-empty. That is true as soon as the node has joined, even if:
    - the operator's laptop is not on the tailnet,
    - an ACL denies the operator,
