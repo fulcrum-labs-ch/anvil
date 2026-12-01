@@ -517,7 +517,15 @@ impl CodingAgentsModule {
                 "{{ __home=$(getent passwd {u} | cut -d: -f6); [ -n \"$__home\" ] && {} 2>/dev/null; }}",
                 py(CLAUDE_ENV_CHECK_PY)
             ),
-            format!("[ -n \"$__home\" ]\n{}", py(CLAUDE_ENV_PY)),
+            // Not fatal: under `set -e` a bad settings file would skip the
+            // module's files and reload, which render after every command.
+            format!(
+                "[ -n \"$__home\" ]\n\
+                 if ! {}; then\n\
+                 \x20 printf '{MARK_FAILED} coding_agents: Code Mode not set; %s/.claude/settings.json is left as is (invalid JSON?)\\n' \"$__home\"\n\
+                 fi",
+                py(CLAUDE_ENV_PY)
+            ),
         )
     }
 
@@ -1063,8 +1071,7 @@ impl Module for CodingAgentsModule {
             reload.push(self.orca_migrate_legacy());
             reload.push(self.user_unit_reload(ORCA_UNIT_PATH, ORCA_UNIT, "__orca_new"));
         }
-        // Last: a malformed settings file fails only this step, and a failure
-        // earlier leaves the setting untouched.
+        // Last command, so a failed earlier command leaves the setting untouched.
         if let Some(on) = self.cfg.claude_code_mode {
             decl = decl.command(self.code_mode(on));
         }
@@ -1937,6 +1944,37 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
                 .agent_script()
                 .contains("CODE_MODE"));
         }
+    }
+
+    #[test]
+    fn bad_claude_settings_fail_code_mode_without_stopping_the_script() {
+        let c = module("claude_code_mode = true")
+            .declaration()
+            .commands
+            .pop()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("anvil-cmbad-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/settings.json"), "// c\n{}").unwrap();
+        // `runuser -u <user> --` dropped: run the agent's command as us.
+        let sh = format!(
+            "set -euo pipefail\nrunuser() {{ shift 3; \"$@\"; }}\n__home={}\n{}\necho after",
+            shell_escape(dir.to_str().unwrap()),
+            c.converge
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &sh])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains(&format!("{MARK_FAILED} coding_agents: Code Mode not set")));
+        assert!(stdout.ends_with("after\n"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap(),
+            "// c\n{}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
