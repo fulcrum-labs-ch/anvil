@@ -487,6 +487,8 @@ impl HeadscaleModule {
     fn install_command(&self) -> ManagedCommand {
         let ver = shell_escape(&self.cfg.version);
         let db = shell_escape(&self.cfg.db_path);
+        // The deployed config names this database, so the daemon serves it.
+        let db_line = shell_escape(&format!("    path: {}", yaml_str(&self.cfg.db_path)));
         let (amd64, arm64) = self.checksums();
         let (amd64, arm64) = (shell_escape(&amd64), shell_escape(&arm64));
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
@@ -495,7 +497,8 @@ impl HeadscaleModule {
         // The minor-skip guard knows only 0.x. With a database present it
         // steps from the minor that last served that database (SERVED_PATH),
         // else from the installed package only while headscale is serving it
-        // (hosts from before the record); anything else fails closed.
+        // with a config naming this database (hosts from before the record);
+        // anything else, or a downgrade, fails closed.
         let converge = format!(
             "__hs_ver={ver}\n\
              __hs_arch=$(dpkg --print-architecture)\n\
@@ -512,7 +515,8 @@ impl HeadscaleModule {
              \x20 IFS=$'\\t' read -r __hs_rm __hs_rdb < {SERVED_PATH} || true\n\
              \x20 if [ \"$__hs_rdb\" = {db} ]; then __hs_old=$(printf '%s\\n' \"$__hs_rm\" | sed -n '1s/^\\([0-9][0-9]*\\)$/\\1/p'); fi\n\
              fi\n\
-             if [ -z \"$__hs_old\" ] && systemctl is-active --quiet headscale; then\n\
+             if [ -z \"$__hs_old\" ] && systemctl is-active --quiet headscale \
+             && grep -qxF -- {db_line} {CONFIG_PATH} 2>/dev/null; then\n\
              \x20 __hs_pid=$(systemctl show -p MainPID --value headscale 2>/dev/null || true)\n\
              \x20 case \"$(readlink \"/proc/${{__hs_pid:-0}}/exe\" 2>/dev/null || echo ' (deleted)')\" in\n\
              \x20\x20 *' (deleted)') ;;\n\
@@ -521,6 +525,10 @@ impl HeadscaleModule {
              fi\n\
              if [ -e {db} ] && {{ [ -z \"$__hs_old\" ] || [ -z \"$__hs_new\" ]; }}; then\n\
              \x20 printf '{MARK_FAILED} headscale: cannot tell whether %s can migrate %s: no record of the minor that last served it, and headscale is not serving its installed version (%s); start it on that version first, or upgrade by hand\\n' \"$__hs_ver\" {db} \"$(printf '%s\\n' \"$__hs_cur\" | sed -n 1p)\"\n\
+             \x20 exit 1\n\
+             fi\n\
+             if [ -n \"$__hs_old\" ] && [ -n \"$__hs_new\" ] && [ -e {db} ] && [ \"$__hs_new\" -lt \"$__hs_old\" ]; then\n\
+             \x20 printf '{MARK_FAILED} headscale 0.%s -> %s is a downgrade: headscale cannot migrate its database back\\n' \"$__hs_old\" \"$__hs_ver\"\n\
              \x20 exit 1\n\
              fi\n\
              if [ -n \"$__hs_old\" ] && [ -n \"$__hs_new\" ] && [ -e {db} ] && [ \"$__hs_new\" -gt $((__hs_old + 1)) ]; then\n\
@@ -1267,6 +1275,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("db.sqlite");
         let served = dir.join("served");
+        let conf = dir.join("config.yaml");
+        let bind = |db_path: &str| {
+            std::fs::write(
+                &conf,
+                format!("database:\n  sqlite:\n    path: {}\n", yaml_str(db_path)),
+            )
+            .unwrap();
+        };
+        bind(&db.to_string_lossy());
         // `serving`: headscale is active on the installed (not replaced) binary.
         let run_as = |installed: &str, version: &str, db_exists: bool, serving: bool| {
             if db_exists {
@@ -1292,6 +1309,7 @@ mod tests {
                     .install_command()
                     .converge
                     .replace(SERVED_PATH, &served.to_string_lossy())
+                    .replace(CONFIG_PATH, &conf.to_string_lossy())
             );
             let out = std::process::Command::new("bash")
                 .args(["-c", &script])
@@ -1325,6 +1343,18 @@ mod tests {
             run_as("headscale version v0.28.0", "0.29.8", false, false),
             "INSTALLED\n",
             "no database: nothing to migrate"
+        );
+        // A daemon serving another database proves nothing about this one.
+        bind("/elsewhere/db.sqlite");
+        let out = run("headscale version v0.28.0", "0.29.8", true);
+        assert!(out.contains("FAILED: headscale: cannot tell"), "{out}");
+        bind(&db.to_string_lossy());
+        // headscale cannot migrate a database back.
+        std::fs::write(&served, format!("29\t{}\n", db.to_string_lossy())).unwrap();
+        let out = run("headscale version v0.29.8", "0.28.0", true);
+        assert!(
+            out.contains("FAILED: headscale 0.29 -> 0.28.0 is a downgrade"),
+            "{out}"
         );
         std::fs::remove_file(&served).unwrap();
         let out = run("v0.23.0", "0.29.8", true);

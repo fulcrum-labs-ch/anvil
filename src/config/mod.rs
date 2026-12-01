@@ -739,9 +739,27 @@ impl Config {
             if self.tls.is_some() {
                 taken.extend([80, 443]); // nginx
             }
+            if let Some((_, hp)) = h
+                .headplane
+                .then(|| crate::modules::headscale::listen_parts(&h.headplane_listen))
+                .flatten()
+            {
+                taken.push(hp);
+            }
+            // Headplane mounts /etc/headscale into its container.
+            if let Some(key) = h
+                .tls_key_path
+                .as_ref()
+                .filter(|k| h.headplane && k.starts_with("/etc/headscale/"))
+            {
+                return Err(AnvilError::Validation(format!(
+                    "headscale.tls_key_path = {key:?} is inside /etc/headscale, which Headplane's \
+                     container mounts: keep the private key elsewhere (e.g. /etc/ssl/private)"
+                )));
+            }
             if own_tls && taken.contains(&port) {
                 return Err(AnvilError::Validation(format!(
-                    "headscale.listen_addr = {:?} serves TLS on the port [caddy] or [tls] uses: \
+                    "headscale.listen_addr = {:?} serves TLS on a port [caddy], [tls] or Headplane uses: \
                      move one of them, or front headscale with that proxy instead",
                     h.listen_addr
                 )));
@@ -760,7 +778,7 @@ impl Config {
                 {
                     return Err(AnvilError::Validation(format!(
                         "headscale.tls_letsencrypt_hostname with the HTTP-01 challenge binds port 80, \
-                         which [tls], [caddy] or headscale.listen_addr ({:?}) already uses: \
+                         which [tls], [caddy], Headplane or headscale.listen_addr ({:?}) already uses: \
                          use TLS-ALPN-01 on 443, or front headscale with the proxy instead",
                         h.listen_addr
                     )));
@@ -4517,6 +4535,29 @@ mod tests {
         let err = both("0.0.0.0:443").expect_err("nginx owns 443").to_string();
         assert!(err.contains("headscale.listen_addr"), "{err}");
         both("0.0.0.0:9443").expect("free port");
+        // Headplane's published port counts; so does where the key lives.
+        let hp = |extra: &str| {
+            host_plus(&format!(
+                "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:443\"\n\
+                 headplane = true\n{extra}"
+            ))
+            .validate()
+        };
+        let le = "tls_letsencrypt_hostname = \"hs.example.com\"\n";
+        let err = hp(&format!("{le}headplane_listen = \"127.0.0.1:80\"\n"))
+            .expect_err("hp on 80")
+            .to_string();
+        assert!(err.contains("HTTP-01 challenge binds port 80"), "{err}");
+        hp(le).expect("headplane on its default port");
+        let in_etc =
+            "tls_cert_path = \"/etc/ssl/hs.pem\"\ntls_key_path = \"/etc/headscale/hs.key\"\n";
+        let err = hp(in_etc).expect_err("key in the mounted dir").to_string();
+        assert!(err.contains("headscale.tls_key_path"), "{err}");
+        host_plus(&format!(
+            "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:443\"\n{in_etc}"
+        ))
+        .validate()
+        .expect("no Headplane, no mount");
         for (bad, needle) in [
             ("tls_cert_path = \"/c\"\n", "headscale.tls_key_path"),
             ("tls_key_path = \"/k\"\n", "headscale.tls_cert_path"),

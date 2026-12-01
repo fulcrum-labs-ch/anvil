@@ -543,7 +543,7 @@ needs `tailscale`). Recovery from a mistake is the SCP console.
 | `listen_addr` | `"0.0.0.0:8080"` — plain HTTP; use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits up to 90 s for headscale to answer there (`/health`, or the bind alone with Let's Encrypt) and fails the guarded reload otherwise |
 | `db_path` | `"/var/lib/headscale/db.sqlite"` |
 | `base_domain` | `"headscale.internal"` — MagicDNS suffix (`<node>.<base_domain>`); must not contain the `server_url` host |
-| `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them as PEM (checked before the restart; a mismatched pair shows up as headscale not serving) |
+| `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them as PEM (checked before the restart; a mismatched pair shows up as headscale not serving). With `headplane`, keep the key out of `/etc/headscale`, which Headplane's container mounts |
 | `tls_letsencrypt_hostname` | – : headscale gets a Let's Encrypt certificate for this name itself; must be the `server_url` host; not with `tls_cert_path` |
 | `tls_letsencrypt_challenge_type` | `"HTTP-01"` (headscale binds port 80; refused next to `[tls]` or a `[caddy]` on 80) or `"TLS-ALPN-01"` (on `listen_addr`, which must then use port 443) |
 | `acl_policy` / `acl_policy_path` | – (inline HuJSON anvil installs, or the path of a policy file already on the host); headscale's policy v2 syntax: users as `name@`, `*` means tailnet addresses |
@@ -597,7 +597,10 @@ restart, i.e. after its migrations ran), so a package that was installed but
 never served does not count; a daemon still running a replaced binary is
 restarted. Without a record (hosts set up before it) it takes the installed
 package's version only while headscale is serving it, and otherwise refuses:
-start headscale on its installed version once, then apply again.
+start headscale on its installed version once, then apply again. A
+downgrade with a database present is refused (headscale cannot migrate back).
+The record does not identify the database's contents: after restoring an
+older backup over `db_path`, delete `/var/lib/anvil/headscale-served`.
 
 ### `[tailscale]`
 
