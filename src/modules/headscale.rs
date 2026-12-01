@@ -416,6 +416,8 @@ impl HeadscaleModule {
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
         // pipe early and trips `pipefail` via SIGPIPE on the producer.
         let detect = format!("headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1");
+        // The minor-skip guard knows only 0.x (no 1.x exists to know its
+        // rule); an unparseable old or new version skips it, never blocks.
         let converge = format!(
             "__hs_ver={ver}\n\
              __hs_arch=$(dpkg --print-architecture)\n\
