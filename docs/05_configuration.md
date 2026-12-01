@@ -546,7 +546,7 @@ needs `tailscale`). Recovery from a mistake is the SCP console.
 | `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them |
 | `tls_letsencrypt_hostname` | – : headscale gets a Let's Encrypt certificate for this name itself; must be the `server_url` host; not with `tls_cert_path` |
 | `tls_letsencrypt_challenge_type` | `"HTTP-01"` (headscale binds port 80; refused next to `[tls]` or a `[caddy]` on 80) or `"TLS-ALPN-01"` (on `listen_addr`, which must then use port 443) |
-| `acl_policy` / `acl_policy_path` | – (inline HuJSON, or a file to install); headscale's policy v2 syntax: users as `name@`, `*` means tailnet addresses |
+| `acl_policy` / `acl_policy_path` | – (inline HuJSON anvil installs, or the path of a policy file already on the host); headscale's policy v2 syntax: users as `name@`, `*` means tailnet addresses |
 | `auth_keys` | `[]` — `{ name, reusable = false, expiration = "24h", tags = [], ephemeral = false }`; see below |
 | `headplane` | `false` (web UI) |
 | `headplane_version` | – |
@@ -584,7 +584,7 @@ upstream = "127.0.0.1:8080"
 
 Or let headscale serve TLS itself on `listen_addr = "0.0.0.0:443"`, with
 your own certificate (`tls_cert_path`/`tls_key_path`) or a Let's Encrypt one
-(`tls_letsencrypt_hostname`). Open 443/tcp, and 80/tcp for the default
+(`tls_letsencrypt_hostname`), on a port `[caddy]`/`[tls]` do not use. Open 443/tcp, and 80/tcp for the default
 `HTTP-01` challenge, in `[firewall]` and the provider firewall yourself.
 
 Upgrading `version`: headscale migrates its database one minor release at a

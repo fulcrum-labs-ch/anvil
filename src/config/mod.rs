@@ -718,11 +718,25 @@ impl Config {
                 )));
             }
             validate_headscale_tls(h)?;
+            let port = h
+                .listen_addr
+                .parse::<std::net::SocketAddr>()
+                .map(|a| a.port());
+            // Headscale's own TLS listener must not share a front door's port.
+            let own_tls = h.tls_cert_path.is_some() || h.tls_letsencrypt_hostname.is_some();
+            let front = self
+                .caddy
+                .as_ref()
+                .map(|c| c.https_port)
+                .or(self.tls.as_ref().map(|_| 443));
+            if own_tls && front.is_some_and(|f| port == Ok(f)) {
+                return Err(AnvilError::Validation(format!(
+                    "headscale.listen_addr = {:?} serves TLS on the port [caddy] or [tls] uses: \
+                     move one of them, or front headscale with that proxy instead",
+                    h.listen_addr
+                )));
+            }
             if h.tls_letsencrypt_hostname.is_some() {
-                let port = h
-                    .listen_addr
-                    .parse::<std::net::SocketAddr>()
-                    .map(|a| a.port());
                 if h.tls_letsencrypt_challenge_type == "TLS-ALPN-01" && port != Ok(443) {
                     return Err(AnvilError::Validation(format!(
                         "headscale.tls_letsencrypt_challenge_type = \"TLS-ALPN-01\" is answered on \
@@ -736,8 +750,8 @@ impl Config {
                 if h.tls_letsencrypt_challenge_type == "HTTP-01" && web {
                     return Err(AnvilError::Validation(
                         "headscale.tls_letsencrypt_hostname with the HTTP-01 challenge binds port 80, \
-                         which [tls] or [caddy] already uses: use TLS-ALPN-01, a cert/key pair, \
-                         or front headscale with that proxy instead"
+                         which [tls] or [caddy] already uses: front headscale with that proxy \
+                         instead (or use TLS-ALPN-01 or a cert/key pair on a port it leaves free)"
                             .into(),
                     ));
                 }
@@ -4418,15 +4432,40 @@ mod tests {
         for (proxy, clash) in [
             ("[caddy]\n", true),
             ("[caddy]\nhttp_port = 8080\nhttps_port = 8443\n", false),
+            ("[caddy]\nhttp_port = 8080\nhttps_port = 443\n", true),
         ] {
             let site =
                 "[[caddy.site]]\ndomain = \"git.example.com\"\nupstream = \"127.0.0.1:3000\"\n";
             let r = host_plus(&format!("{le}{proxy}{site}")).validate();
             assert_eq!(r.is_err(), clash, "{proxy}: {r:?}");
             if let Err(e) = r {
-                assert!(e.to_string().contains("port 80"), "{e}");
+                assert!(e.to_string().contains("port"), "{e}");
             }
         }
+        // HTTP-01 off Caddy's HTTPS port still clashes on port 80.
+        let site = "[[caddy.site]]\ndomain = \"git.example.com\"\nupstream = \"127.0.0.1:3000\"\n";
+        let http01 = |caddy: &str| {
+            host_plus(&format!(
+                "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:8443\"\n\
+                 tls_letsencrypt_hostname = \"hs.example.com\"\n[caddy]\n{caddy}{site}"
+            ))
+            .validate()
+        };
+        let err = http01("").expect_err("caddy on 80").to_string();
+        assert!(err.contains("HTTP-01 challenge binds port 80"), "{err}");
+        http01("http_port = 8080\n").expect("caddy off 80");
+        // A cert/key pair on Caddy's HTTPS port clashes; elsewhere it does not.
+        let pair = |listen: &str| {
+            host_plus(&format!(
+                "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = {listen:?}\n\
+                 tls_cert_path = \"/c\"\ntls_key_path = \"/k\"\n[caddy]\n\
+                 [[caddy.site]]\ndomain = \"git.example.com\"\nupstream = \"127.0.0.1:3000\"\n"
+            ))
+            .validate()
+        };
+        let err = pair("0.0.0.0:443").expect_err("shares 443").to_string();
+        assert!(err.contains("headscale.listen_addr"), "{err}");
+        pair("0.0.0.0:8443").expect("own port");
         for (bad, needle) in [
             ("tls_cert_path = \"/c\"\n", "headscale.tls_key_path"),
             ("tls_key_path = \"/k\"\n", "headscale.tls_cert_path"),
