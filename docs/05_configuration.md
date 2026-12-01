@@ -590,12 +590,14 @@ your own certificate (`tls_cert_path`/`tls_key_path`) or a Let's Encrypt one
 Upgrading `version`: headscale migrates its database one minor release at a
 time (0.27 → 0.28 → 0.29), so apply the latest patch of each minor in
 between; the install fails rather than skip one while a database exists,
-or when it cannot read the installed or target version. It steps from the
-minor that last served (recorded in `/var/lib/headscale/anvil-served-minor`
-once headscale answers after a restart, i.e. after its migrations ran), so a
-package that was installed but never served does not count; a daemon still
-running a replaced binary is restarted. Without that record (hosts set up
-before it) it falls back to the installed package's version.
+or when it cannot read the target version. It steps from the minor that
+last served that `db_path` (recorded in the root-owned
+`/var/lib/anvil/headscale-served` once headscale answers after a clean
+restart, i.e. after its migrations ran), so a package that was installed but
+never served does not count; a daemon still running a replaced binary is
+restarted. Without a record (hosts set up before it) it takes the installed
+package's version only while headscale is serving it, and otherwise refuses:
+start headscale on its installed version once, then apply again.
 
 ### `[tailscale]`
 

@@ -63,9 +63,10 @@ pub fn validate_pins(c: &HeadscaleSection) -> Result<()> {
 }
 
 pub const CONFIG_PATH: &str = "/etc/headscale/config.yaml";
-/// The headscale minor that last served after a (re)start, i.e. whose
-/// database migrations ran (they run before it listens). Runtime state.
-pub const SERVED_PATH: &str = "/var/lib/headscale/anvil-served-minor";
+/// `<minor>\t<db_path>`: the headscale minor that last served that database
+/// after a (re)start, i.e. whose migrations ran on it (they run before it
+/// listens). Root-owned, outside the service-writable state directory.
+pub const SERVED_PATH: &str = "/var/lib/anvil/headscale-served";
 pub const ACL_PATH: &str = "/etc/headscale/acl.hujson";
 pub const UNIT_PATH: &str = "/etc/systemd/system/headscale.service";
 pub const HEADPLANE_UNIT_PATH: &str = "/etc/systemd/system/headplane.service";
@@ -439,15 +440,25 @@ impl HeadscaleModule {
         format!(
             "if [ \"${{__hs_rollback:-0}}\" != 1 ]; then\n\
              \x20 __hs_up=0\n\
-             \x20 for __i in $(seq 1 90); do if {probe} >/dev/null 2>&1; then __hs_up=1; break; fi; sleep 1; done\n\
+             \x20 for __i in $(seq 1 90); do if systemctl is-active --quiet headscale && {probe} >/dev/null 2>&1; then __hs_up=1; break; fi; sleep 1; done\n\
              \x20 if [ \"$__hs_up\" = 1 ]; then\n\
-             \x20\x20 {{ headscale version 2>/dev/null | sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p' > {SERVED_PATH}.tmp \
-             && chown headscale:headscale {SERVED_PATH}.tmp && mv -f {SERVED_PATH}.tmp {SERVED_PATH}; }} || true\n\
+             \x20\x20 # Record only a clean run whose daemon is the installed binary.\n\
+             \x20\x20 __hs_pid=$(systemctl show -p MainPID --value headscale 2>/dev/null || true)\n\
+             \x20\x20 case \"$(readlink \"/proc/${{__hs_pid:-0}}/exe\" 2>/dev/null || echo ' (deleted)')\" in\n\
+             \x20\x20\x20 *' (deleted)') ;;\n\
+             \x20\x20\x20 *) if [ \"$__hs_fail\" = 0 ]; then\n\
+             \x20\x20\x20\x20 __hs_m=$(headscale version 2>/dev/null | sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p' || true)\n\
+             \x20\x20\x20\x20 if [ -n \"$__hs_m\" ]; then {{ mkdir -p {served_dir} && printf '%s\\t%s\\n' \"$__hs_m\" {db} > {SERVED_PATH}.tmp \
+             && mv -f {SERVED_PATH}.tmp {SERVED_PATH}; }} || true; fi\n\
+             \x20\x20\x20 fi ;;\n\
+             \x20\x20 esac\n\
              \x20 else\n\
              \x20\x20 printf '{MARK_FAILED} headscale is not serving on %s\\n' {addr}; __hs_fail=1\n\
              \x20 fi\n\
              fi\n",
             addr = shell_escape(&self.cfg.listen_addr),
+            db = shell_escape(&self.cfg.db_path),
+            served_dir = SERVED_PATH.rsplit_once('/').map_or("/", |(d, _)| d),
         )
     }
 
@@ -481,11 +492,10 @@ impl HeadscaleModule {
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
         // pipe early and trips `pipefail` via SIGPIPE on the producer.
         let detect = format!("headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1");
-        // The minor-skip guard knows only 0.x; with a database present, an
-        // installed version it cannot read (or none) or a target it cannot
-        // parse fails closed. It steps from the minor that last served (see
-        // SERVED_PATH), else from the installed package (hosts from before
-        // the record, or a database headscale never served).
+        // The minor-skip guard knows only 0.x. With a database present it
+        // steps from the minor that last served that database (SERVED_PATH),
+        // else from the installed package only while headscale is serving it
+        // (hosts from before the record); anything else fails closed.
         let converge = format!(
             "__hs_ver={ver}\n\
              __hs_arch=$(dpkg --print-architecture)\n\
@@ -495,11 +505,22 @@ impl HeadscaleModule {
              \x20 *) printf '{MARK_FAILED} headscale: unsupported architecture %s (release .debs exist for amd64 and arm64 only)\\n' \"$__hs_arch\"; exit 1 ;;\n\
              esac\n\
              __hs_cur=$(headscale version 2>/dev/null || true)\n\
-             __hs_old=$(printf '%s\\n' \"$__hs_cur\" | sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
-             if [ -s {SERVED_PATH} ]; then __hs_old=$(sed -n '1s/^\\([0-9][0-9]*\\)$/\\1/p' {SERVED_PATH}); fi\n\
              __hs_new=$(printf '%s\\n' \"$__hs_ver\" | sed -n 's/^0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
+             __hs_old=\n\
+             if [ -f {SERVED_PATH} ]; then\n\
+             \x20 __hs_rm= __hs_rdb=\n\
+             \x20 IFS=$'\\t' read -r __hs_rm __hs_rdb < {SERVED_PATH} || true\n\
+             \x20 if [ \"$__hs_rdb\" = {db} ]; then __hs_old=$(printf '%s\\n' \"$__hs_rm\" | sed -n '1s/^\\([0-9][0-9]*\\)$/\\1/p'); fi\n\
+             fi\n\
+             if [ -z \"$__hs_old\" ] && systemctl is-active --quiet headscale; then\n\
+             \x20 __hs_pid=$(systemctl show -p MainPID --value headscale 2>/dev/null || true)\n\
+             \x20 case \"$(readlink \"/proc/${{__hs_pid:-0}}/exe\" 2>/dev/null || echo ' (deleted)')\" in\n\
+             \x20\x20 *' (deleted)') ;;\n\
+             \x20\x20 *) __hs_old=$(printf '%s\\n' \"$__hs_cur\" | sed -n '1s/^[^0-9]*0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p') ;;\n\
+             \x20 esac\n\
+             fi\n\
              if [ -e {db} ] && {{ [ -z \"$__hs_old\" ] || [ -z \"$__hs_new\" ]; }}; then\n\
-             \x20 printf '{MARK_FAILED} headscale: cannot tell whether %s can migrate the database of the installed headscale (%s); upgrade it by hand\\n' \"$__hs_ver\" \"$(printf '%s\\n' \"$__hs_cur\" | sed -n 1p)\"\n\
+             \x20 printf '{MARK_FAILED} headscale: cannot tell whether %s can migrate %s: no record of the minor that last served it, and headscale is not serving its installed version (%s); start it on that version first, or upgrade by hand\\n' \"$__hs_ver\" {db} \"$(printf '%s\\n' \"$__hs_cur\" | sed -n 1p)\"\n\
              \x20 exit 1\n\
              fi\n\
              if [ -n \"$__hs_old\" ] && [ -n \"$__hs_new\" ] && [ -e {db} ] && [ \"$__hs_new\" -gt $((__hs_old + 1)) ]; then\n\
@@ -567,6 +588,18 @@ impl HeadscaleModule {
     /// Headplane if enabled.
     fn reload_script(&self) -> String {
         let mut r = String::new();
+        // Rollback removed the config this module created: nothing to serve.
+        let mut stop = "systemctl stop headscale".to_string();
+        if self.cfg.headplane {
+            stop.push_str(" headplane");
+        }
+        r.push_str(&format!(
+            "if [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; then\n\
+             \x20 {stop} >/dev/null 2>&1 || true\n\
+             \x20 systemctl disable headscale >/dev/null 2>&1 || true\n\
+             \x20 systemctl daemon-reload\n\
+             else\n"
+        ));
         // Changed flags: scan the paths this apply created or modified so a
         // service is restarted only when a file it consumes changed.
         r.push_str("__hs_changed=0\n__hp_changed=0\n__hs_fail=0\n");
@@ -596,14 +629,17 @@ impl HeadscaleModule {
              fi\n",
         );
         r.push_str(&self.serving_check());
+        // Rollback issues no credentials.
         if !self.cfg.auth_keys.is_empty() {
             r.push_str(&format!(
-                "for __i in $(seq 1 15); do {HS} users list >/dev/null 2>&1 && break; \
+                "if [ \"${{__hs_rollback:-0}}\" != 1 ]; then\n\
+                 for __i in $(seq 1 15); do {HS} users list >/dev/null 2>&1 && break; \
                  sleep 1; done\n"
             ));
             for k in &self.cfg.auth_keys {
                 r.push_str(&provision_key(k, self.user_by_name()));
             }
+            r.push_str("fi\n");
         }
         if self.cfg.headplane {
             r.push_str("systemctl enable headplane >/dev/null 2>&1 || true\n");
@@ -617,7 +653,7 @@ impl HeadscaleModule {
         }
         // The guard runs the reload in an `if`, where errexit is off: a
         // failed (re)start or key fails the reload here, so the guard reverts.
-        r.push_str("\n[ \"$__hs_fail\" = 0 ]");
+        r.push_str("\n[ \"$__hs_fail\" = 0 ]\nfi");
         // Trim any trailing newline for a tidy script.
         while r.ends_with('\n') {
             r.pop();
@@ -798,7 +834,10 @@ impl Module for HeadscaleModule {
                 )
             });
         }
-        let mut validate = format!("{HS} configtest -c {CONFIG_PATH}");
+        // Rollback that removed the config has nothing to validate.
+        let mut validate = format!(
+            "{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ {HS} configtest -c {CONFIG_PATH}"
+        );
         // configtest does not open the TLS pair: check before the restart
         // that headscale can read both as PEM (whether they match, it finds
         // out at start; the serving check catches that). Rollback restores
@@ -835,6 +874,7 @@ impl Module for HeadscaleModule {
             ));
         }
         decl = decl.rollback_first(first);
+        validate.push_str("; }");
         let guard = ReloadGuard {
             describe: "headscale service".into(),
             validate,
@@ -1227,7 +1267,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("db.sqlite");
         let served = dir.join("served");
-        let run = |installed: &str, version: &str, db_exists: bool| {
+        // `serving`: headscale is active on the installed (not replaced) binary.
+        let run_as = |installed: &str, version: &str, db_exists: bool, serving: bool| {
             if db_exists {
                 std::fs::write(&db, "x").unwrap();
             } else {
@@ -1240,10 +1281,13 @@ mod tests {
             let script = format!(
                 "set -euo pipefail\n__rundir={dir}\n\
                  headscale() {{ printf '%s\\n' {installed}; }}\n\
+                 systemctl() {{ case \"$1\" in is-active) {serving} ;; show) echo 42 ;; esac; }}\n\
+                 readlink() {{ echo /usr/bin/headscale; }}\n\
                  curl() {{ :; }}\nsha256sum() {{ cat >/dev/null; }}\n\
                  dpkg() {{ [ \"$1\" = --print-architecture ] && echo amd64 || echo INSTALLED; }}\n{c}",
                 dir = shell_escape(&dir.to_string_lossy()),
                 installed = shell_escape(installed),
+                serving = if serving { "true" } else { "false" },
                 c = m
                     .install_command()
                     .converge
@@ -1255,9 +1299,10 @@ mod tests {
                 .expect("run bash");
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        // The minor that last served wins over the installed package: 0.28
-        // was installed but never served (never migrated), so 0.29 waits.
-        std::fs::write(&served, "27\n").unwrap();
+        let run = |installed: &str, version: &str, db: bool| run_as(installed, version, db, true);
+        // The minor that last served this database wins over the installed
+        // package: 0.28 was installed but never served (never migrated).
+        std::fs::write(&served, format!("27\t{}\n", db.to_string_lossy())).unwrap();
         let out = run("headscale version v0.28.0", "0.29.8", true);
         assert!(
             out.contains("FAILED: headscale 0.27 -> 0.29.8 skips"),
@@ -1266,6 +1311,20 @@ mod tests {
         assert_eq!(
             run("headscale version v0.28.0", "0.28.0", true),
             "INSTALLED\n"
+        );
+        // A record for another database does not count; neither does a
+        // package headscale is not serving.
+        std::fs::write(&served, "27\t/elsewhere/db.sqlite\n").unwrap();
+        assert_eq!(
+            run("headscale version v0.28.0", "0.29.8", true),
+            "INSTALLED\n"
+        );
+        let out = run_as("headscale version v0.28.0", "0.29.8", true, false);
+        assert!(out.contains("FAILED: headscale: cannot tell"), "{out}");
+        assert_eq!(
+            run_as("headscale version v0.28.0", "0.29.8", false, false),
+            "INSTALLED\n",
+            "no database: nothing to migrate"
         );
         std::fs::remove_file(&served).unwrap();
         let out = run("v0.23.0", "0.29.8", true);
@@ -1364,7 +1423,20 @@ mod tests {
         })
         .declaration();
         let reload = &d.reload.as_ref().unwrap().reload;
-        assert!(reload.ends_with("\n[ \"$__hs_fail\" = 0 ]"), "{reload}");
+        assert!(reload.ends_with("\n[ \"$__hs_fail\" = 0 ]\nfi"), "{reload}");
+        // Rollback issues no credentials, and with the config it created
+        // removed it stops headscale instead of validating a missing file.
+        assert!(
+            reload.contains("if [ \"${__hs_rollback:-0}\" != 1 ]; then\nfor __i in $(seq 1 15)")
+        );
+        assert!(reload.starts_with(&format!(
+            "if [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; then\n  systemctl stop headscale"
+        )));
+        let g = d.reload.as_ref().unwrap();
+        assert!(g.validate.starts_with(&format!(
+            "{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ {HS} configtest"
+        )));
+        assert!(g.validate.ends_with("; }"));
         assert!(
             !reload.contains("exit 1"),
             "an exit would skip the guard's revert"
@@ -1401,7 +1473,7 @@ mod tests {
             g.validate.ends_with(
                 " && { [ \"${__hs_rollback:-0}\" = 1 ] || \
                  { runuser -u headscale -- grep -qF -- '-----BEGIN CERTIFICATE-----' '/etc/ssl/hs.pem' \
-                 && runuser -u headscale -- grep -qF -- 'PRIVATE KEY-----' '/etc/ssl/hs.key'; }; }"
+                 && runuser -u headscale -- grep -qF -- 'PRIVATE KEY-----' '/etc/ssl/hs.key'; }; }; }"
             ),
             "{}",
             g.validate
@@ -1410,7 +1482,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("anvil-hs-pem-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (cert, key) = (dir.join("c.pem"), dir.join("k.pem"));
-        let check = g.validate.split_once(" && ").unwrap().1.to_string();
+        let check = g.validate[g
+            .validate
+            .find("{ [ \"${__hs_rollback:-0}\" = 1 ] ||")
+            .unwrap()..]
+            .strip_suffix("; }")
+            .unwrap()
+            .to_string();
         let run = |c: &str, k: &str, rollback: bool| {
             std::fs::write(&cert, c).unwrap();
             std::fs::write(&key, k).unwrap();
@@ -1493,15 +1571,17 @@ mod tests {
         // Behaviour, with curl, headscale and chown stubbed.
         let dir = std::env::temp_dir().join(format!("anvil-hs-serve-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let served = dir.join("served");
-        let run = |up: bool, rollback: bool| {
+        let served = dir.join("headscale-served");
+        let run_with = |up: bool, rollback: bool, exe: &str, fail: u8| {
             let _ = std::fs::remove_file(&served);
             let script = format!(
-                "__hs_fail=0\n{}curl() {{ {}; }}\nsleep() {{ :; }}\nchown() {{ :; }}\n\
+                "__hs_fail={fail}\n{}curl() {{ {}; }}\nsleep() {{ :; }}\n\
+                 systemctl() {{ [ \"$1\" = show ] && echo 42; return 0; }}\nreadlink() {{ echo {}; }}\n\
                  headscale() {{ echo 'headscale version v0.29.8'; }}\n{}\necho FAIL=$__hs_fail\n",
                 if rollback { "__hs_rollback=1\n" } else { "" },
                 if up { "true" } else { "false" },
-                plain.replace(SERVED_PATH, &served.to_string_lossy())
+                shell_escape(exe),
+                plain.replace("/var/lib/anvil", &dir.to_string_lossy())
             );
             let out = std::process::Command::new("bash")
                 .args(["-c", &script])
@@ -1512,7 +1592,21 @@ mod tests {
                 std::fs::read_to_string(&served).unwrap_or_default(),
             )
         };
-        assert_eq!(run(true, false), ("FAIL=0\n".into(), "29\n".into()));
+        let run = |up: bool, rollback: bool| run_with(up, rollback, "/usr/bin/headscale", 0);
+        // The record names the minor and the database it migrated.
+        assert_eq!(
+            run(true, false),
+            (
+                "FAIL=0\n".into(),
+                "29\t/var/lib/headscale/db.sqlite\n".into()
+            )
+        );
+        // Not recorded: an old daemon still answering, or a failed run.
+        assert_eq!(
+            run_with(true, false, "/usr/bin/headscale (deleted)", 0).1,
+            ""
+        );
+        assert_eq!(run_with(true, false, "/usr/bin/headscale", 1).1, "");
         let (out, rec) = run(false, false);
         assert!(
             out.contains("FAILED: headscale is not serving on 0.0.0.0:8080")
@@ -1726,7 +1820,7 @@ mod tests {
         assert!(d.files.iter().any(|f| f.path == HEADPLANE_QUADLET_PATH));
         assert!(d.files.iter().all(|f| f.path != HEADPLANE_UNIT_PATH));
         let g = d.reload.as_ref().unwrap();
-        assert!(g.validate.starts_with(&format!("{HS} configtest")));
+        assert!(g.validate.contains(&format!("{HS} configtest")));
         assert!(g.validate.contains("---headplane.service---"));
         let apply = d.render_apply();
         assert!(apply.contains("a Podman host needs Podman >= 4.4"));
