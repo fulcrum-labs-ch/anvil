@@ -17,9 +17,10 @@ Linux login system), auditd, fail2ban, `/tmp` noexec, a SUID audit (checks
 programs that run with their owner's rights), and security updates. The
 example adds a 04:00 reboot window for updates that need one.
 
-Copy the example, then carry over the connection and managed account from
-`harden.toml`: set `[host]` `address`, `user` and `identity_file`, and give
-`[[users.create]]` the same `name` and public key as the admin you created.
+Copy the example, then carry over the connection and managed account from your
+first-run config (`fresh-vps.toml` in the tutorial, or `harden.toml` from the
+README quick start): set `[host]` `address`, `user` and `identity_file`, and
+give `[[users.create]]` the same `name` and public key as the admin you created.
 Keep that account declared so anvil continues to manage its SSH key and sudo
 rule:
 
@@ -29,18 +30,20 @@ $EDITOR fresh-vps-cis.toml
 ```
 
 PAM changes affect every login, so open a spare session first and keep it
-open until you have checked that a fresh login still works. This command
+open until you have checked that a fresh login still works. Replace `<admin>`
+and the identity path throughout with your `[host]` values. This command
 starts one in the background (`-M` makes it the master connection, `-fN`
 backgrounds it without a shell):
 
 ```console
-$ ssh -M -S ~/.ssh/spare.sock -o ControlPersist=60m -fN admin@203.0.113.10
+$ ssh -M -S ~/.ssh/spare.sock -o ControlPersist=60m -fN \
+    -i ~/.ssh/id_ed25519 <admin>@203.0.113.10
 ```
 
 Measure first, apply, measure again:
 
 ```console
-$ anvil score -c fresh-vps.toml       # with [lynis] added
+$ anvil score -c fresh-vps.toml       # or harden.toml; add [lynis] first
 == host 203.0.113.10 == hardening index: 67
 
 $ anvil apply -c fresh-vps-cis.toml
@@ -67,9 +70,10 @@ $ anvil score -c fresh-vps-cis.toml
 Confirm a fresh login still works, then close the spare session:
 
 ```console
-$ ssh -o ControlPath=none admin@203.0.113.10 'sudo -n true && echo ok'
+$ ssh -o ControlPath=none -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+    'sudo -n true && echo ok'
 ok
-$ ssh -S ~/.ssh/spare.sock -O exit admin@203.0.113.10
+$ ssh -S ~/.ssh/spare.sock -O exit <admin>@203.0.113.10
 ```
 
 The password policy is enforced by PAM itself, not just written to a config
@@ -77,7 +81,8 @@ file. anvil enables it through the distro's `pam-auth-update` and checks the
 result, so the stack now reads:
 
 ```console
-$ ssh admin@203.0.113.10 'grep -E "faillock|pam_unix|pwquality" /etc/pam.d/common-auth /etc/pam.d/common-password'
+$ ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+    'grep -E "faillock|pam_unix|pwquality" /etc/pam.d/common-auth /etc/pam.d/common-password'
 /etc/pam.d/common-auth:auth	requisite			pam_faillock.so preauth
 /etc/pam.d/common-auth:auth	[success=2 default=ignore]	pam_unix.so nullok try_first_pass
 /etc/pam.d/common-auth:auth	[default=die]			pam_faillock.so authfail
@@ -91,8 +96,9 @@ not affected.
 
 Reboot once and check again. Hardening that breaks at boot is the kind you want
 to find now, not at 04:00. Replace `<admin>` and the identity path with the
-values from `harden.toml`. Run this in a subshell so a failed boot-ID read or
-reboot request stops the sequence instead of polling the old boot:
+values from your first-run config. Run this in a subshell so a failed boot-ID
+read or reboot request stops the sequence instead of polling the old boot. The
+loop gives up after about five minutes; if it does, use the provider console:
 
 ```console
 $ (
@@ -102,9 +108,17 @@ $ (
     test -n "$before"
     ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
       'sudo systemctl reboot --no-block'
+    attempts=0
     until after=$(ssh -i ~/.ssh/id_ed25519 -o ConnectTimeout=2 \
         <admin>@203.0.113.10 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) \
-        && [ "$after" != "$before" ]; do sleep 2; done
+        && [ "$after" != "$before" ]; do
+      attempts=$((attempts + 1))
+      if [ "$attempts" -ge 60 ]; then
+        echo "no new boot ID; use the provider console" >&2
+        exit 1
+      fi
+      sleep 5
+    done
     echo "reboot confirmed: $after"
     anvil check -c fresh-vps-cis.toml       # all 14 aligned
   )
@@ -131,7 +145,8 @@ $ anvil apply -c fresh-vps-cis.toml --only crowdsec
 == host 203.0.113.10 ==
   crowdsec       changed
 
-$ ssh admin@203.0.113.10 'sudo cscli bouncers list; sudo nft list tables'
+$ ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+    'sudo cscli bouncers list; sudo nft list tables'
  Name                 IP Address   Valid   Last API pull          Type                        Auth Type
  FirewallBouncer-…    127.0.0.1    ✔️       2026-10-30T21:28:38Z   crowdsec-firewall-bouncer   api-key
 table ip filter
@@ -144,10 +159,13 @@ It runs alongside ufw and fail2ban. To see a ban take effect, ban a
 documentation address for two minutes:
 
 ```console
-$ ssh admin@203.0.113.10 'sudo cscli decisions add --ip 198.51.100.7 --duration 2m'
-$ ssh admin@203.0.113.10 'sudo nft list set ip crowdsec crowdsec-blacklists | grep -o 198.51.100.7'
+$ ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+    'sudo cscli decisions add --ip 198.51.100.7 --duration 2m'
+$ ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+    'sudo nft list set ip crowdsec crowdsec-blacklists | grep -o 198.51.100.7'
 198.51.100.7
-$ ssh admin@203.0.113.10 'sudo cscli decisions delete --ip 198.51.100.7'
+$ ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+    'sudo cscli decisions delete --ip 198.51.100.7'
 1 decision(s) deleted
 ```
 
@@ -161,7 +179,8 @@ exactly what differs, including permissions and line endings, not just
 content:
 
 ```console
-$ ssh admin@203.0.113.10 sudo chmod 600 /etc/fail2ban/jail.d/99-anvil.conf
+$ ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
+    sudo chmod 600 /etc/fail2ban/jail.d/99-anvil.conf
 $ anvil check -c fresh-vps-cis.toml --only fail2ban
   fail2ban       drifted
 $ anvil diff -c fresh-vps-cis.toml --only fail2ban
