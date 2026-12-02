@@ -677,7 +677,11 @@ while one that passed `configtest` does even if its restart then failed; a daemo
 drift and is restarted. While the package installs, anvil keeps its install
 script from restarting headscale on the old `config.yaml` (a temporary
 `/usr/sbin/policy-rc.d` for this unit only, left alone if the host has its
-own); the guarded reload restarts it on the new one. If the record cannot be
+own); the guarded reload restarts it on the new one. A daemon still on the
+replaced binary is stopped before `configtest` (which migrates), so if that
+validation then fails, headscale stays down until the next successful apply
+(or `systemctl start headscale`) instead of serving a database its binary
+did not migrate. If the record cannot be
 written the apply fails, before anything that may migrate is installed,
 tested or (re)started: a stale record would let a later downgrade through.
 One case leaves the database changed: the write before `configtest`

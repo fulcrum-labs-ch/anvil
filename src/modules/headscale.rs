@@ -735,10 +735,10 @@ impl HeadscaleModule {
              fi\n",
         );
         r.push_str(&self.serving_check());
-        // Rollback issues no credentials.
+        // Rollback issues no credentials; neither does a failed reload.
         if !self.cfg.auth_keys.is_empty() {
             r.push_str(&format!(
-                "if [ \"${{__hs_rollback:-0}}\" != 1 ]; then\n\
+                "if [ \"${{__hs_rollback:-0}}\" != 1 ] && [ \"$__hs_fail\" = 0 ]; then\n\
                  for __i in $(seq 1 15); do {HS} users list >/dev/null 2>&1 && break; \
                  sleep 1; done\n"
             ));
@@ -750,7 +750,8 @@ impl HeadscaleModule {
         if self.cfg.headplane {
             r.push_str("systemctl enable headplane >/dev/null 2>&1 || true\n");
             r.push_str(
-                "if [ \"$__hp_changed\" = 1 ]; then\n\
+                "if [ \"$__hs_fail\" != 0 ]; then :\n\
+                 elif [ \"$__hp_changed\" = 1 ]; then\n\
                  \x20 systemctl restart headplane || __hs_fail=1\n\
                  elif ! systemctl is-active --quiet headplane; then\n\
                  \x20 systemctl start headplane || __hs_fail=1\n\
@@ -947,9 +948,16 @@ impl Module for HeadscaleModule {
         // record the minor as started before it, and as the one whose
         // migrations ran once it passes (the reload may never get to).
         // Rollback's restored config may name another database: no record.
+        // A daemon still on the binary the package replaced (the install
+        // denied its restart) is stopped first: it must not serve a
+        // database the new binary migrates. The reload starts the new one;
+        // if validation fails, headscale stays down rather than on a
+        // schema its binary does not know.
         let mut validate = format!(
             "{record}{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ \
-             {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || {{ __hs_m=$({INSTALLED_MINOR}); [ -z \"$__hs_m\" ] || __hs_record '' \"$__hs_m\"; }}; }} \
+             {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || {{ \
+             {{ ! systemctl is-active --quiet headscale || {RUNS_INSTALLED} || systemctl stop headscale; }} \
+             && {{ __hs_m=$({INSTALLED_MINOR}); [ -z \"$__hs_m\" ] || __hs_record '' \"$__hs_m\"; }}; }}; }} \
              && {HS} configtest -c {CONFIG_PATH} \
              && {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || [ -z \"$__hs_m\" ] || __hs_record \"$__hs_m\" \"$__hs_m\"; }}",
             record = self.record_fn(),
@@ -1792,7 +1800,7 @@ mod tests {
         // Rollback issues no credentials, and with the config it created
         // removed it stops headscale instead of validating a missing file.
         assert!(
-            reload.contains("if [ \"${__hs_rollback:-0}\" != 1 ]; then\nfor __i in $(seq 1 15)")
+            reload.contains("if [ \"${__hs_rollback:-0}\" != 1 ] && [ \"$__hs_fail\" = 0 ]; then\nfor __i in $(seq 1 15)")
         );
         assert!(reload.starts_with(&format!(
             "if [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; then\n  systemctl disable headscale"
@@ -2141,7 +2149,7 @@ mod tests {
         );
         // The floor is there when configtest runs; then the served minor.
         assert_eq!(
-            run_guard_part(&validate, &dir, &seen, "", false),
+            run_guard_part(&validate, &dir, &seen, "/usr/bin/headscale", false),
             "CONFIGTEST\nPASS\n"
         );
         assert_eq!(
@@ -2151,7 +2159,7 @@ mod tests {
         // A failed configtest may have migrated: the floor stays, no more.
         std::fs::remove_file(&rec).unwrap();
         assert_eq!(
-            run_guard_part(&validate, &dir, "false", "", false),
+            run_guard_part(&validate, &dir, "false", "/usr/bin/headscale", false),
             "CONFIGTEST\nREFUSED\n"
         );
         assert_eq!(
@@ -2161,13 +2169,33 @@ mod tests {
         // Rollback's restored config may name another database: no record.
         std::fs::remove_file(&rec).unwrap();
         assert_eq!(
-            run_guard_part(&validate, &dir, "true", "", true),
+            run_guard_part(&validate, &dir, "true", "/usr/bin/headscale", true),
             "CONFIGTEST\nPASS\n"
         );
         assert!(!rec.exists());
+        // A daemon on the binary the package replaced is stopped before
+        // configtest migrates under it; the installed one is left alone.
+        for (exe, stopped) in [
+            ("/usr/bin/headscale", false),
+            ("/usr/bin/headscale (deleted)", true),
+            ("/opt/headscale", true),
+        ] {
+            let out = run_guard_part(&validate, &dir, "true", exe, false);
+            assert_eq!(
+                out,
+                if stopped {
+                    "systemctl stop headscale\nCONFIGTEST\nPASS\n"
+                } else {
+                    "CONFIGTEST\nPASS\n"
+                },
+                "{exe}"
+            );
+        }
+        let out = run_guard_part(&validate, &dir, "true", "/opt/headscale", true);
+        assert_eq!(out, "CONFIGTEST\nPASS\n", "rollback stops nothing");
         // No floor record, no configtest.
         std::fs::create_dir_all(dir.join("headscale-served.tmp")).unwrap();
-        let out = run_guard_part(&validate, &dir, "true", "", false);
+        let out = run_guard_part(&validate, &dir, "true", "/usr/bin/headscale", false);
         assert!(
             out.contains("FAILED: headscale: cannot write") && out.ends_with("REFUSED\n"),
             "{out}"
@@ -2200,6 +2228,24 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("restart"), "{out}");
+        // …and a failed reload issues no keys and starts no Headplane.
+        let keyed = module(|c| {
+            c.headplane = true;
+            c.auth_keys = vec![AuthKeySpec {
+                name: "ci".into(),
+                reusable: false,
+                expiration: "1h".into(),
+                tags: Vec::new(),
+                ephemeral: false,
+            }];
+        })
+        .reload_script();
+        let out = run_guard_part(&keyed, &dir, "true", "/opt/headscale", false);
+        assert!(out.ends_with("REFUSED\n"), "{out}");
+        assert!(
+            !out.contains("CONFIGTEST") && !out.contains("headplane"),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
