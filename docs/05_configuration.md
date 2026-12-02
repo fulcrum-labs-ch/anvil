@@ -681,7 +681,8 @@ own); the guarded reload restarts it on the new one. A daemon still on the
 replaced binary is stopped before `configtest` (which migrates), so if that
 validation then fails, headscale stays down until the next successful apply
 (or `systemctl start headscale`) instead of serving a database its binary
-did not migrate. If the record cannot be
+did not migrate; the install already recorded that daemon's minor as the
+served one, so the next apply still has its baseline. If the record cannot be
 written the apply fails, before anything that may migrate is installed,
 tested or (re)started: a stale record would let a later downgrade through.
 One case leaves the database changed: the write before `configtest`
@@ -693,9 +694,10 @@ have migrated it without serving), and no downgrade goes below it. Without a rec
 set up before it) it takes the installed package's version only while
 headscale runs that binary with this database open, and otherwise refuses:
 start headscale on its installed version once, then apply again.
-`anvil rollback` removes the record (its restart may migrate a database the
+`anvil rollback` removes the record once the restored config passes
+`configtest`, just before its restart (which may migrate a database the
 restored config names with the installed binary), which puts the host in
-that same state. The record
+that same state; a rollback whose restored config fails keeps it. The record
 does not identify the database's contents: after restoring an older backup
 over `db_path`, delete `/var/lib/anvil/headscale-served`, pin `version` to
 the release that made the backup, apply so headscale serves it, then step up

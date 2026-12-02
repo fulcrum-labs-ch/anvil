@@ -583,7 +583,9 @@ impl HeadscaleModule {
         // pipe early and trips `pipefail` via SIGPIPE on the producer.
         let detect = format!("headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1");
         // Record the minor as started before dpkg runs: what it installs
-        // migrates the database at its first start. The postinst would
+        // migrates the database at its first start. With it, the served minor
+        // the gate proved (`$__hs_old`, perhaps only from the running daemon,
+        // which validation may stop): a later apply still has its baseline. The postinst would
         // restart headscale right away, on the old config.yaml (through
         // `deb-systemd-invoke`, which asks policy-rc.d): deny that for this
         // unit only while dpkg runs; the guarded reload restarts it on the
@@ -608,7 +610,7 @@ impl HeadscaleModule {
              fi\n\
              {record}\
              __hs_m=$(printf '%s\\n' \"$__hs_ver\" | sed -n 's/^0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
-             if [ -n \"$__hs_m\" ]; then __hs_record '' \"$__hs_m\" || exit 1; fi\n\
+             if [ -n \"$__hs_m\" ]; then __hs_record \"${{__hs_old:-}}\" \"$__hs_m\" || exit 1; fi\n\
              __hs_own=0\n\
              if [ ! -e {POLICY_RC} ] || grep -qF 'anvil: headscale install' {POLICY_RC} 2>/dev/null; then\n\
              \x20 __hs_own=1\n\
@@ -684,6 +686,13 @@ impl HeadscaleModule {
     /// Headplane if enabled.
     fn reload_script(&self) -> String {
         let mut r = String::new();
+        // Rollback's restart may migrate a database its restored config
+        // names and the record has a stale line for: drop the record, so the
+        // gate takes the running installed binary as its baseline again. Only
+        // here, once the restored config validated: a failed rollback keeps it.
+        let drop_record = format!(
+            "if [ \"${{__hs_rollback:-0}}\" = 1 ]; then rm -f {SERVED_PATH} || __hs_fail=1; fi\n"
+        );
         // Rollback removed the config this module created: nothing to serve.
         let units = if self.cfg.headplane {
             "headscale headplane"
@@ -695,6 +704,7 @@ impl HeadscaleModule {
              \x20 systemctl disable headscale >/dev/null 2>&1 || true\n\
              \x20 systemctl daemon-reload\n\
              \x20 __hs_fail=0\n\
+             \x20 {drop_record}\
              \x20 for __u in {units}; do if systemctl is-active --quiet \"$__u\"; then systemctl stop \"$__u\" || __hs_fail=1; fi; done\n\
              \x20 [ \"$__hs_fail\" = 0 ]\n\
              else\n"
@@ -702,6 +712,7 @@ impl HeadscaleModule {
         // Changed flags: scan the paths this apply created or modified so a
         // service is restarted only when a file it consumes changed.
         r.push_str("__hs_changed=0\n__hp_changed=0\n__hs_fail=0\n");
+        r.push_str(&drop_record);
         r.push_str(&format!(
             "for __p in \"${{__creates[@]:-}}\" \"${{__reverts[@]:-}}\"; do\n\
              \x20 case \"$__p\" in\n\
@@ -992,13 +1003,10 @@ impl Module for HeadscaleModule {
             ));
         }
         // Rollback has no change registers: restart headscale on the
-        // restored files instead of leaving the old config served. That
-        // restart may migrate a database this config does not name, whose
-        // record line would then be stale: drop the record, so the gate
-        // takes the running installed binary as its baseline again.
-        let mut first = format!(
-            "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\nrm -f {SERVED_PATH}\n"
-        );
+        // restored files instead of leaving the old config served. The
+        // reload drops the record before that restart (see `reload_script`).
+        let mut first =
+            "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\n".to_string();
         if self.podman() {
             // Stop while the Quadlet exists (ExecStop removes the container).
             first.push_str(&format!(
@@ -1689,10 +1697,30 @@ mod tests {
             out.contains("FAILED: headscale 0.29 -> 0.28.0 is a downgrade"),
             "{out}"
         );
-        // Never served ('-'): the running daemon with this database open counts.
+        // Never served ('-'): the running daemon with this database open
+        // counts, and the install keeps it as the served minor before dpkg:
+        // validation may stop that daemon, and a failed one leaves it down.
         std::fs::write(&served, format!("-\t{dbs}\t28\n")).unwrap();
         assert_eq!(
             run("headscale version v0.28.0", "0.29.8", true),
+            "INSTALLED\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&served).unwrap(),
+            format!("28\t{dbs}\t29\n")
+        );
+        std::fs::remove_file(&served).unwrap();
+        assert_eq!(
+            run("headscale version v0.28.0", "0.29.8", true),
+            "INSTALLED\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&served).unwrap(),
+            format!("28\t{dbs}\t29\n")
+        );
+        // A corrected apply, with headscale down on 0.29, still passes.
+        assert_eq!(
+            run_as("headscale version v0.29.8", "0.29.8", true, false),
             "INSTALLED\n"
         );
         // headscale cannot migrate a database back.
@@ -1839,12 +1867,50 @@ mod tests {
         assert!(reload
             .contains("|| [ \"${__hs_rollback:-0}\" = 1 ]; then\n  systemctl restart headscale"));
         assert!(!d.render_apply().contains("__hs_rollback=1"));
-        // Its restart may migrate a database the record has a stale line for.
-        assert!(
-            rb.contains(&format!("__hs_rollback=1\nrm -f {SERVED_PATH}\n")),
-            "{rb}"
+        // Its restart may migrate a database the record has a stale line
+        // for: the reload (only after validation) drops it, apply never
+        // does (it never sets the flag, asserted above).
+        let drop = format!(
+            "if [ \"${{__hs_rollback:-0}}\" = 1 ]; then rm -f {SERVED_PATH} || __hs_fail=1; fi"
         );
-        assert!(!d.render_apply().contains(&format!("rm -f {SERVED_PATH}\n")));
+        assert!(
+            reload.find(&drop).unwrap() < reload.find("systemctl restart headscale").unwrap(),
+            "{reload}"
+        );
+        assert!(!rb.contains(&format!("__hs_rollback=1\nrm -f {SERVED_PATH}")));
+    }
+
+    #[test]
+    fn rollback_drops_the_record_only_once_its_config_validates() {
+        let dir = std::env::temp_dir().join(format!("anvil-hs-rbr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("headscale-served");
+        let line = "28\t/var/lib/headscale/db.sqlite\t29\n";
+        let g = module(|_| {}).declaration().reload.unwrap();
+        // As the engine's rollback runs the guard: validate, then reload.
+        let both = format!("{{ {}\n}} && {{ {}\n}}", g.validate, g.reload);
+        let run = |configtest: &str| {
+            std::fs::write(&rec, line).unwrap();
+            run_guard_part(&both, &dir, configtest, "/usr/bin/headscale", true)
+        };
+        // A restored config that fails validation keeps the record, so a
+        // corrected apply still passes the gate.
+        assert_eq!(run("false"), "CONFIGTEST\nREFUSED\n");
+        assert_eq!(std::fs::read_to_string(&rec).unwrap(), line);
+        // Once it validates, the record is gone before the restart.
+        let out = run("true");
+        assert!(out.contains("systemctl restart headscale"), "{out}");
+        assert!(!rec.exists(), "{out}");
+        // The record cannot be removed: nothing restarts, the rollback fails.
+        std::fs::remove_file(&rec).ok();
+        std::fs::create_dir_all(&rec).unwrap();
+        std::fs::write(rec.join("x"), "").unwrap();
+        let out = run_guard_part(&both, &dir, "true", "/usr/bin/headscale", true);
+        assert!(
+            !out.contains("restart") && out.ends_with("REFUSED\n"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
