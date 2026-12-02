@@ -63,8 +63,9 @@ pub fn validate_pins(c: &HeadscaleSection) -> Result<()> {
 }
 
 pub const CONFIG_PATH: &str = "/etc/headscale/config.yaml";
-/// `<minor>\t<db_path>`: the headscale minor whose migrations last ran on
-/// that database: it passed the reload guard's `configtest` on it, which
+/// One `<minor>\t<db_path>\t<top>` line per database (a config change may
+/// name another one, and be reverted): the headscale minor whose migrations
+/// last ran on that database: it passed the reload guard's `configtest` on it, which
 /// opens (and migrates) it the way `serve` does before it listens.
 /// Root-owned, outside the service-writable state directory. A failed write
 /// fails the apply: a stale record would let the migration gate pass a
@@ -471,8 +472,9 @@ impl HeadscaleModule {
         )
     }
 
-    /// `__hs_record <served|""> <started>`: update SERVED_PATH for this
-    /// database as `<served>\t<db_path>\t<top>`, where `top` is the highest
+    /// `__hs_record <served|""> <started>`: update this database's line in
+    /// SERVED_PATH (other databases' lines are kept) as
+    /// `<served>\t<db_path>\t<top>`, where `top` is the highest
     /// minor ever started on it (it may have migrated the database even if
     /// it never served: no downgrade below it). `-` marks no served minor
     /// (a tab-separated `read` would collapse an empty field). A failed
@@ -481,12 +483,15 @@ impl HeadscaleModule {
     fn record_fn(&self) -> String {
         format!(
             "__hs_record() {{\n\
-             \x20 local s=- d= t=\n\
-             \x20 if [ -f {SERVED_PATH} ]; then IFS=$'\\t' read -r s d t < {SERVED_PATH} || true; fi\n\
-             \x20 if [ \"$d\" != {db} ]; then s=-; t=; fi\n\
+             \x20 local s=- t= a b c keep=\n\
+             \x20 if [ -f {SERVED_PATH} ]; then\n\
+             \x20\x20 while IFS=$'\\t' read -r a b c; do\n\
+             \x20\x20\x20 if [ \"$b\" = {db} ]; then s=$a; t=$c; elif [ -n \"$b\" ]; then keep+=\"$a\"$'\\t'\"$b\"$'\\t'\"$c\"$'\\n'; fi\n\
+             \x20\x20 done < {SERVED_PATH}\n\
+             \x20 fi\n\
              \x20 if [ -n \"$1\" ]; then s=$1; fi\n\
              \x20 case \"$t\" in ''|*[!0-9]*) t=$2 ;; *) [ \"$t\" -ge \"$2\" ] || t=$2 ;; esac\n\
-             \x20 {{ mkdir -p {dir} && printf '%s\\t%s\\t%s\\n' \"$s\" {db} \"$t\" > {SERVED_PATH}.tmp \
+             \x20 {{ mkdir -p {dir} && printf '%s%s\\t%s\\t%s\\n' \"$keep\" \"$s\" {db} \"$t\" > {SERVED_PATH}.tmp \
              && mv -f {SERVED_PATH}.tmp {SERVED_PATH}; }} \
              || {{ printf '{MARK_FAILED} headscale: cannot write {SERVED_PATH}\\n'; return 1; }}\n\
              }}\n",
@@ -532,7 +537,9 @@ impl HeadscaleModule {
              __hs_old= __hs_top=\n\
              if [ -f {SERVED_PATH} ]; then\n\
              \x20 __hs_rm= __hs_rdb= __hs_rtop=\n\
-             \x20 IFS=$'\\t' read -r __hs_rm __hs_rdb __hs_rtop < {SERVED_PATH} || true\n\
+             \x20 while IFS=$'\\t' read -r __hs_a __hs_b __hs_c; do\n\
+             \x20\x20 if [ \"$__hs_b\" = {db} ]; then __hs_rm=$__hs_a; __hs_rdb=$__hs_b; __hs_rtop=$__hs_c; fi\n\
+             \x20 done < {SERVED_PATH}\n\
              \x20 if [ \"$__hs_rdb\" = {db} ]; then\n\
              \x20\x20 __hs_old=$(printf '%s\\n' \"$__hs_rm\" | sed -n '1s/^\\([0-9][0-9]*\\)$/\\1/p')\n\
              \x20\x20 __hs_top=$(printf '%s\\n' \"$__hs_rtop\" | sed -n '1s/^\\([0-9][0-9]*\\)$/\\1/p')\n\
@@ -611,7 +618,7 @@ impl HeadscaleModule {
              fi\n\
              __hs_rc=0\n\
              dpkg -i \"$__hs_tmp\" || apt-get -f install -y || __hs_rc=$?\n\
-             if [ \"$__hs_own\" = 1 ]; then rm -f {POLICY_RC}; fi # else: `policy_cleanup`\n\
+             if [ \"$__hs_own\" = 1 ]; then rm -f {POLICY_RC}; fi\n\
              rm -f \"$__hs_tmp\"\n\
              [ \"$__hs_rc\" = 0 ] || exit \"$__hs_rc\""
         );
@@ -624,7 +631,8 @@ impl HeadscaleModule {
 
     /// An install killed between dpkg and its cleanup leaves our
     /// policy-rc.d behind while the version already matches (so the install
-    /// does not run again): remove it on any apply. Only ours, by its marker.
+    /// does not run again): remove it on any apply, first, so a refusing
+    /// migration gate cannot keep it there. Only ours, by its marker.
     fn policy_cleanup(&self) -> ManagedCommand {
         ManagedCommand::new(
             "no leftover headscale policy-rc.d",
@@ -861,9 +869,9 @@ impl Module for HeadscaleModule {
 
     fn declaration(&self) -> Declaration {
         let mut decl = Declaration::new("headscale")
+            .command(self.policy_cleanup())
             .command(self.migration_gate())
             .command(self.install_command())
-            .command(self.policy_cleanup())
             .command(self.ensure_user());
         if self.cfg.headplane {
             let eng = if self.engine == Engine::Podman {
@@ -1253,8 +1261,8 @@ mod tests {
             ("DRIFTED\n".into(), false)
         );
         let d = m.declaration();
-        assert!(d.commands[1].describe.starts_with("install headscale"));
-        assert_eq!(d.commands[2].describe, clean.describe);
+        // First: a migration gate that refuses must not keep it in place.
+        assert_eq!(d.commands[0].describe, clean.describe);
         // No floor record, no install: dpkg would start what migrates.
         std::fs::remove_dir_all(dir.join("anvil")).unwrap();
         std::fs::write(dir.join("anvil"), "a file, not a directory").unwrap();
@@ -1572,9 +1580,10 @@ mod tests {
         let run = |installed: &str, version: &str, db: bool| run_as(installed, version, db, true);
         // The gate runs on every apply, before the install and any file.
         let d = module(|_| {}).declaration();
-        assert!(d.commands[0]
+        assert!(d.commands[1]
             .describe
             .starts_with("headscale database can move to"));
+        assert!(d.commands[2].describe.starts_with("install headscale"));
         assert!(d.render_probe().contains("__hs_why"));
         // The minor that last served this database wins over the installed
         // package: 0.28 was installed but never served (never migrated).
@@ -1595,6 +1604,26 @@ mod tests {
             run("headscale version v0.28.0", "0.29.8", true),
             "INSTALLED\n"
         );
+        // …and this database's line is found beside another's, which stays.
+        std::fs::write(
+            &served,
+            format!("29\t/elsewhere/db.sqlite\t29\n27\t{dbs}\t27\n"),
+        )
+        .unwrap();
+        let out = run("headscale version v0.28.0", "0.29.8", true);
+        assert!(
+            out.contains("FAILED: headscale 0.27 -> 0.29.8 skips"),
+            "{out}"
+        );
+        assert_eq!(
+            run("headscale version v0.28.0", "0.28.1", true),
+            "INSTALLED\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&served).unwrap(),
+            format!("29\t/elsewhere/db.sqlite\t29\n27\t{dbs}\t28\n")
+        );
+        std::fs::write(&served, "27\t/elsewhere/db.sqlite\n").unwrap();
         let out = run_as("headscale version v0.28.0", "0.29.8", true, false);
         assert!(out.contains("FAILED: headscale: cannot tell"), "{out}");
         let out = run_full(
@@ -1910,10 +1939,18 @@ mod tests {
             call(Some(&format!("28\t{db}\t29\n")), "'' 28"),
             format!("28\t{db}\t29\n")
         );
-        // Another database's record, or none, starts over ('-': never served).
+        // Another database's line stays (a reverted db_path change finds
+        // it again); this one starts over ('-': never served).
         assert_eq!(
             call(Some("27\t/elsewhere\t27\n"), "'' 28"),
-            format!("-\t{db}\t28\n")
+            format!("27\t/elsewhere\t27\n-\t{db}\t28\n")
+        );
+        assert_eq!(
+            call(
+                Some(&format!("27\t/elsewhere\n28\t{db}\t28\n26\t/third\t27\n")),
+                "29 29"
+            ),
+            format!("27\t/elsewhere\t\n26\t/third\t27\n29\t{db}\t29\n")
         );
         assert_eq!(call(None, "'' 28"), format!("-\t{db}\t28\n"));
         let _ = std::fs::remove_dir_all(&dir);
