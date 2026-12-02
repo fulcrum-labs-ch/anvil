@@ -198,6 +198,9 @@ pub struct ApplyArgs {
     /// Skip the read-only probe and converge every selected module.
     #[arg(long)]
     pub no_check: bool,
+    /// Remove apps that left the config without asking (for CI).
+    #[arg(long)]
+    pub remove_apps: bool,
     /// Per-call timeout in seconds; kills a stalled ssh/local child.
     #[arg(long)]
     pub timeout: Option<u64>,
@@ -737,7 +740,95 @@ struct HostApplyReport {
     host: String,
     /// Modules recorded on the host that left the config (#39).
     left: std::result::Result<Vec<Left>, String>,
+    /// Apps removed before the apply, in the order they ran (#39).
+    removals: Vec<(String, ApplyStatus, Option<String>)>,
     outcomes: Vec<ApplyOutcome>,
+}
+
+/// What `apply` does with apps that left the config (#39).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// No app to remove, or `--only`: `--only` narrows, it never removes.
+    Nothing,
+    /// `--remove-apps`, or the operator answered yes.
+    Remove,
+    /// The operator answered no at the terminal.
+    Declined,
+    /// No terminal and no `--remove-apps`: nobody decided.
+    Undecided,
+}
+
+/// Decide once for all hosts. `ask` is only called when an answer is
+/// needed; `None` means there is no terminal to ask at.
+fn removal_decision(
+    removable: usize,
+    only: bool,
+    remove_apps: bool,
+    ask: impl FnOnce() -> Option<bool>,
+) -> Removal {
+    if removable == 0 || only {
+        return Removal::Nothing;
+    }
+    if remove_apps {
+        return Removal::Remove;
+    }
+    match ask() {
+        Some(true) => Removal::Remove,
+        Some(false) => Removal::Declined,
+        None => Removal::Undecided,
+    }
+}
+
+/// Whether apps left behind make `apply` exit non-zero: a removal nobody
+/// decided, or an app only its section can remove (meta only). Never under
+/// `--only`, which does not remove.
+fn removal_pending(d: Removal, unremovable: usize, only: bool) -> bool {
+    !only && (d == Removal::Undecided || unremovable > 0)
+}
+
+/// The apps of one host's list that `apply` can remove: an app with a stored
+/// rollback. Nothing else is ever selected, whatever the flags.
+fn removable(left: &std::result::Result<Vec<Left>, String>) -> Vec<String> {
+    left.as_ref().map_or_else(
+        |_| Vec::new(),
+        |l| {
+            l.iter()
+                .filter(|e| e.class == "app" && e.action == "remove" && e.has_script)
+                .map(|e| e.id.clone())
+                .collect()
+        },
+    )
+}
+
+/// Removal order: by default wave and id, then rollback order (#39).
+fn removal_order(apps: &[String]) -> Vec<String> {
+    let mut v = apps.to_vec();
+    v.sort_by_key(|id| (crate::order::default_order(id), id.clone()));
+    crate::order::rollback_order(&v, |s| s.as_str())
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// Ask once, on stderr, whether to remove `pending` (host, apps). `None`
+/// when stdin is no terminal.
+fn ask_removal(pending: &[(String, Vec<String>)]) -> Option<bool> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    let list: Vec<String> = pending
+        .iter()
+        .map(|(h, a)| format!("{} from {h}", a.join(", ")))
+        .collect();
+    eprint!(
+        "Remove apps that left the config ({})? Their data is kept. [y/N] ",
+        list.join("; ")
+    );
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer).ok()?;
+    Some(matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
 }
 
 /// Failure propagation within one run: a module whose action could compound
@@ -833,12 +924,59 @@ fn apply_host(
     timeout: Option<Duration>,
     closes_public_ssh: &[&str],
     config: &Path,
-    plan: &[String],
+    (left, remove_apps): (std::result::Result<Vec<Left>, String>, bool),
 ) -> HostApplyReport {
-    // The registry is read in a step of its own, before any probe (#39).
-    let left = read_left(host, plan, config, timeout);
+    // Only apps with a stored rollback, and only when that was decided.
+    let remove = if remove_apps {
+        removable(&left)
+    } else {
+        Vec::new()
+    };
     let mut failed: Vec<&'static str> = Vec::new();
     let mut outcomes: Vec<ApplyOutcome> = Vec::new();
+    // Apps that left the config go first, from their stored rollbacks (#39).
+    let mut removals = Vec::new();
+    if !remove.is_empty() {
+        let ids: Vec<&str> = remove.iter().map(String::as_str).collect();
+        let hashes = match exec_script(host, &registry::render_hashes(&ids), false, timeout) {
+            Ok(out) if registry::completed(out.success(), &out.stdout) => {
+                Ok(registry::parse_hashes(&out.stdout, &ids))
+            }
+            Ok(out) => Err(inert(&remote_error(&out), 200)),
+            Err(e) => Err(inert(&e.to_string(), 200)),
+        };
+        for id in removal_order(&remove) {
+            let skew = left
+                .as_ref()
+                .ok()
+                .and_then(|l| l.iter().find(|e| e.id == id))
+                .and_then(|e| e.version.as_deref())
+                .filter(|v| *v != env!("CARGO_PKG_VERSION"))
+                .map(|v| format!("; its stored rollback is from anvil {}", inert(v, 32)))
+                .unwrap_or_default();
+            let (status, reason) = match &hashes {
+                Err(e) => (
+                    ApplyStatus::Failed,
+                    Some(format!("could not read its record: {e}")),
+                ),
+                Ok(h) => match h.iter().find(|(e, _)| *e == id) {
+                    None => (
+                        ApplyStatus::Failed,
+                        Some("no longer recorded on this host".into()),
+                    ),
+                    Some((_, hash)) => match run_stored(host, &id, hash, timeout, &skew) {
+                        (ApplyStatus::Failed, r) => (ApplyStatus::Failed, r),
+                        (st, _) => (st, Some(format!("removed; kept: {}{skew}", kept_data(&id)))),
+                    },
+                },
+            };
+            if status == ApplyStatus::Failed {
+                // Like any failure: `updates` does not run after it.
+                failed.push("removal");
+            }
+            removals.push((id, status, reason));
+        }
+    }
     let mut unrecorded: Vec<&registry::Entry> = Vec::new();
     let mut record_error: Option<String> = None;
 
@@ -970,6 +1108,7 @@ fn apply_host(
     HostApplyReport {
         host: host.address.clone(),
         left,
+        removals,
         outcomes,
     }
 }
@@ -1018,6 +1157,9 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
         }
         if args.output == OutputFormat::Human {
             println!("# dry-run: resolved order: {}", plan.order.join(" -> "));
+            println!(
+                "# apps that left the config are found and removed on the host, when apply connects"
+            );
             for m in selected(&plan, &only) {
                 println!("\n# ===== module: {} (apply) =====", m.id());
                 let d = m.declaration();
@@ -1049,32 +1191,80 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
         .collect();
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
+    let timeout = args.timeout.map(Duration::from_secs);
+    // Every host's registry first (#39): the apps to remove are decided once,
+    // for all hosts, before anything changes.
+    let lefts = fanout(&hosts, args.parallel, |host| {
+        read_left(host, &plan.order, &args.config, timeout)
+    });
+    nothing_to_do(&plan, lefts.iter())?;
+    let pending: Vec<(String, Vec<String>)> = hosts
+        .iter()
+        .zip(&lefts)
+        .map(|(h, l)| (h.address.clone(), removable(l)))
+        .filter(|(_, a)| !a.is_empty())
+        .collect();
+    let unremovable: usize = lefts
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.class == "app" && !e.has_script)
+        .count();
+    let decision = removal_decision(
+        pending.iter().map(|(_, a)| a.len()).sum(),
+        !only.is_empty(),
+        args.remove_apps,
+        || ask_removal(&pending),
+    );
+    if decision == Removal::Undecided {
+        for (h, apps) in &pending {
+            eprintln!(
+                "anvil: not removed from {h} (no terminal to ask, no --remove-apps): {}",
+                apps.join(", ")
+            );
+        }
+    }
     let reports = fanout(&hosts, args.parallel, |host| {
+        let at = hosts
+            .iter()
+            .position(|h| std::ptr::eq(*h, host))
+            .unwrap_or_default();
         apply_host(
             host,
             &steps,
             args.no_check,
-            args.timeout.map(Duration::from_secs),
+            timeout,
             &closes_public_ssh,
             &args.config,
-            &plan.order,
+            (lefts[at].clone(), decision == Removal::Remove),
         )
     });
-    nothing_to_do(&plan, reports.iter().map(|r| &r.left))?;
 
-    // A module that left the config does not change apply's exit code until
-    // apply can remove it (#39 step 3); a registry that cannot be read does.
+    // A removal nobody decided, or one only a section can do, is not a
+    // green run (#39); nor is a registry that cannot be read.
     let failures: usize = reports
         .iter()
         .flat_map(|h| &h.outcomes)
         .filter(|o| o.status == ApplyStatus::Failed)
         .count()
-        + reports.iter().filter(|h| h.left.is_err()).count();
+        + reports
+            .iter()
+            .flat_map(|h| &h.removals)
+            .filter(|(_, s, _)| *s == ApplyStatus::Failed)
+            .count()
+        + reports.iter().filter(|h| h.left.is_err()).count()
+        + usize::from(removal_pending(decision, unremovable, !only.is_empty()));
 
     if args.output == OutputFormat::Human {
         for h in &reports {
             println!("== host {} ==", h.host);
             print_left(&h.left);
+            for (id, status, reason) in &h.removals {
+                match reason {
+                    Some(r) => println!("  {:<14} {} ({r})", id, status.as_str()),
+                    None => println!("  {:<14} {}", id, status.as_str()),
+                }
+            }
             for o in &h.outcomes {
                 match &o.detail {
                     Some(d) => println!("  {:<14} {} ({d})", o.id, o.status.as_str()),
@@ -1085,17 +1275,26 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
                 }
             }
             if h.outcomes.is_empty() {
-                println!("  (no implemented modules selected)");
+                if steps.is_empty() {
+                    println!("  nothing left to apply");
+                } else {
+                    println!("  (no implemented modules selected)");
+                }
             }
         }
     } else {
         let docs: Vec<serde_json::Value> = reports
             .iter()
             .map(|h| {
-                let modules: Vec<serde_json::Value> = h
-                    .outcomes
-                    .iter()
-                    .map(|o| {
+                let removed = h.removals.iter().map(|(id, s, reason)| {
+                    let mut obj = json!({ "module": id, "status": s.as_str(), "removal": true });
+                    if let Some(r) = reason {
+                        obj["reason"] = json!(r);
+                    }
+                    obj
+                });
+                let modules: Vec<serde_json::Value> = removed
+                    .chain(h.outcomes.iter().map(|o| {
                         let mut obj = json!({ "module": o.id, "status": o.status.as_str() });
                         if let Some(d) = o.drift {
                             obj["drift"] = json!(d);
@@ -1104,7 +1303,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
                             obj["reason"] = json!(r);
                         }
                         obj
-                    })
+                    }))
                     .collect();
                 host_doc(&h.host, modules, &h.left, "reason")
             })
@@ -1134,6 +1333,29 @@ struct Left {
     origin: String,
     /// What the operator can do about it.
     todo: String,
+    /// Whether the host keeps its rollback script, so anvil can run it.
+    has_script: bool,
+    /// The anvil version that recorded it, as the host said (untrusted).
+    version: Option<String>,
+}
+
+/// The data an app keeps when it is removed (#39: data is always kept), for
+/// the operator to delete by hand if wanted.
+fn kept_data(id: &str) -> &'static str {
+    match id {
+        "containers" => "its named volumes and images",
+        "itsaplan" => "its volumes (database, attachments, dumps)",
+        "forgejo" => "/var/lib/forgejo and its image",
+        "greptimedb" => "its data_dir",
+        "caddy" => "its certificates, the caddy package and its ufw rules",
+        "vector" => "the vector package",
+        "beszel" => "the hub database",
+        "restic" => "the repository and its snapshots; backups stop",
+        "github_runner" => "the account home, sysbox and Docker",
+        "forgejo_runner" => "its state directory",
+        "coding_agents" => "the agent's home and data",
+        _ => "its data",
+    }
 }
 
 /// Host text made inert for a terminal: control characters become `?`,
@@ -1159,9 +1381,8 @@ fn by_hand(id: &str) -> &'static str {
 /// The entries in `listed` whose module is not in `plan` (the resolved
 /// order, `--only` ignored), sorted by id. Ids from the host are untrusted:
 /// one outside `^[A-Za-z0-9_:-]+$` is reported as unreadable, one this anvil
-/// has no module for as unknown. Step 2 of #39 removes nothing, so the
-/// way out for an app is the manual one; `target` (` -c <config> --host
-/// <host>`, escaped) makes the suggested rollback act on what was inspected.
+/// has no module for as unknown. `target` (` -c <config> --host <host>`,
+/// escaped) makes every suggested command act on what was inspected.
 fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Vec<Left> {
     use crate::modules::Class;
     let mut left: Vec<Left> = listed
@@ -1182,6 +1403,18 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                 show(&e.applied_at),
                 show(&e.config)
             );
+            // A stored script from another anvil does not carry later fixes.
+            let skew = if e.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+                String::new()
+            } else {
+                format!(" (its stored rollback is from anvil {version})")
+            };
+            let rollback = format!("`anvil rollback --only {id}{target}`");
+            let manual = format!(
+                "put its section back as it was applied, with every section it depends on \
+                 or that selects its engine (such as `[podman]`); run {rollback}; then delete \
+                 them again unless another module needs them"
+            );
             let class = valid.then(|| crate::modules::class_of(id)).flatten();
             let (class, action, todo) = match class {
                 _ if !valid => (
@@ -1192,22 +1425,42 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                 None => (
                     "unknown",
                     "clean-up",
-                    format!("recorded by anvil {version}, which has a module this anvil does not know; clean up by hand"),
+                    format!(
+                        "recorded by anvil {version}, which has a module this anvil does not \
+                         know; clean up by hand, then acknowledge it: {rollback}"
+                    ),
+                ),
+                Some(Class::App) if e.has_script => (
+                    "app",
+                    "remove",
+                    format!(
+                        "will be removed by the next apply (it asks first; `--remove-apps` \
+                         in CI); keeps {}{skew}; or now: {rollback}",
+                        kept_data(id)
+                    ),
                 ),
                 Some(Class::App) => (
                     "app",
                     "remove",
-                    format!("to remove it: put its section back as it was applied, with every section it depends on or that selects its engine (such as `[podman]`); run `anvil rollback --only {id}{target}`; then delete them again unless another module needs them"),
+                    format!("only meta is recorded, so apply cannot remove it; to remove it: {manual}"),
                 ),
-                Some(Class::NoRollback) => (
-                    "no-rollback",
+                _ if acknowledges(id) => (
+                    class.map_or("unknown", |c| c.as_str()),
                     "clean-up",
-                    format!("anvil cannot undo this; clean up by hand: {}", by_hand(id)),
+                    format!(
+                        "anvil cannot undo this; clean up by hand: {}, then acknowledge it: {rollback}",
+                        ack_text(id)
+                    ),
+                ),
+                Some(c) if e.has_script => (
+                    c.as_str(),
+                    "keep",
+                    format!("left in place; to undo it: {rollback}{skew}"),
                 ),
                 Some(c) => (
                     c.as_str(),
                     "keep",
-                    format!("left in place; to undo it: put its section back as it was applied, with every section it depends on or that selects its engine (such as `[podman]`); run `anvil rollback --only {id}{target}`; then delete them again unless another module needs them"),
+                    format!("left in place; only meta is recorded; to undo it: {manual}"),
                 ),
             };
             Some(Left {
@@ -1218,6 +1471,8 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                 action,
                 origin,
                 todo,
+                has_script: e.has_script,
+                version: e.version.clone(),
             })
         })
         .collect();
@@ -1962,17 +2217,268 @@ fn cmd_score(args: ScoreArgs) -> Result<i32> {
 
 struct HostRollback {
     host: String,
-    modules: Vec<(&'static str, ApplyStatus, Option<String>)>,
+    modules: Vec<(String, ApplyStatus, Option<String>)>,
+}
+
+/// `rollback --only` split into the modules in `plan` and those that left it
+/// (#39): a module that left is rolled back by name only, from what its host
+/// recorded. An empty entry or an id that cannot be a module is an error.
+fn split_only(
+    plan: &Plan,
+    only: &[String],
+) -> std::result::Result<(Vec<String>, Vec<String>), AnvilError> {
+    let (mut in_plan, mut left) = (Vec::new(), Vec::new());
+    for entry in only {
+        if entry.trim().is_empty() {
+            return Err(AnvilError::Usage(
+                "--only contains an empty entry (check for stray commas)".into(),
+            ));
+        }
+        if plan.order.iter().any(|id| id == entry) {
+            in_plan.push(entry.clone());
+        } else if entry
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'))
+        {
+            left.push(entry.clone());
+        } else {
+            return Err(AnvilError::Usage(format!(
+                "--only {entry:?} is neither an enabled module nor a module id; \
+                 enabled modules: [{}]",
+                plan.order.join(", ")
+            )));
+        }
+    }
+    Ok((in_plan, left))
+}
+
+/// One module of a rollback: rendered from the config, or one that left it,
+/// resolved on each host from its record.
+enum RollbackStep<'a> {
+    Plan(&'a dyn Module),
+    Left(String),
+}
+
+impl RollbackStep<'_> {
+    fn id(&self) -> &str {
+        match self {
+            RollbackStep::Plan(m) => m.id(),
+            RollbackStep::Left(id) => id,
+        }
+    }
+}
+
+/// The plan's modules in apply order with `left` joined by their default
+/// wave, `(default_order, id)`, so two of one wave have a fixed order.
+fn join_left<'a>(plan: Vec<&'a dyn Module>, left: &[String]) -> Vec<RollbackStep<'a>> {
+    let mut steps: Vec<RollbackStep> = plan.into_iter().map(RollbackStep::Plan).collect();
+    let key = |id: &str| (crate::order::default_order(id), id.to_string());
+    for id in left {
+        let at = steps
+            .iter()
+            .position(|s| key(s.id()) > key(id))
+            .unwrap_or(steps.len());
+        steps.insert(at, RollbackStep::Left(id.clone()));
+    }
+    steps
+}
+
+/// What a module that left the config needs on rollback (#39): its stored
+/// script run, or, for one anvil cannot undo, the acknowledgement.
+fn acknowledges(id: &str) -> bool {
+    id == "netcup"
+        || matches!(
+            crate::modules::class_of(id),
+            None | Some(crate::modules::Class::NoRollback)
+        )
+}
+
+/// What to clean up by hand for an entry [`acknowledges`] covers.
+fn ack_text(id: &str) -> String {
+    match id {
+        "netcup" => "the netcup firewall policy (check that it is detached)".into(),
+        _ if crate::modules::class_of(id).is_none() => {
+            "whatever that module, unknown to this anvil, changed".into()
+        }
+        _ => by_hand(id).into(),
+    }
+}
+
+/// Roll back module `id`, which left the config, on `host` from its record:
+/// acknowledge it, or run its stored script after the `users` guard, then
+/// delete the entry on proof it finished.
+fn rollback_left(
+    host: &HostSpec,
+    id: &str,
+    listed: &std::result::Result<Vec<registry::Listed>, String>,
+    timeout: Option<Duration>,
+) -> (ApplyStatus, Option<String>) {
+    let failed = |r: String| (ApplyStatus::Failed, Some(r));
+    let entry = match listed {
+        Err(e) => return failed(format!("could not read the registry: {e}")),
+        Ok(l) => l.iter().find(|e| e.id == id),
+    };
+    let Some(entry) = entry else {
+        return failed(format!(
+            "{id} is not in the config and not recorded on this host"
+        ));
+    };
+    let skew = entry
+        .version
+        .as_deref()
+        .filter(|v| *v != env!("CARGO_PKG_VERSION"))
+        .map(|v| format!("; recorded by anvil {}", inert(v, 32)))
+        .unwrap_or_default();
+    if acknowledges(id) {
+        let hashes = match exec_script(host, &registry::render_hashes(&[id]), false, timeout) {
+            Ok(out) if registry::completed(out.success(), &out.stdout) => {
+                registry::parse_hashes(&out.stdout, &[id])
+            }
+            Ok(out) => return failed(format!("could not read its record: {}", remote_error(&out))),
+            Err(e) => return failed(format!("could not read its record: {e}")),
+        };
+        let Some((_, hash)) = hashes.first() else {
+            return failed(format!("{id} is no longer recorded on this host"));
+        };
+        return match forget_hash(host, id, hash, timeout) {
+            Ok(()) => (
+                ApplyStatus::Changed,
+                Some(format!(
+                    "acknowledged and cleared; anvil did not undo it, clean up by hand: {}{skew}",
+                    ack_text(id)
+                )),
+            ),
+            Err(e) => failed(format!("could not clear its record: {e}")),
+        };
+    }
+    if !entry.has_script {
+        return failed(format!(
+            "only meta is recorded for {id} on this host; put its section back as it was \
+             applied and roll it back from the config{skew}"
+        ));
+    }
+    let (hash, script) = match exec_script(host, &registry::render_show(id), false, timeout) {
+        Ok(out) if registry::completed(out.success(), &out.stdout) => {
+            match registry::parse_show(&out.stdout) {
+                Some(s) => s,
+                None => return failed("its stored rollback could not be read".into()),
+            }
+        }
+        Ok(out) => {
+            return failed(format!(
+                "its stored rollback could not be read: {}",
+                remote_error(&out)
+            ))
+        }
+        Err(e) => return failed(format!("its stored rollback could not be read: {e}")),
+    };
+    // The lockout guard, from the accounts stored with the script.
+    if id == "users" {
+        match registry::guard_accounts(&script) {
+            None => {
+                return failed(
+                    "refused: the stored rollback of users names no accounts to check \
+                     against the login account"
+                        .into(),
+                )
+            }
+            Some(a) if a.contains(&host.user) => {
+                return failed(format!(
+                    "refused: it would delete the SSH key and sudo rule of {:?}, the account \
+                     anvil logs in as; log in as another account first",
+                    host.user
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    run_stored(host, id, &hash, timeout, &skew)
+}
+
+/// Run `id`'s stored rollback (it still has `hash`) through the host's
+/// runner, and delete the entry on proof it finished.
+fn run_stored(
+    host: &HostSpec,
+    id: &str,
+    hash: &str,
+    timeout: Option<Duration>,
+    skew: &str,
+) -> (ApplyStatus, Option<String>) {
+    match exec_script(host, &registry::render_run(id, hash), false, timeout) {
+        Ok(out) => {
+            if !registry::rollback_completed(out.success(), &out.stdout) {
+                return (
+                    ApplyStatus::Failed,
+                    Some(format!("{}{skew}", remote_error(&out))),
+                );
+            }
+            match forget_hash(host, id, hash, timeout) {
+                Ok(()) => (
+                    parse_apply(&out.stdout),
+                    Some(format!("from its stored rollback{skew}")),
+                ),
+                Err(e) => (
+                    ApplyStatus::Failed,
+                    Some(format!(
+                        "rolled back, but its record on the host was kept: {e}"
+                    )),
+                ),
+            }
+        }
+        Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
+    }
+}
+
+/// Delete `id`'s registry entry if it still has `hash`, with no rollback to
+/// match (#39): after its stored script ran, or as an acknowledgement.
+fn forget_hash(
+    host: &HostSpec,
+    id: &str,
+    hash: &str,
+    timeout: Option<Duration>,
+) -> std::result::Result<(), String> {
+    match exec_script(host, &registry::render_forget(id, hash), false, timeout) {
+        Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(()),
+        Ok(out) if out.success() => Err("the delete step did not complete".into()),
+        Ok(out) => Err(remote_error(&out)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The host's registry entries, or why they could not be read.
+fn read_listed(
+    host: &HostSpec,
+    timeout: Option<Duration>,
+) -> std::result::Result<Vec<registry::Listed>, String> {
+    match exec_script(host, &registry::render_list(), false, timeout) {
+        Ok(out) if registry::completed(out.success(), &out.stdout) => {
+            Ok(registry::parse_list(&out.stdout))
+        }
+        Ok(out) if out.success() => Err("the registry listing did not complete".into()),
+        Ok(out) => Err(inert(&remote_error(&out), 200)),
+        Err(e) => Err(inert(&e.to_string(), 200)),
+    }
 }
 
 fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     let (cfg, plugins) = load_config(&args.config)?;
-    let plan = Plan::build_with_plugins(&cfg, &plugins)?;
-    let only = resolve_only(&plan, &args.only)?;
+    let plan = build_plan(&cfg, &plugins)?;
+    let (in_plan, left) = split_only(&plan, &args.only)?;
+    // A module that left the config is only ever rolled back by name.
+    let plan_mods: Vec<&dyn Module> = if args.only.is_empty() {
+        selected(&plan, &[])
+    } else if in_plan.is_empty() {
+        Vec::new()
+    } else {
+        selected(&plan, &in_plan)
+    };
+    if plan_mods.is_empty() && left.is_empty() {
+        return Err(AnvilError::EmptyOrder.into());
+    }
     // Rolling back `users` deletes the authorized_keys and sudoers
     // drop-in anvil created. If a host logs in as one of those accounts, the
     // run removes its own way back in (with root login still off) — refuse.
-    let rolls_back_users = selected(&plan, &only).iter().any(|m| m.id() == "users");
+    let rolls_back_users = plan_mods.iter().any(|m| m.id() == "users");
     if rolls_back_users {
         let created: Vec<&str> = cfg
             .users
@@ -1998,45 +2504,37 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     // Reverse apply order (`containers` before `docker`, whose restart hides
     // userns-remapped containers), but sshd/ssh_crypto before `firewall`, so
     // the firewall rollback allows the port the restored sshd listens on.
-    // The fourth element is the script as shown by --dry-run: secrets masked.
-    // The fifth is the rollback as the registry records it (#39): an entry
-    // is deleted only if it was recorded for exactly that.
-    let scripts: Vec<(&'static str, String, bool, String, String)> =
-        crate::order::rollback_order(&selected(&plan, &only), |m| m.id())
-            .into_iter()
-            .map(|m| {
+    // Modules that left the config join by their default wave (#39).
+    let joined = join_left(plan_mods, &left);
+    let ordered = crate::order::rollback_order(&joined, |s| s.id());
+    // Per plan module: the script sent, local, the script as shown by
+    // --dry-run (secrets masked), and the rollback as the registry records it
+    // (an entry is deleted only if it was recorded for exactly that).
+    let rendered: BTreeMap<&str, (String, bool, String, String)> = ordered
+        .iter()
+        .filter_map(|s| match s {
+            RollbackStep::Plan(m) => {
                 let decl = m.declaration();
                 let script = decl.render_rollback();
                 let shown = decl.redact(&script);
                 let stored = registry::fingerprinted(&decl);
                 // The prelude (#49) only travels with the real run, never shown.
                 let sent = decl.rollback_prelude() + &script;
-                (m.id(), sent, decl.runs_locally, shown, stored)
-            })
-            .collect();
-
-    if args.dry_run {
-        if args.output == OutputFormat::Human {
-            println!("# dry-run: rollback would run the following per host:");
-            for (id, _, _, shown, _) in &scripts {
-                println!("\n# ===== module: {id} (rollback) =====");
-                print!("{shown}");
+                Some((m.id(), (sent, decl.runs_locally, shown, stored)))
             }
-        } else {
-            let docs: Vec<serde_json::Value> = scripts
-                .iter()
-                .map(
-                    |(id, _, _, shown, _)| json!({ "module": id, "status": "dry-run", "script": shown }),
-                )
-                .collect();
-            print_machine(args.output, &docs)?;
-        }
-        return Ok(0);
-    }
-
+            RollbackStep::Left(_) => None,
+        })
+        .collect();
+    let ids: Vec<&str> = ordered.iter().map(|s| s.id()).collect();
+    // The fan-out ships strings only: modules are not shared across threads.
+    let order_ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
     let hosts = args.host_filter.select(&cfg.hosts())?;
     let timeout = args.timeout.map(Duration::from_secs);
-    let ids: Vec<&str> = scripts.iter().map(|(id, ..)| *id).collect();
+
+    if args.dry_run {
+        return rollback_dry_run(&args, &ordered, &rendered, &hosts, timeout);
+    }
+
     let results = fanout(&hosts, args.parallel, |host| {
         // The registry entries as the run starts (#39); unreadable means
         // none is deleted.
@@ -2046,9 +2544,20 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
             }
             _ => Vec::new(),
         };
-        let modules = scripts
+        // What the host recorded, for the modules that left the config.
+        let listed = if left.is_empty() {
+            Ok(Vec::new())
+        } else {
+            read_listed(host, timeout)
+        };
+        let modules = order_ids
             .iter()
-            .map(|(id, script, local, _, stored)| {
+            .map(|id| {
+                let id = id.as_str();
+                let Some((script, local, _, stored)) = rendered.get(id) else {
+                    let (status, reason) = rollback_left(host, id, &listed, timeout);
+                    return (id.to_string(), status, reason);
+                };
                 let wrapped = registry::wrap_rollback(script);
                 let (status, reason) = match exec_script(host, &wrapped, *local, timeout) {
                     Ok(out) => {
@@ -2078,7 +2587,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     }
                     Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
                 };
-                (*id, status, reason)
+                (id.to_string(), status, reason)
             })
             .collect();
         HostRollback {
@@ -2128,6 +2637,84 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     }
 
     Ok(if failures == 0 { 0 } else { 1 })
+}
+
+/// `rollback --dry-run`: the plan's scripts, offline; a module that left the
+/// config needs its host, so dry-run connects for those only and says so.
+fn rollback_dry_run(
+    args: &RollbackArgs,
+    ordered: &[&RollbackStep],
+    rendered: &BTreeMap<&str, (String, bool, String, String)>,
+    hosts: &[&HostSpec],
+    timeout: Option<Duration>,
+) -> Result<i32> {
+    let mut docs: Vec<serde_json::Value> = Vec::new();
+    let human = args.output == OutputFormat::Human;
+    let any_left = ordered.iter().any(|s| matches!(s, RollbackStep::Left(_)));
+    if human {
+        println!("# dry-run: rollback would run the following per host:");
+        if any_left {
+            println!(
+                "# modules that left the config: connecting to show what their hosts recorded"
+            );
+        }
+    }
+    for step in ordered {
+        match step {
+            RollbackStep::Plan(m) => {
+                let shown = &rendered[m.id()].2;
+                if human {
+                    println!("\n# ===== module: {} (rollback) =====", m.id());
+                    print!("{shown}");
+                } else {
+                    docs.push(json!({ "module": m.id(), "status": "dry-run", "script": shown }));
+                }
+            }
+            RollbackStep::Left(id) => {
+                for host in hosts {
+                    let shown = if acknowledges(id) {
+                        format!(
+                            "# acknowledgement: no script runs; the record is cleared.\n\
+                             # Clean up by hand: {}\n",
+                            ack_text(id)
+                        )
+                    } else {
+                        match exec_script(host, &registry::render_show(id), false, timeout) {
+                            Ok(out) if registry::completed(out.success(), &out.stdout) => {
+                                registry::parse_show(&out.stdout).map_or_else(
+                                    || "# no stored rollback on this host\n".to_string(),
+                                    |(_, script)| script,
+                                )
+                            }
+                            Ok(out) => format!(
+                                "# could not read the host: {}\n",
+                                inert(&remote_error(&out), 200)
+                            ),
+                            Err(e) => format!(
+                                "# could not read the host: {}\n",
+                                inert(&e.to_string(), 200)
+                            ),
+                        }
+                    };
+                    if human {
+                        println!(
+                            "\n# ===== module: {id} (stored rollback on {}) =====",
+                            host.address
+                        );
+                        print!("{shown}");
+                    } else {
+                        docs.push(json!({
+                            "module": id, "host": host.address, "status": "dry-run", "script": shown,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    if !human {
+        print_machine(args.output, &docs)?;
+    }
+    Ok(0)
 }
 
 /// Whether a finished rollback of `id` may delete its registry entry (#39).
@@ -2657,35 +3244,192 @@ mod tests {
 
     #[test]
     fn left_config_text_names_the_origin_and_the_way_out() {
+        let t = " -c 'h.toml' --host 'h'";
         let mut e = listed("itsaplan");
         e.config = Some("h\u{1b}[2J.toml".into());
         e.version = None;
-        let l = &super::left_config(&[], &[e], " -c 'h.toml' --host 'h'")[0];
+        let l = &super::left_config(&[], &[e], t)[0];
         assert_eq!(
             l.origin,
             "applied 2026-11-30T10:00:00Z from h?[2J.toml, anvil ?"
         );
         assert_eq!(
             l.todo,
-            "to remove it: put its section back as it was applied, with every section it depends on or that selects its engine (such as `[podman]`); run `anvil rollback --only itsaplan -c 'h.toml' --host 'h'`; then delete them again unless another module needs them"
+            "will be removed by the next apply (it asks first; `--remove-apps` in CI); keeps its volumes (database, attachments, dumps) (its stored rollback is from anvil ?); or now: `anvil rollback --only itsaplan -c 'h.toml' --host 'h'`"
         );
+        assert!(l.has_script);
         assert_eq!(l.applied_at.as_deref(), Some("2026-11-30T10:00:00Z"));
-        let todo = |id: &str| super::left_config(&[], &[listed(id)], "")[0].todo.clone();
+        let todo = |e: crate::registry::Listed| super::left_config(&[], &[e], t)[0].todo.clone();
+        // Same version: no skew note.
+        assert!(!todo(listed("itsaplan")).contains("stored rollback is from"));
         assert_eq!(
-            todo("sshd"),
-            "left in place; to undo it: put its section back as it was applied, with every section it depends on or that selects its engine (such as `[podman]`); run `anvil rollback --only sshd`; then delete them again unless another module needs them"
+            todo(listed("sshd")),
+            "left in place; to undo it: `anvil rollback --only sshd -c 'h.toml' --host 'h'`"
         );
-        assert!(todo("hetzner").ends_with("detach it in the Hetzner console)"));
-        assert!(todo("packages").ends_with("clean up by hand: the packages it installed or purged"));
-        assert!(todo("lynis").ends_with(": the lynis package"));
-        assert!(todo("plugin::p").ends_with(": whatever the plugin's apply.sh changed"));
-        assert!(todo("retired").starts_with("recorded by anvil 0.1.0, which has a module"));
+        // Meta only: the manual way out, and apply cannot remove an app.
+        let meta_only = |id: &str| {
+            let mut e = listed(id);
+            e.has_script = false;
+            e
+        };
+        assert!(todo(meta_only("itsaplan")).starts_with(
+            "only meta is recorded, so apply cannot remove it; to remove it: put its section back as it was applied"
+        ));
+        assert!(todo(meta_only("sshd"))
+            .starts_with("left in place; only meta is recorded; to undo it: put"));
+        // Nothing to undo: clean up by hand, then acknowledge.
+        for (id, what) in [
+            (
+                "hetzner",
+                "the Hetzner cloud firewall it attached (detach it in the Hetzner console)",
+            ),
+            ("packages", "the packages it installed or purged"),
+            ("lynis", "the lynis package"),
+            ("plugin::p", "whatever the plugin's apply.sh changed"),
+            (
+                "netcup",
+                "the netcup firewall policy (check that it is detached)",
+            ),
+        ] {
+            assert_eq!(
+                todo(listed(id)),
+                format!(
+                    "anvil cannot undo this; clean up by hand: {what}, then acknowledge it: `anvil rollback --only {id}{t}`"
+                ),
+                "{id}"
+            );
+        }
+        assert!(todo(listed("retired")).starts_with("recorded by anvil 0.1.0, which has a module"));
+        assert!(todo(listed("retired")).ends_with(
+            "then acknowledge it: `anvil rollback --only retired -c 'h.toml' --host 'h'`"
+        ));
         assert_eq!(super::inert(&"x".repeat(80), 64).len(), 64);
         // Machine output keeps the id whole; only the display is cut.
         let long = format!("plugin::{}", "p".repeat(80));
         let l = &super::left_config(&[], &[listed(&long)], "")[0];
         assert_eq!((l.id.as_str(), l.module.len()), (long.as_str(), 64));
     }
+
+    #[test]
+    fn every_app_names_the_data_it_keeps() {
+        for (id, kept) in [
+            ("containers", "its named volumes and images"),
+            ("itsaplan", "its volumes (database, attachments, dumps)"),
+            ("forgejo", "/var/lib/forgejo and its image"),
+            ("greptimedb", "its data_dir"),
+            (
+                "caddy",
+                "its certificates, the caddy package and its ufw rules",
+            ),
+            ("vector", "the vector package"),
+            ("beszel", "the hub database"),
+            ("restic", "the repository and its snapshots; backups stop"),
+            ("github_runner", "the account home, sysbox and Docker"),
+            ("forgejo_runner", "its state directory"),
+            ("coding_agents", "the agent's home and data"),
+        ] {
+            assert_eq!(super::kept_data(id), kept, "{id}");
+        }
+        // Every app has its own line, so a new app must add one.
+        for id in crate::config::MODULE_IDS {
+            if crate::modules::class_of(id) == Some(crate::modules::Class::App) {
+                assert_ne!(super::kept_data(id), "its data", "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn modules_that_left_join_the_rollback_by_their_wave() {
+        let cfg: crate::config::Config =
+            toml::from_str("[host]\naddress = \"h\"\nuser = \"u\"\n[sshd]\n[docker]\n[updates]\n")
+                .unwrap();
+        let plan = crate::modules::Plan::build(&cfg).unwrap();
+        let ids = |left: &[&str]| -> Vec<String> {
+            let left: Vec<String> = left.iter().map(|s| s.to_string()).collect();
+            super::join_left(super::selected(&plan, &[]), &left)
+                .iter()
+                .map(|s| {
+                    let tag = if matches!(s, super::RollbackStep::Left(_)) {
+                        "+"
+                    } else {
+                        ""
+                    };
+                    format!("{tag}{}", s.id())
+                })
+                .collect()
+        };
+        assert_eq!(
+            ids(&["containers", "kernel", "apps_resources", "firewall"]),
+            [
+                "sshd",
+                "+kernel",
+                "+firewall",
+                "docker",
+                "+apps_resources",
+                "+containers",
+                "updates"
+            ]
+        );
+        // One wave: by id (caddy and ci_resources share containers' 57).
+        assert_eq!(
+            ids(&["containers", "caddy", "ci_resources"]),
+            [
+                "sshd",
+                "docker",
+                "+caddy",
+                "+ci_resources",
+                "+containers",
+                "updates"
+            ]
+        );
+        // The same key as a plan module: after it.
+        assert_eq!(ids(&["docker"]), ["sshd", "docker", "+docker", "updates"]);
+    }
+
+    #[test]
+    fn apply_removes_only_what_was_decided_and_only_apps() {
+        use super::{removal_decision as d, removal_pending as p, Removal::*};
+        let never = || -> Option<bool> { panic!("asked without need") };
+        assert_eq!(d(0, false, false, never), Nothing);
+        assert_eq!(d(2, true, true, never), Nothing, "--only never removes");
+        assert_eq!(d(2, false, true, never), Remove);
+        assert_eq!(d(2, false, false, || Some(true)), Remove);
+        assert_eq!(d(2, false, false, || Some(false)), Declined);
+        assert_eq!(d(2, false, false, || None), Undecided);
+        assert!(p(Undecided, 0, false));
+        assert!(!p(Declined, 0, false) && !p(Remove, 0, false) && !p(Nothing, 0, false));
+        assert!(
+            p(Remove, 1, false) && p(Declined, 1, false),
+            "meta-only app"
+        );
+        assert!(!p(Undecided, 1, true), "--only");
+        // Whatever the registry says, only an app with a stored script.
+        let entries: Vec<_> = [
+            "itsaplan", "sshd", "docker", "packages", "netcup", "retired", "../x",
+        ]
+        .iter()
+        .map(|i| listed(i))
+        .chain([{
+            let mut e = listed("forgejo");
+            e.has_script = false;
+            e
+        }])
+        .collect();
+        let left = Ok(super::left_config(&[], &entries, ""));
+        assert_eq!(super::removable(&left), ["itsaplan"]);
+        assert!(super::removable(&Err("x".into())).is_empty());
+        // Removal order: waves, then rollback order.
+        assert_eq!(
+            super::removal_order(&[
+                "vector".into(),
+                "containers".into(),
+                "itsaplan".into(),
+                "greptimedb".into()
+            ]),
+            ["vector", "itsaplan", "greptimedb", "containers"]
+        );
+    }
+
     #[test]
     fn only_a_rollback_that_undoes_the_module_clears_its_entry() {
         for id in ["sshd", "containers", "docker", "users"] {

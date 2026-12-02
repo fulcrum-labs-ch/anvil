@@ -143,12 +143,12 @@ anvil rollback -c harden.toml             # restore backups, delete created file
 anvil rollback -c harden.toml --only sshd # or just one module
 ```
 
-**Removing a section:** deleting `[module]` from the config does not undo it,
-and rollback only knows the modules still in the config. Run
-`anvil rollback --only <module>` first, then delete the section, and with it
-any section only that module needed. Otherwise its service keeps running and
-its files (including secrets) stay on the host; `apply`, `check`, `status` and
-`diff` list it as "no longer in the config", and the way back is in
+**Removing a section:** deleting `[module]` from the config does not undo it
+by itself. `apply`, `check`, `status` and `diff` list it as "no longer in the
+config". The next `apply` removes an app (it asks first; pass `--remove-apps`
+in CI, where `apply` otherwise exits `1` while a removal is pending); data is
+kept. Baseline modules stay until you run `anvil rollback --only <module>`,
+which works after the section is gone. Details:
 [02_concepts.md](02_concepts.md#removing-a-section-versus-going-back).
 `[packages]`, `[lynis]`, `[hetzner]` and plugins have no rollback: undo those by
 hand (packages, the Hetzner firewall in the console, what the plugin did).

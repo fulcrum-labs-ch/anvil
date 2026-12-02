@@ -12,4 +12,8 @@ services:
     ports:
       - "127.0.0.1:18080:80"
       - "0.0.0.0:18081:80"
+    volumes:
+      - data:/data
+volumes:
+  data:
 '''

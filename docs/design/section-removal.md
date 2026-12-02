@@ -1,8 +1,8 @@
 # Removing a config section (#39)
 
-Status: **accepted by the owner on 2026-12-02. Steps 1 (record) and 2
-(report) are implemented;** the implementation plan below is the order of
-work.
+Status: **accepted by the owner on 2026-12-02. Steps 1 (record), 2 (report)
+and 3 (remove) are implemented;** the implementation plan below is the order
+of work.
 
 Deleting a section from the config does not undo it: anvil acts only on the
 sections present, and `rollback` builds its module list from the same config.
@@ -586,9 +586,18 @@ One PR each; none starts before this document is accepted.
 4. **Follow-ups by module:** a stored rollback for `github_runner` that needs
    no token (#49).
 
-Until step 3 ships, the documented rule stays: run
-`anvil rollback --only <module>` first, then delete the section
-(`docs/03_operations.md`, `host-hygiene.md`).
+Step 3 as built, where the text above left a choice open:
+
+- The runner's ownership check requires the stored script to be owned by
+  the user running it, which is root on a host (the plugin trust check), so
+  the same check runs in tests as an ordinary user.
+- An app recorded with `meta` only counts as pending in `apply`'s exit code
+  even with `--remove-apps` or a "yes" at the terminal: no flag can remove
+  it, only its section put back.
+- `rollback --only` accepts any name shaped like a module id
+  (`^[A-Za-z0-9_:-]+$`) that is not in the plan; a name no host recorded
+  fails per host ("not in the config and not recorded on this host") rather
+  than as a usage error, since only the host knows what it holds.
 
 ## Decisions
 

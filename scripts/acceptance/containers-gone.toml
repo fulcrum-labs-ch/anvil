@@ -1,0 +1,6 @@
+# Acceptance fixture (--containers): containers.toml after its
+# [containers.compose.accept] section was deleted (#39): apply lists the
+# project as an app that left the config and removes it on --remove-apps.
+include = ["host.toml"]
+
+[docker]
