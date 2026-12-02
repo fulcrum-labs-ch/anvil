@@ -904,10 +904,13 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
     // reads it anyway, so this needs an ordinary user.
     let uid = Command::new("id").arg("-u").output().unwrap().stdout;
     if String::from_utf8_lossy(&uid).trim() != "0" {
-        set_mode(&format!("{state}/applied"), 0o000);
-        let (ok, out) = registry_run(&state, &render_list());
-        set_mode(&format!("{state}/applied"), 0o700);
-        assert!(!completed(ok, &out), "unreadable: {out}");
+        // Not readable, and readable but not searchable.
+        for mode in [0o000, 0o400] {
+            set_mode(&format!("{state}/applied"), mode);
+            let (ok, out) = registry_run(&state, &render_list());
+            set_mode(&format!("{state}/applied"), 0o700);
+            assert!(!completed(ok, &out), "mode {mode:o}: {out}");
+        }
     }
 
     // A registry path that is not a plain directory is no fresh host.

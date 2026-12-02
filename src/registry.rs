@@ -229,7 +229,8 @@ pub fn render_list() -> String {
          if [ -d \"$__d\" ]; then\n\
          \x20 # A glob that cannot read the directory expands to nothing:\n\
          \x20 # make sure it can, so a failed read is never an empty registry.\n\
-         \x20 ls -A -- \"$__d\" > /dev/null || {{ echo \"anvil: cannot read $__d\" >&2; exit 1; }}\n\
+         \x20 # Names readable but not searchable (mode 0400) would skip every entry.\n\
+         \x20 {{ [ -x \"$__d\" ] && ls -A -- \"$__d\" > /dev/null; }} || {{ echo \"anvil: cannot read $__d\" >&2; exit 1; }}\n\
          for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
          \x20 [ -d \"$__e\" ] || continue\n\
          \x20 __n=$(printf '%s' \"${{__e##*/}}\" | base64 -w0)\n\
