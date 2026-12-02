@@ -292,19 +292,35 @@ impl Declaration {
     /// `script` with every registered secret masked, for display: escaped
     /// twice (a generator printing escaped lines), once, then raw — each also
     /// inside a larger escaped string, so the surrounding quotes are not needed.
+    /// Every byte any form matches in `script` is hidden, and each hidden run
+    /// becomes one `<redacted>`: a secret that overlaps or contains another
+    /// never leaves part of either visible, whatever the order (#58).
     pub fn redact(&self, script: &str) -> String {
         let inner = |e: String| e[1..e.len() - 1].to_string();
-        let mut s = script.to_string();
+        let mut hide = vec![false; script.len()];
         for v in &self.secrets {
-            for form in [
+            for f in [
                 inner(shell_escape(&shell_escape(v))),
                 inner(shell_escape(v)),
                 v.clone(),
             ] {
-                s = s.replace(&form, "<redacted>");
+                // Every start, not `match_indices`: it skips overlapping matches.
+                for (i, _) in script.char_indices() {
+                    if script[i..].starts_with(f.as_str()) {
+                        hide[i..i + f.len()].fill(true);
+                    }
+                }
             }
         }
-        s
+        let mut out = String::new();
+        for (i, c) in script.char_indices() {
+            if !hide[i] {
+                out.push(c);
+            } else if i == 0 || !hide[i - 1] {
+                out.push_str("<redacted>");
+            }
+        }
+        out
     }
 
     /// See [`Declaration::rollback_not_stored`].
@@ -1117,6 +1133,28 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{v}|two"));
+    }
+
+    #[test]
+    fn redact_masks_a_longer_secret_whole_when_a_shorter_one_is_its_prefix() {
+        // #58: registered short-first, the short one must not eat the start
+        // of the long one and leave its rest visible.
+        let d = sample().secret("abcd").secret("abcd-5678");
+        assert_eq!(
+            d.redact("x abcd-5678 'abcd-5678' abcd y"),
+            "x <redacted> '<redacted>' <redacted> y"
+        );
+        // Overlapping in the text, in either registration order: no byte of
+        // either shows.
+        for d in [
+            sample().secret("abcdXY").secret("XYZW"),
+            sample().secret("XYZW").secret("abcdXY"),
+        ] {
+            assert_eq!(d.redact("1 abcdXYZW 2"), "1 <redacted> 2");
+        }
+        // Overlapping occurrences of one secret (#58 review).
+        let d = sample().secret("abcdabcd");
+        assert_eq!(d.redact("x abcdabcdabcd y"), "x <redacted> y");
     }
 
     #[test]
