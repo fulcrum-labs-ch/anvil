@@ -548,12 +548,15 @@ impl CaddyModule {
                     "if [ \"${__caddy_dns_gone:-0}\" = 1 ]; then systemctl daemon-reload; __caddy_restart=1; fi; "
                         .to_string()
                 })
-                + "systemctl enable caddy >/dev/null 2>&1 || true; \
-                     if ! systemctl is-active --quiet caddy || [ \"${__caddy_restart:-0}\" = 1 ]; \
+                // Once rollback removed our Caddyfile and restored none (#53),
+                // the packaged unit cannot start: stop it, like vector.
+                + &format!("if [ -f {CADDYFILE} ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
+                     if ! systemctl is-active --quiet caddy || [ \"${{__caddy_restart:-0}}\" = 1 ]; \
                      then systemctl restart caddy; \
                      elif ! declare -p __creates >/dev/null 2>&1 \
-                     || [ \"${#__creates[@]}\" -gt 0 ] || [ \"${#__reverts[@]}\" -gt 0 ]; \
-                     then systemctl reload caddy || systemctl restart caddy; fi"
+                     || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ]; \
+                     then systemctl reload caddy || systemctl restart caddy; fi; \
+                     else systemctl disable --now caddy >/dev/null 2>&1 || true; fi")
                 + &(if self.uses_tailscale_certs() {
                     Self::tailscaled_restart()
                 } else {
@@ -1476,6 +1479,23 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         for s in [decl.render_probe(), decl.render_apply(), rollback] {
             assert!(!s.contains("/var/lib/caddy"), "certificates are off-limits");
         }
+    }
+
+    #[test]
+    fn rollback_stops_caddy_once_no_caddyfile_is_left() {
+        // #53: without a Caddyfile the packaged unit cannot start; stop it
+        // like vector instead of failing the reload.
+        let rb = module(with_auth).declaration().render_rollback();
+        let gate = rb
+            .rfind(&format!(
+                "if [ -f {CADDYFILE} ]; then systemctl enable caddy"
+            ))
+            .expect("Caddyfile gate");
+        let restart = rb.rfind("then systemctl restart caddy").unwrap();
+        let stop = rb
+            .rfind("else systemctl disable --now caddy >/dev/null 2>&1 || true; fi")
+            .expect("stop branch");
+        assert!(gate < restart && restart < stop, "{rb}");
     }
 
     #[test]
