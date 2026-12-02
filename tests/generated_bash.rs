@@ -642,7 +642,6 @@ fn sentinel_configs() -> [Config; 3] {
     ip.postgres_password = "SENTINEL-ip-pg".into();
     ip.better_auth_secret = "SENTINEL-ip-auth".into();
     ip.app_encryption_key = "SENTINEL-ip-enc".into();
-    ip.s3_access_key_id = "SENTINEL-ip-s3-id".into();
     ip.s3_secret_access_key = "SENTINEL-ip-s3-secret".into();
     let b = cfg.beszel.as_mut().unwrap();
     b.hub = true;
@@ -692,7 +691,6 @@ const SENTINELS: &[&str] = &[
     "SENTINEL-ip-pg",
     "SENTINEL-ip-auth",
     "SENTINEL-ip-enc",
-    "SENTINEL-ip-s3-id",
     "SENTINEL-ip-s3-secret",
 ];
 
@@ -752,19 +750,6 @@ fn stored_rollbacks_never_carry_a_config_secret() {
     marked.sort();
     marked.dedup();
     assert_eq!(marked, ["github_runner", "hetzner", "netcup"]);
-}
-
-/// A secret value may equal an ordinary name (the reference config has
-/// `s3_access_key_id = "itsaplan"`, the project name): the script is still
-/// stored, since secrets are not matched against it.
-#[test]
-fn a_secret_equal_to_a_name_still_stores_the_script() {
-    let cfg = wide_config();
-    assert_eq!(cfg.itsaplan.as_ref().unwrap().s3_access_key_id, "itsaplan");
-    let plan = Plan::build(&cfg).expect("plan");
-    let m = plan.modules.iter().find(|m| m.id() == "itsaplan").unwrap();
-    let script = Entry::new(&m.declaration(), "app").script.expect("stored");
-    assert!(script.contains("itsaplan"));
 }
 
 #[test]

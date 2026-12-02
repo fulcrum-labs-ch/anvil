@@ -264,7 +264,9 @@ mod tests {
         let d = Declaration::new("demo")
             .rollback_script("docker compose -p 'itsaplan' down\n")
             .secret("itsaplan");
-        // Stored: the script itself, whatever its secrets.
+        // Stored, although a secret equals a name in it: the script itself,
+        // whatever its secrets.
+        assert_eq!(Entry::new(&d, "app").script, Some(stored_rollback(&d)));
         assert_eq!(fingerprinted(&d), stored_rollback(&d));
         assert_eq!(Entry::new(&d, "app").rollback, stored_rollback(&d));
         // Not stored: the secret never travels.

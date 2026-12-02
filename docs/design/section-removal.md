@@ -373,10 +373,10 @@ before or after the module leaves the config:
 
 | The module is | `rollback --only <module>` |
 |---|---|
-| in the plan (section or profile) | runs the script rendered from the config, as today |
+| in the plan (section or profile) | runs the script rendered from the config, as today. A finished rollback clears the entry, except a no-rollback module's or `netcup`'s, which stays for the acknowledgement once the module has left the plan |
 | not in the plan, stored script on the host | runs the stored script |
-| not in the plan, `meta` only (a marked rollback, a host applied by an older anvil) | runs nothing: the error says to put the section back first |
-| a no-rollback module, `netcup`, or an unknown id | runs nothing on the host. It prints what anvil cannot undo and what to clean up by hand (packages to remove, the Hetzner firewall to detach in the console, the netcup firewall policy to check, what the plugin's `apply.sh` did), then clears the entry. This is an acknowledgement, and the output says so |
+| not in the plan, `meta` only, and not `netcup` (a marked rollback, a host applied by an older anvil) | runs nothing: the error says to put the section back first |
+| not in the plan: a no-rollback module, `netcup`, or an unknown id | runs nothing on the host. It prints what anvil cannot undo and what to clean up by hand (packages to remove, the Hetzner firewall to detach in the console, the netcup firewall policy to check, what the plugin's `apply.sh` did), then clears the entry. This is an acknowledgement, and the output says so |
 
 `rollback` without `--only` still means the modules in the plan; a module
 that left the config is only ever rolled back by name.
