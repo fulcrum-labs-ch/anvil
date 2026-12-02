@@ -214,6 +214,104 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     s
 }
 
+/// Delete `id`'s entry if it still has `hash`, with no rollback to match:
+/// after its stored script ran ([`render_run`] checked that same hash) or as
+/// the acknowledgement of an entry anvil cannot undo.
+pub fn render_forget(id: &str, hash: &str) -> String {
+    let mut s = prologue("forget");
+    s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
+    s.push_str("if [ -d \"$__e\" ] && [ ! -L \"$__e\" ]; then\n");
+    s.push_str(LOCK);
+    s.push_str(ENTRY_HASH);
+    s.push_str(&format!(
+        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ]; then rm -rf -- \"$__e\"; fi\n\
+         fi\n\
+         printf '%s\\n' {done}\n",
+        hash = shell_escape(hash),
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
+/// Read-only: `script <sha256> <base64>` for `id`'s stored rollback, or
+/// `none` when the entry has no regular, non-symlinked `rollback.sh`.
+pub fn render_show(id: &str) -> String {
+    let mut s = prologue("show");
+    s.push_str(&format!(
+        "__f=\"$__d\"/{id}/rollback.sh\n\
+         if [ ! -L \"$__d\"/{id} ] && [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then\n\
+         \x20 printf 'script %s %s\\n' \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" \"$(base64 -w0 < \"$__f\")\"\n\
+         else\n\
+         \x20 echo none\n\
+         fi\n\
+         printf '%s\\n' {done}\n",
+        id = shell_escape(id),
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
+/// The stored script [`render_show`] printed: its hash and text, or `None`
+/// when the entry has none or the output is malformed.
+pub fn parse_show(stdout: &str) -> Option<(String, String)> {
+    use base64::Engine as _;
+    let line = stdout.lines().find(|l| l.starts_with("script "))?;
+    let mut f = line.split(' ').skip(1);
+    let (hash, body) = (f.next()?, f.next()?);
+    let ok = hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let text = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?;
+    ok.then(|| {
+        (
+            hash.to_string(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    })
+}
+
+/// The accounts in a stored rollback's [`GUARD_HEADER`] (its second line), or
+/// `None` when the header is missing: then the `users` guard refuses.
+pub fn guard_accounts(script: &str) -> Option<Vec<String>> {
+    let line = script.lines().nth(1)?.strip_prefix(GUARD_HEADER)?;
+    Some(line.split_whitespace().map(str::to_string).collect())
+}
+
+/// Run `id`'s stored rollback on the host, from a copy, only if it passes
+/// the plugin trust checks (a regular file, not a symlink, owned by the user
+/// running it, which is root on a host, not group- or world-writable) and
+/// still has `hash`, the one listed and checked before. Prints [`DONE`]
+/// after the script returned 0, as [`wrap_rollback`] does.
+pub fn render_run(id: &str, hash: &str) -> String {
+    let mut s = prologue("run");
+    s.push_str(&format!(
+        "__e=\"$__d\"/{id}\n\
+         __f=\"$__e/rollback.sh\"\n\
+         __refuse() {{ printf 'FAILED: stored rollback of %s refused: %s\\n' {id} \"$1\"; exit 1; }}\n\
+         [ ! -L \"$__d\" ] && [ ! -L \"$__e\" ] || __refuse 'its registry entry is a symlink'\n\
+         [ -f \"$__f\" ] && [ ! -L \"$__f\" ] || __refuse 'no regular rollback.sh'\n\
+         [ \"$(stat -c %u \"$__f\")\" = \"$(id -u)\" ] || __refuse 'not owned by root'\n\
+         [ $(( 8#$(stat -c %a \"$__f\") & 8#022 )) -eq 0 ] || __refuse 'group- or world-writable'\n\
+         __t=$(mktemp)\n\
+         trap 'rm -f \"$__t\"' EXIT\n\
+         cat \"$__f\" > \"$__t\"\n\
+         [ \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" = {hash} ] || __refuse 'it changed since it was listed'\n\
+         [ -z \"${{ANVIL_STATE_DIR:-}}\" ] || export ANVIL_STATE_DIR\n\
+         set +e\n\
+         bash \"$__t\" < /dev/null\n\
+         __rc=$?\n\
+         [ \"$__rc\" -ne 0 ] || printf '\\n%s\\n' {done}\n\
+         exit \"$__rc\"\n",
+        id = shell_escape(id),
+        hash = shell_escape(hash),
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
 /// Read-only: one `entry <name> <meta> <script>` line per entry directory,
 /// hidden ones included, name and `meta` base64-encoded (`-` when missing or
 /// empty) so no byte from the host can start a line of its own; `<script>`
@@ -463,6 +561,38 @@ mod tests {
             ]
         );
         assert!(render_list().ends_with("printf '%s\\n' 'anvil-registry: done'\n"));
+    }
+
+    #[test]
+    fn show_and_guard_header_parse_only_what_is_well_formed() {
+        use base64::Engine as _;
+        let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let h = "a".repeat(64);
+        let script = "#!/usr/bin/env bash\n# anvil-guard-accounts: alice ops\nset -e\n";
+        let out = format!("script {h} {}\n{DONE}\n", b(script));
+        assert_eq!(parse_show(&out), Some((h.clone(), script.to_string())));
+        assert_eq!(parse_show(&format!("none\n{DONE}\n")), None);
+        assert_eq!(
+            parse_show(&format!("script {} {}\n", "A".repeat(64), b(script))),
+            None
+        );
+        assert_eq!(parse_show(&format!("script {h} !!!\n")), None);
+        assert_eq!(
+            guard_accounts(script),
+            Some(vec!["alice".into(), "ops".into()])
+        );
+        assert_eq!(
+            guard_accounts("#!/x\n# anvil-guard-accounts: \n"),
+            Some(vec![])
+        );
+        assert_eq!(guard_accounts("#!/x\nset -e\n"), None, "missing header");
+        assert_eq!(guard_accounts("#!/x"), None);
+        // The header the record step writes is the one the guard reads.
+        let d = Declaration::new("users").guard_account("admin");
+        assert_eq!(
+            guard_accounts(&stored_rollback(&d)),
+            Some(vec!["admin".into()])
+        );
     }
 
     #[test]

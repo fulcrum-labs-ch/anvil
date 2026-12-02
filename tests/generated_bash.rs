@@ -9,7 +9,8 @@ use fulcrum_anvil::diff::read_files_script;
 use fulcrum_anvil::engine::MARK_CHANGED;
 use fulcrum_anvil::modules::{lynis, Plan};
 use fulcrum_anvil::registry::{
-    render_delete, render_hashes, render_list, render_record, wrap_rollback, Entry,
+    render_delete, render_forget, render_hashes, render_list, render_record, render_run,
+    render_show, wrap_rollback, Entry,
 };
 
 /// A config with EVERY implemented section enabled, built from the binary's
@@ -792,6 +793,9 @@ fn registry_and_wrapped_rollback_scripts_parse_under_bash_n() {
         render_hashes(&ids),
         render_hashes(&[]),
         render_list(),
+        render_forget("plugin::x", &"a".repeat(64)),
+        render_show("users"),
+        render_run("itsaplan", &"a".repeat(64)),
         render_delete("plugin::x", &"a".repeat(64), "#!/x\n'q'\n"),
     ];
     for m in &plan.modules {
