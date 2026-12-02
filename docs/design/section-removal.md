@@ -1,6 +1,7 @@
 # Removing a config section (#39)
 
-Status: **proposal for owner review. Nothing here is implemented.**
+Status: **accepted by the owner on 2026-12-02. Nothing here is implemented
+yet;** the implementation plan below is the order of work.
 
 Deleting a section from the config does not undo it: anvil acts only on the
 sections present, and `rollback` builds its module list from the same config.
@@ -31,7 +32,7 @@ The config is the truth, in two tiers:
 This revision follows the owner's feedback of 2026-12-02 on the first
 proposal (warn only, plus a separate `anvil remove` command): two commands
 next to each other were confusing, and the baseline should be treated
-differently from the apps. It is still a proposal; see open question 1.
+differently from the apps. The owner accepted it; see Decisions at the end.
 
 ## Research
 
@@ -129,7 +130,7 @@ and `host-hygiene.md`; rollback never removes packages.
 
 The same gap exists **inside** a section: a compose project, runner or account
 removed from a section that stays is no longer in the declaration and is left
-on the host the same way. Not solved here; see Open questions.
+on the host the same way. Not solved here; see Decisions.
 
 ### 4. Ordering and safety edges
 
@@ -211,8 +212,8 @@ propose removing every app of the first one.
 - Removal never happens without a terminal confirmation or an explicit flag
   (see below), so a wrong config in CI fails instead of deleting.
 
-Whether anvil should also enforce this with a config identity is open
-question 2.
+It is a stated rule, not enforced: there is no config identity on the host
+(see Decisions).
 
 "One config" means one owner per host, as with Terraform's one configuration
 per state. A config may cover many hosts and may be split with `include` and
@@ -263,7 +264,7 @@ probes are not recorded.
 - **One script, the latest config.** The entry covers the config of the last
   apply that reached the module, finished or not. Items that an earlier
   config had and this one dropped (a renamed compose project) are not in it.
-  That is the gap inside a section (open question 8), and it is the same
+  That is the gap inside a section (out of scope, see Decisions), and it is the same
   whether the apply that dropped them completed or was interrupted. Keeping
   and replaying older scripts was considered and rejected for this design:
   two scripts over the same path can undo each other's restore.
@@ -402,11 +403,9 @@ anything that does not match is reported as an unreadable entry, with control
 characters stripped.
 
 Hosts applied before this exists have no registry. The first apply with the
-new anvil records what is in the plan. For sections removed earlier, the
-manifests give a best-effort report: a module with a `runs/<module>.*`
-manifest whose `Created` paths still exist (or whose `Modified` paths still
-have a `.anvil.bak`) is listed as "possibly left behind"; it is never removed
-automatically.
+new anvil records what is in the plan. Sections removed before that are not
+detected: the old manifests cannot say whether a module is still applied, and
+the owner decided against a best-effort report from them.
 
 ### What removal does
 
@@ -517,43 +516,38 @@ One PR each; none starts before this document is accepted.
    acknowledgement for no-rollback entries; then removal of apps by `apply`
    with confirmation and `--remove-apps`. Runner trust checks. Acceptance
    step.
-4. **Legacy report** from manifests for sections removed before step 1 (drop
-   if the owner does not want it).
-5. **Follow-ups by module:** a stored rollback for `github_runner` that needs
-   no token; whatever the open questions decide.
+4. **Follow-ups by module:** a stored rollback for `github_runner` that needs
+   no token (#49).
 
 Until step 3 ships, the documented rule stays: run
 `anvil rollback --only <module>` first, then delete the section
 (`docs/03_operations.md`, `host-hygiene.md`).
 
-## Open questions for the owner
+## Decisions
 
-1. **Confirm the model**: apps are removed by `apply` after confirmation, the
-   baseline never is by `apply`, there is no `remove` command, and
-   `rollback --only <module>` works for a module that left the config.
-2. **One config per host.** Owner's leaning (2026-12-02): yes, as a stated
-   precondition. To confirm: stated only (the origin shown in the list, no
-   removal in CI without the flag), or also enforced with a config identity
-   in `meta` that must match before any removal? Enforcing needs a stable
-   identity, which means a new config field.
-3. **CI flag.** `--remove-apps` (recommended: it says what it does and cannot
-   be mistaken for a general "yes"), or `--yes`?
-4. **CI without the flag** exits non-zero while a removal is pending
-   (recommended). Or warn only?
-5. **Class of each module.** Confirm the table, in particular: `tls`,
-   `fail2ban` and `crowdsec` as baseline; `caddy`, `restic` and
-   `coding_agents` as apps; `docker`/`podman` never removed.
-6. **Package services.** Rollback keeps packages. Most apps stop their own
-   service on rollback (vector runs `systemctl disable --now vector`), but
-   `caddy` keeps the packaged service running without anvil's Caddyfile.
-   Should removal stop and disable it? That is a change to caddy's rollback,
-   not to this design.
-7. **Data.** Keep-only in v1 (recommended), or a way to delete volumes and
-   data directories through anvil?
-8. **Inside a section.** Compose projects, runners and accounts removed from
-   a section that stays are left behind the same way, also when the apply
-   that dropped them was interrupted. Separate issue (recommended): the
-   module-level registry cannot solve it, and replaying older module scripts
-   is not safe.
-9. **Legacy hosts.** Is the best-effort report from old manifests wanted, or
-   is "the first apply with the new version starts the record" enough?
+Taken by the owner on 2026-12-02.
+
+| Question | Decision |
+|---|---|
+| Model | `apply` removes apps after confirmation. The baseline is never removed by `apply`. No `remove` command. `rollback --only <module>` works for a module that left the config. |
+| One config per host | A stated rule, not enforced with a config identity. |
+| CI | `--remove-apps` removes without asking. Without it and without a terminal, `apply` exits non-zero while a removal is pending. |
+| Module classes | As in the table under Module classes. |
+| Data | Always kept in v1; no way to delete it through anvil. |
+| Hosts hardened before this ships | No detection from old manifests. The record starts at the first apply with the new version. |
+| Stored scripts with config names | Accepted, root-only under `/var/lib/anvil/applied`. |
+
+Out of scope here, each tracked as its own issue:
+
+- **Items inside a section** (#51). A compose project, runner or account removed
+  from a section that stays is left behind the same way, also when the apply
+  that dropped it was interrupted. The module-level registry cannot solve it,
+  and replaying older module scripts is not safe. It is the next design.
+- **A plan view** (#52). `apply` showing add, change, remove and keep for every
+  module before it acts. The list in this design is its first part.
+- **Caddy's packaged service** (#53) keeps running after rollback or removal
+  without anvil's Caddyfile. Most apps stop their own service (vector runs
+  `systemctl disable --now vector`); whether caddy should is a change to
+  caddy's rollback.
+- **A record for cloud resources** that do not live on the host (`hetzner`,
+  `netcup`; #54).
