@@ -12,19 +12,25 @@ it is still there and how to remove it.
 
 ## Recommendation in short
 
-1. **Record** at apply time, on the host, which modules are applied and each
-   one's rendered rollback script (`/var/lib/anvil/applied/<module>/`).
-2. **Detect** in every command that already connects (`apply`, `check`,
-   `status`, `diff`): a module recorded on the host but absent from the config
-   is reported as *orphaned*, with the exact command to remove it.
-3. **Remove only on request**: a new `anvil remove <module>` takes a module
-   off the host, whether its section is still in the config or not. For a
-   deleted section it runs the stored script. No automatic teardown.
-4. **Protected modules** (access to the host) are detected and reported, but
-   never removed from stored state: put the section back, roll back, delete.
+The config is the truth, in two tiers:
 
-This is the dpkg/Helm model (the uninstall recipe is stored on the target at
-install time), with warn-only as the default behaviour.
+1. **Baseline modules stay.** Access and hardening (sshd, firewall, users,
+   kernel, pam, …) are never removed because a section is missing. A missing
+   one is reported as still enforced. Undoing one stays an explicit
+   `anvil rollback --only <module>` with its section present, as today.
+2. **App modules follow the config.** Delete the section of an app (itsaplan,
+   forgejo, vector, a compose project set, …) and the next `anvil apply`
+   lists it, asks for confirmation, and removes it. Data is kept.
+3. To make that possible, `apply` **records** on the host which modules are
+   applied and each one's rendered rollback script
+   (`/var/lib/anvil/applied/<module>/`).
+4. No new command. `rollback` keeps its meaning: undo anvil's changes for the
+   modules in the config.
+
+This revision follows the owner's feedback of 2026-12-02 on the first
+proposal (warn only, plus a separate `anvil remove` command): two commands
+next to each other were confusing, and the baseline should be treated
+differently from the apps. It is still a proposal; see open question 1.
 
 ## Research
 
@@ -121,26 +127,26 @@ on the host the same way. Not solved here; see Open questions.
 ### 4. Ordering and safety edges
 
 - `rollback_order` is reverse apply order with `sshd`/`ssh_crypto` moved
-  before `firewall`. It takes ids, so orphans can be merged in by their
-  default wave (`order::default_order`); their `order`/`before` overrides are
-  gone with the section.
-- The safety edges all concern modules on the protected list below. If those
-  are never removed from stored state, an orphan removal cannot reach
+  before `firewall`. It takes ids, so modules that left the config can be
+  ordered by their default wave (`order::default_order`); their
+  `order`/`before` overrides are gone with the section.
+- The safety edges all concern baseline modules (see Module classes). If
+  those are never removed from stored state, a removal cannot reach
   firewall-after-sshd, the `ReloadGuard` of sshd, or the `users` refusal.
 - A stored script still carries its own `ReloadGuard` re-run (validate, then
   reload), so a removed app's reload behaves as in a normal rollback.
 - `updates` and reboots: rollback never reboots; nothing to add.
-- Dependencies between orphans follow the default waves (apps before
+- Dependencies between removed modules follow the default waves (apps before
   `containers` before `docker`), which is today's rollback order.
-- An orphan that a configured module still uses (e.g. `docker` removed while
-  `[containers]` stays) is the one new case: v1 keeps `docker`/`podman`
-  report-only (see classes).
+- A module that left the config but that a configured module still uses
+  (e.g. `docker` while `[containers]` stays) is the one new case: the engine
+  class is never removed.
 
 ### 5. Prior art
 
 | Tool | Model | Lesson for anvil |
 |---|---|---|
-| Terraform | State file lists every resource with its attributes; a resource missing from config is planned for destroy | Removal needs a record of what was applied. Full attributes pull secrets into the state. `prevent_destroy` is the protected list. |
+| Terraform | State file lists every resource with its attributes; a resource missing from config is planned for destroy | Removal needs a record of what was applied. Full attributes pull secrets into the state. `prevent_destroy` is the baseline rule. |
 | NixOS | The whole system is a generation built from config; a removed service is simply not in the next one. Data in `/var/lib` stays | Automatic teardown is safe when the tool owns the whole system. anvil owns fragments of hosts it did not build. Keeping data is the shared default. |
 | Ansible | No state. Removing a task changes nothing; removal is a `state: absent` task | Exactly today's behaviour and its known trap. Explicit tombstones need the operator to keep config for things they removed. |
 | dpkg | `prerm`/`postrm` scripts are stored on the system at install; `remove` keeps config and data, `purge` does not | Store the uninstall recipe on the target. Two levels of removal. |
@@ -151,6 +157,34 @@ A stateless, config-driven CLI that already keeps records under
 `/var/lib/anvil` fits the dpkg/Helm model: no state file on the operator's
 machine, nothing to lose or share between operators, and every host answers
 for itself.
+
+### 6. What is enabled without a section in the file
+
+Checked with `apply --dry-run` on a config that holds only `[host]`:
+
+| Config | Modules in the plan |
+|---|---|
+| no `profile`, no sections | none ("execution order is empty; nothing to do") |
+| `profile = "minimal"` | sshd, firewall, updates |
+| `profile = "ci-runner"` | packages, sshd, firewall, updates |
+| `profile = "web-server"` | sshd, fail2ban, firewall, tls, updates |
+| `profile = "cis-level1"` | sshd, ssh_crypto, kernel, kernel_modules, pam, process, suid, filesystem, auditd, fail2ban, firewall, updates |
+
+So there is no built-in baseline: without a profile, an absent section is a
+disabled module. With a profile, the baseline comes from the profile and the
+file needs no `[sshd]` or `[firewall]` at all. Three consequences:
+
+- A profile-provided module cannot be removed by deleting its section from
+  the file: the profile still supplies it. It leaves the plan only when the
+  profile changes or is dropped.
+- A profile change can drop many modules at once (`cis-level1` to `minimal`
+  drops nine). All of them are hardening modules.
+- One more module appears without a section: `docker` runs logs-only when
+  another module installs Docker.
+
+Detection therefore compares the host with the **resolved plan**, never with
+the sections in the file. And every module a built-in profile enables is a
+baseline module below, so a profile change can never remove anything.
 
 ## Design
 
@@ -177,7 +211,7 @@ probes are not recorded.
 - **One script, the latest config.** The entry covers the config of the last
   apply that reached the module, finished or not. Items that an earlier
   config had and this one dropped (a renamed compose project) are not in it.
-  That is the gap inside a section (open question 8), and it is the same
+  That is the gap inside a section (open question 7), and it is the same
   whether the apply that dropped them completed or was interrupted. Keeping
   and replaying older scripts was considered and rejected for this design:
   two scripts over the same path can undo each other's restore.
@@ -187,13 +221,12 @@ probes are not recorded.
 - Probes never write, so `check`, `status` and `diff` stay strictly
   read-only.
 - Refreshed on every apply.
-- `anvil rollback` or `anvil remove` of a configured module deletes its
-  entry on success; the next apply writes it again if the section is still
-  there. `anvil remove` of an orphan deletes its entry on success.
+- A successful rollback or removal of a module deletes its entry; the next
+  apply writes it again if the module is still in the plan.
 - **Secrets are never stored.** The config and the apply script are never
   written. `rollback.sh` is stored only if no secret registered on the
   declaration occurs in it; otherwise only `meta` is written and the module
-  is report-only on that host. A gate test renders every rollback script from
+  is reported, not removed, on that host. A gate test renders every rollback script from
   a config with sentinel secrets and pins the list of modules that embed one
   (today: `github_runner` with `remove_token`).
 - **Local modules** (`hetzner`, `netcup`): `meta` only. A script stored on a
@@ -202,90 +235,77 @@ probes are not recorded.
   project names). It sits in a root-only directory next to the files that
   already contain them.
 
-### Detection
+### Module classes
 
-One read-only listing of `/var/lib/anvil/applied` per host, added to the
-probes of `apply`, `check`, `status` and `diff`. Orphans are recorded ids that
-are not in the resolved plan (so `--only` never creates orphans, and the
-implicit logs-only `docker` module is not one).
+Every registered module is assigned one class in code; a test pins that none
+is missing, so a new module must choose. A second test pins that every module
+enabled by a built-in profile is in a baseline class.
 
-`validate` is offline and cannot know what a host holds. It stays unchanged.
+| Class | Modules | When it is on the host but not in the plan |
+|---|---|---|
+| **Baseline: access** | users, sshd, ssh_crypto, pam, firewall, tailscale, headscale, hetzner, netcup | Reported as still enforced. Never removed by `apply`, with no flag to override. |
+| **Baseline: hardening** | kernel, kernel_modules, process, dns, suid, filesystem, auditd, fail2ban, crowdsec, updates, packages, lynis, tls | Same. |
+| **Engine**: shared by other modules | docker, podman, apps_resources, ci_resources | Same: other modules may still depend on it. |
+| **Apps**: services with data | containers, itsaplan, forgejo, greptimedb, caddy, vector, beszel, restic, github_runner, forgejo_runner, coding_agents | Removed by `apply` after confirmation. Data kept. |
+| **Plugins** | `plugin::<name>` | Reported as "clean up by hand": plugins have no rollback. |
+
+Undoing a baseline or engine module is unchanged from today: with its section
+(or profile) in place, `anvil rollback --only <module>`, then take it out of
+the config. The report says so.
+
+`tls` sits in the baseline because the `web-server` profile enables it;
+`restic` is an app, and its removal line says that backups stop.
+
+### What `apply` does with a module that left the config
+
+`apply` reads `/var/lib/anvil/applied` in the probe phase (one read-only
+listing per host). A recorded id that is not in the resolved plan has left the
+config.
 
 ```text
 == host 203.0.113.7 ==
-  sshd           ok
-  caddy          ok
-  itsaplan       orphaned
+no longer in the config:
+  itsaplan   app, applied 2026-11-30   will be removed (keeps its data volumes)
+  sshd       baseline                  stays enforced; to undo: put [sshd] back,
+                                       anvil rollback --only sshd, then delete it
 
-warning: 1 module is still on 203.0.113.7 but no longer in the config:
-  itsaplan   applied 2026-11-30 by anvil 0.1.0; service running, .env on disk
-             remove it:  anvil remove itsaplan -c harden.toml --host 203.0.113.7
-             (keeps its data volumes)
+Remove itsaplan from 203.0.113.7? [y/N]
 ```
 
-For a protected or report-only module the last lines read instead:
+| Situation | What happens |
+|---|---|
+| Terminal, operator answers yes | The app is removed, then the normal apply runs |
+| Terminal, operator answers no | Nothing is removed; the normal apply runs; exit code unchanged |
+| No terminal (CI), `--yes` given | Removed without asking |
+| No terminal, no `--yes` | Nothing is removed; warning on stderr; the normal apply runs |
+| `--only` given | No removal in that run: `--only` narrows, it never removes |
+| `--dry-run` | Offline, so it cannot know; it says that removals are decided on the host |
+| Stored script missing (secret in it, older host) | Reported; removal needs the section back and `rollback --only` |
+| Removal fails | Reported as `failed`; the entry stays; `updates` is skipped as after any failure |
 
-```text
-  sshd       applied 2026-11-30; still enforced on the host
-             to undo it: put [sshd] back, run `anvil rollback --only sshd`, then delete it
-```
-
-A module without any rollback (plugins, `hetzner`) gets neither text. Putting
-the section back would undo nothing, so the output says that anvil cannot
-remove it and that it must be cleaned up by hand:
-
-```text
-  plugin::pg-tune   applied 2026-11-30; anvil has no rollback for plugins
-                    undo what its apply.sh did by hand
-```
-
-- JSON/NDJSON: an `orphaned` array per host (`module`, `applied_at`,
-  `removable`, `command`). No change to existing fields.
-- Exit codes follow the existing drift rule: `check` exits 1, `status` exits
-  0, `diff` lists them. `apply` warns on stderr and keeps its exit code
-  (open question 2).
+- `check`, `status` and `diff` print the same list, with "will be removed by
+  the next apply" for apps. `check` exits 1 (it is drift), `status` exits 0.
+  JSON/NDJSON: a `left_config` array per host (`module`, `class`,
+  `applied_at`, `action`).
+- `validate` is offline and cannot know what a host holds. Unchanged.
+- The confirmation is the guard against accidents: a commented-out section, a
+  typo'd section name or a broken `include` shows up as a removal the
+  operator did not expect, before anything happens. In CI the guard is the
+  explicit `--yes`.
 - Ids read from the host are untrusted input: accepted only if they are a
   registered module id or a valid `plugin::<name>`, and printed with control
   characters stripped.
 
 Hosts applied before this exists have no registry. The first apply with the
-new anvil records what is in the config. For sections removed earlier, the
-manifests give a best-effort list: a module with a `runs/<module>.*` manifest
-whose `Created` paths still exist (or whose `Modified` paths still have a
-`.anvil.bak`) is reported as "possibly left behind, no stored rollback".
+new anvil records what is in the plan. For sections removed earlier, the
+manifests give a best-effort report: a module with a `runs/<module>.*`
+manifest whose `Created` paths still exist (or whose `Modified` paths still
+have a `.anvil.bak`) is listed as "possibly left behind"; it is never removed
+automatically.
 
-### Behaviour options
+### What removal does
 
-| Option | For | Against |
-|---|---|---|
-| (a) Warn only, with the exact command | No new way to break a host. Meets the goal ("clearly told"). | The command must work without the section, or the warning sends the operator in a circle (restore, roll back, delete). |
-| (b1) `rollback --only <orphan>` from stored state | No new verb; the command already documented for this. | "rollback" reads as "back to the previous version". anvil's rollback never does that: it always returns to before anvil. Stretching the word further keeps the two journeys confused. |
-| (b2) New `anvil remove <module>` | Says what it does. Separates "I want it gone" from "undo a bad change" (which is: fix the config, apply again). Room for `--purge-data` later. | A second command over what `rollback --only` does; must share one code path. |
-| (b3) `apply --prune` | One command converges both ways. | Lands in CI scripts and becomes (c). Teardown and apply in one run complicates ordering and failure handling. |
-| (c) Automatic teardown in `apply` | Config is the whole truth. | A commented-out section, a broken `include`, a profile switch or a typo'd section name tears down a service unattended. Violates "no data or access loss without an explicit flag". |
-
-**Recommended: (a) + (b2)** (owner's direction, 2026-12-02: the name
-`rollback` is the source of confusion). Detection warns everywhere; removal
-is `anvil remove <module>[,<module>]`:
-
-- With the section present it renders the rollback script from the config,
-  exactly as `rollback --only <module>` does today. With the section gone it
-  runs the stored script. One code path: the same selection, order, guards
-  and output as `rollback`.
-- A module must always be named; there is no "remove everything".
-- `rollback` stays as it is and keeps its meaning (the modules in the
-  config, back to before anvil). It never touches orphans; asked for one, its
-  error names `anvil remove`.
-- The docs state the two journeys: *gone* is `remove`; *last good value* is
-  the previous config plus `apply`, since anvil keeps no history of applied
-  values.
-
-(b3) and (c) are not proposed.
-
-### What "remove" means
-
-`anvil remove` does to a module what `rollback --only` does to it today,
-unchanged, whether the script is rendered from the config or stored:
+Removal of an app is today's rollback of that module, unchanged:
 
 | Kind of state | On removal |
 |---|---|
@@ -295,96 +315,80 @@ unchanged, whether the script is rendered from the config or stored:
 | Data: volumes, databases, repositories, homes | **kept**; the output names them and the command to delete them by hand |
 | Packages, and services that belong to a package | kept (the existing rollback rule) |
 | ufw rules | kept (anvil never deletes rules) |
-| Credentials inside kept data (tailnet node key, hub database) | kept with the data |
+| Credentials inside kept data (hub database) | kept with the data |
 
-No `--purge-data` in v1. The issue's "stop/disable services" is met for
-services anvil wrote a unit for; package services (fail2ban, crowdsec, vector,
-caddy) fall back to package defaults as they do in rollback today (open
-question 4).
-
-### Module classes
-
-Every registered module is assigned one class in code; a test pins that none
-is missing, so a new module must choose.
-
-| Class | Modules | Orphan handling |
-|---|---|---|
-| **Protected**: access to the host or the fleet | users, sshd, ssh_crypto, pam, firewall, tailscale, headscale, hetzner, netcup | Report only. Never removed from stored state, with no flag to override. |
-| **Engine**: shared by other modules | docker, podman | Report only in v1. |
-| **Hardening**: drop-ins and settings | kernel, kernel_modules, process, dns, suid, filesystem, auditd, fail2ban, crowdsec, updates, apps_resources, ci_resources, tls, packages, lynis | Removable; the warning says hardening is weakened. Enabled in a later step. |
-| **Apps**: services with data | containers, itsaplan, forgejo, greptimedb, caddy, vector, beszel, restic, github_runner, forgejo_runner, coding_agents | Removable from stored state; data kept. First step. |
-| **Plugins** | `plugin::<name>` | Report only, as "clean up by hand": plugins have no rollback, so restoring the section would not help. |
-
-The protected list extends the issue's (sshd, ssh_crypto, firewall, users,
-pam) by tailscale, headscale and the two cloud firewalls, for the reasons in
-the inventory. `restic` is removable but its warning says that backups stop.
+There is no way to delete data through anvil in v1.
 
 ### Running a stored script
 
-- `remove a,b` accepts an id that is not in the config when the
-  class allows it and the host has a stored script. Without one, the error
-  names the way out (restore the section).
 - A fixed runner on the host executes the file after checking it is a regular
   file, root-owned, not group- or world-writable and not a symlink (the
   plugin trust checks). The script is never sent to or run on the operator's
   machine.
-- `--dry-run` for an orphan must connect to show the stored script. It says
-  so, and stays offline for configured modules.
-- Order: orphans join the selection at their default wave, then
-  `rollback_order` applies as today.
+- Order: removals run first, before the apply loop, in reverse default wave
+  (`order::default_order`), which is today's rollback order for apps. Only
+  apps are removed, so no removal can reach firewall-after-sshd, the sshd
+  `ReloadGuard` or the `users` refusal.
 - Version skew: the script is the one rendered by the anvil that last applied
   the module. A later rollback fix does not reach it; `meta` records the
   version so the output can say which one wrote it.
+
+### Options considered
+
+| Option | For | Against |
+|---|---|---|
+| A. Warn only; separate `anvil remove` | No new way to break a host | A second command that does what `rollback --only` does; the operator must learn which is which. The owner found it confusing. |
+| B. `rollback --only <module>` works without the section | No new verb | "rollback" reads as "back to the previous version", which anvil never does |
+| C. `apply --prune` | Explicit | A flag that changes what the config means; ends up in CI and becomes automatic |
+| **D. `apply` removes apps after confirmation; baseline stays (recommended)** | The config is the truth for what runs. One command. The baseline cannot be lost by an edit or a profile change | `apply` gains its first prompt. A CI job with `--yes` removes a service if its section disappears by mistake |
+| E. `apply` removes everything that left the config | Fully declarative | A deleted `[sshd]`, a profile switch or a broken include un-hardens or locks out a host unattended |
 
 ## Tests
 
 - **Engine/unit:** the record step's content and modes; in the apply script
   it precedes the first command and a failed write stops the script; the
   script is replaced by rename and an interrupted write leaves the old one
-  intact; entry removed after rollback or remove; secret-bearing and local declarations store `meta` only.
+  intact; entry removed after rollback or removal; secret-bearing and local
+  declarations store `meta` only.
 - **Generated-bash gate** (`tests/generated_bash.rs`): record script and
   stored-script runner parse under `bash -n` for the wide config; the
   sentinel-secret test above.
-- **CLI** (`tests/cli.rs`): pure "plan ids + registry listing → orphans"
-  function and its human/JSON rendering; `remove <id not in config>`
-  error text for unknown, protected and no-stored-script cases.
-- **Adversarial** (`order.rs` and CLI): a protected id is refused whatever
-  the flags, `--only` mix or registry content; a registry entry for a
-  configured module never replaces the rendered script; hostile ids from the
-  host (`../x`, `sshd;…`, control characters) are rejected; a mixed selection
-  keeps sshd-before-firewall; every module has a class.
-- **Mutation:** `cargo mutants --in-diff` on the class table and the orphan
-  set logic.
+- **CLI** (`tests/cli.rs`): the pure "resolved plan + registry listing →
+  left-config list" function and its human/JSON rendering; the decision table
+  above (terminal yes/no, `--yes`, no terminal, `--only`, `--dry-run`) as a
+  pure function of its inputs.
+- **Adversarial** (`order.rs` and CLI): a baseline or engine id is never
+  selected for removal whatever the flags or registry content; a profile
+  switch from `cis-level1` to `minimal` removes nothing; hostile ids from the
+  host (`../x`, `sshd;…`, control characters) are rejected; a registry entry
+  for a module in the plan never replaces the rendered script; every module
+  has a class; every profile-enabled module is baseline.
+- **Mutation:** `cargo mutants --in-diff` on the class table, the left-config
+  set and the removal decision.
 - **Acceptance** (`scripts/acceptance.sh`, disposable host, new step): apply
-  with a small `[containers]` project, delete the section, `apply` reports
-  the orphan, `anvil remove containers` removes unit and `.env`, the named
-  volume is still there, the registry entry is gone, a second `apply` is
-  quiet. Then the same for `[sshd]`: reported, removal refused.
+  with a small `[containers]` project, delete the section, `apply --yes`
+  removes unit and `.env`, the named volume is still there, the registry
+  entry is gone, a second `apply` is quiet. Then delete `[sshd]`: reported as
+  still enforced, drop-in still in place.
 
 ## Implementation plan
 
 One PR each; none starts before this document is accepted.
 
-1. **Record.** Registry written by `apply` (before the first change),
-   cleared by `rollback` (and later `remove`); class
-   table with its "every module has a class" test; secret and local rules. No
+1. **Record.** Registry written by `apply` (before the first change), cleared
+   by `rollback`; class table with its two tests; secret and local rules. No
    visible change.
-2. **Detect.** Registry read in `apply`/`check`/`status`/`diff`; orphan
-   output, JSON field, exit codes as decided. Docs: commands, concepts.
-   Every orphan with a rollback gets the report-only text (put the section
-   back, roll back, delete), one without gets the clean-up-by-hand text, and
-   all carry `removable: false`: the output never names a command the
-   shipped version cannot run.
-3. **Remove, apps class.** `anvil remove <module>` for configured modules
-   and, from stored state, for orphans of this class;
-   runner trust checks, ordering, dry-run. The apps class switches to the
-   direct command in the same PR. Acceptance step.
-4. **Remove, hardening class.** Enable the class, and its direct command,
-   after an audit of each module's rollback on a disposable host.
-5. **Legacy detection** from manifests for sections removed before step 1
-   (drop if the owner does not want it).
-6. **Follow-ups by module:** token-less stored rollback for `github_runner`;
-   whatever the open questions decide.
+2. **Report.** Registry read in `apply`/`check`/`status`/`diff`; the
+   left-config list, JSON field, exit codes. Nothing is removed yet, so every
+   line carries the manual way out (put the section back, roll back, delete).
+   Docs: commands, concepts, and the two journeys ("gone" versus "last good
+   value").
+3. **Remove apps.** Confirmation, `--yes`, removal from the stored script
+   before the apply loop, runner trust checks. Acceptance step.
+4. **Legacy report** from manifests for sections removed before step 1 (drop
+   if the owner does not want it).
+5. **Follow-ups by module:** a stored rollback for `github_runner` that needs
+   no token; whatever the open questions decide.
 
 Until step 3 ships, the documented rule stays: run
 `anvil rollback --only <module>` first, then delete the section
@@ -392,28 +396,25 @@ Until step 3 ships, the documented rule stays: run
 
 ## Open questions for the owner
 
-1. **Verb.** Leaning `anvil remove <module>` (owner, 2026-12-02). To
-   confirm: the name, and that `rollback` stays unchanged beside it rather
-   than being deprecated for single modules.
-2. **`apply` exit code** when orphans exist: unchanged with a warning
-   (recommended), or non-zero so CI fails until the operator decides?
-3. **Protected list.** Confirm the additions (tailscale, headscale, hetzner,
-   netcup) and that there is no override flag in v1. Should `docker`/`podman`
-   stay report-only?
+1. **Confirm the model**: apps are removed by `apply` after confirmation, the
+   baseline never is, and there is no `remove` command.
+2. **CI flag.** `--yes` (recommended), or a narrower name such as
+   `--remove-apps`?
+3. **Class of each module.** Confirm the table, in particular: `tls`,
+   `fail2ban` and `crowdsec` as baseline; `caddy`, `restic` and
+   `coding_agents` as apps; `docker`/`podman` never removed.
 4. **Package services.** Should removal also stop and disable a service whose
-   package anvil installed (fail2ban, crowdsec, vector, caddy)? That needs an
-   "installed by anvil" marker per package at apply time and goes beyond
-   today's rollback rule.
-5. **Data.** Keep-only in v1 (recommended), or a `--purge-data` flag for
-   volumes and data directories?
-6. **Hardening class.** Removable from stored state at all, or report-only
-   like the protected modules?
-7. **Legacy hosts.** Is best-effort detection from old manifests wanted, or
+   package anvil installed (vector, caddy)? That needs an "installed by
+   anvil" marker per package at apply time and goes beyond today's rollback
+   rule.
+5. **Data.** Keep-only in v1 (recommended), or a way to delete volumes and
+   data directories through anvil?
+6. **Legacy hosts.** Is the best-effort report from old manifests wanted, or
    is "the first apply with the new version starts the record" enough?
-8. **Inside a section.** Compose projects, runners and accounts removed from
+7. **Inside a section.** Compose projects, runners and accounts removed from
    a section that stays are left behind the same way, also when the apply
    that dropped them was interrupted. Separate issue (recommended), or extend
    this design? A solution has to record per item, not per module: replaying
    older module scripts is not safe.
-9. **Stored scripts with config names** in `/var/lib/anvil/applied` (root
+8. **Stored scripts with config names** in `/var/lib/anvil/applied` (root
    only): acceptable?
