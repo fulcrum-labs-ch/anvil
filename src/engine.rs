@@ -292,19 +292,25 @@ impl Declaration {
     /// `script` with every registered secret masked, for display: escaped
     /// twice (a generator printing escaped lines), once, then raw — each also
     /// inside a larger escaped string, so the surrounding quotes are not needed.
+    /// Longest form first, so a secret that is part of another never leaves
+    /// the rest of the longer one visible (#58).
     pub fn redact(&self, script: &str) -> String {
         let inner = |e: String| e[1..e.len() - 1].to_string();
-        let mut s = script.to_string();
-        for v in &self.secrets {
-            for form in [
-                inner(shell_escape(&shell_escape(v))),
-                inner(shell_escape(v)),
-                v.clone(),
-            ] {
-                s = s.replace(&form, "<redacted>");
-            }
-        }
-        s
+        let mut forms: Vec<String> = self
+            .secrets
+            .iter()
+            .flat_map(|v| {
+                [
+                    inner(shell_escape(&shell_escape(v))),
+                    inner(shell_escape(v)),
+                    v.clone(),
+                ]
+            })
+            .collect();
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        forms
+            .iter()
+            .fold(script.to_string(), |s, f| s.replace(f, "<redacted>"))
     }
 
     /// See [`Declaration::rollback_not_stored`].
@@ -1117,6 +1123,17 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{v}|two"));
+    }
+
+    #[test]
+    fn redact_masks_a_longer_secret_whole_when_a_shorter_one_is_its_prefix() {
+        // #58: registered short-first, the short one must not eat the start
+        // of the long one and leave its rest visible.
+        let d = sample().secret("abcd").secret("abcd-5678");
+        assert_eq!(
+            d.redact("x abcd-5678 'abcd-5678' abcd y"),
+            "x <redacted> '<redacted>' <redacted> y"
+        );
     }
 
     #[test]
