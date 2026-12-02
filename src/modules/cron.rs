@@ -6,7 +6,8 @@
 //! directories belong to the distro, so only their mode and owner are changed,
 //! by a [`ManagedCommand`] that first records the original `mode uid:gid path`
 //! in [`STATE_FILE`]; `rollback` replays that file. Paths that do not exist
-//! (no cron installed) are skipped.
+//! (no cron installed) are skipped, and so is a symlink: `stat` would record
+//! the link's own 0777 and `chmod` would then put that on its target.
 
 use crate::config::schema::CronSection;
 use crate::engine::{Declaration, ManagedCommand, ManagedFile};
@@ -55,7 +56,7 @@ impl CronModule {
             "no group/other access to /etc/crontab and /etc/cron.*",
             format!(
                 "{{ __bad=0; for __p in {paths}; do\n\
-                 \x20 [ -e \"$__p\" ] || continue\n\
+                 \x20 [ -e \"$__p\" ] && [ ! -L \"$__p\" ] || continue\n\
                  \x20 [ \"$(stat -c '%u:%g' -- \"$__p\")\" = 0:0 ] && [ $(( 0$(stat -c '%a' -- \"$__p\") & 077 )) -eq 0 ] || __bad=1\n\
                  done; [ \"$__bad\" = 0 ]; }}"
             ),
@@ -64,7 +65,7 @@ impl CronModule {
                  touch {state}\n\
                  chmod 0600 {state}\n\
                  for __p in {paths}; do\n\
-                 \x20 [ -e \"$__p\" ] || continue\n\
+                 \x20 [ -e \"$__p\" ] && [ ! -L \"$__p\" ] || continue\n\
                  \x20 # Keep the first recorded original: a later run would record our own mode.\n\
                  \x20 awk -v p=\"$__p\" '$3 == p {{ f = 1 }} END {{ exit !f }}' {state} || stat -c '%a %u:%g %n' -- \"$__p\" >> {state}\n\
                  \x20 chown root:root -- \"$__p\"\n\
@@ -80,7 +81,7 @@ impl CronModule {
             "\n# rollback (module-authored): cron original modes and owners\n\
              if [ -s {state} ]; then\n\
              \x20 while read -r __mode __owner __path; do\n\
-             \x20\x20 [ -e \"$__path\" ] || continue\n\
+             \x20\x20 [ -e \"$__path\" ] && [ ! -L \"$__path\" ] || continue\n\
              \x20\x20 chown \"$__owner\" -- \"$__path\"\n\
              \x20\x20 chmod \"$__mode\" -- \"$__path\"\n\
              \x20 done < {state}\n\
@@ -230,6 +231,10 @@ mod tests {
         // Already stricter than 0700: must be left alone, not loosened.
         sb.set_mode("/etc/cron.daily", 0o500);
         // /etc/cron.hourly … do not exist: skipped, not an error.
+        // A symlinked path is never recorded, changed or restored.
+        std::fs::create_dir(sb.path("/etc/elsewhere")).unwrap();
+        sb.set_mode("/etc/elsewhere", 0o755);
+        std::os::unix::fs::symlink(sb.path("/etc/elsewhere"), sb.path("/etc/cron.weekly")).unwrap();
 
         let cmd = CronModule::permissions_command();
         let converged = || sb.bash(&format!("if {}; then exit 0; fi; exit 1", cmd.detect));
@@ -254,7 +259,17 @@ mod tests {
             )
         );
 
+        assert!(!state.contains("cron.weekly"));
+        assert_eq!(sb.mode("/etc/elsewhere"), 0o755);
+
+        // Even a record for a path that has become a symlink is not replayed.
+        std::fs::write(
+            sb.path(STATE_FILE),
+            format!("{state}777 0:0 {root}/etc/cron.weekly\n"),
+        )
+        .unwrap();
         assert!(sb.bash(&CronModule::permissions_rollback()));
+        assert_eq!(sb.mode("/etc/elsewhere"), 0o755);
         assert_eq!(sb.mode("/etc/crontab"), 0o644);
         assert_eq!(sb.mode("/etc/cron.d"), 0o755);
         assert_eq!(sb.mode("/etc/cron.daily"), 0o500);

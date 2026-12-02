@@ -256,7 +256,8 @@ same for `at` and `batch`. Jobs in `/etc/crontab` and `/etc/cron.*`, and
 systemd timers, are not affected. An existing `/etc/cron.allow` or
 `/etc/at.allow` is replaced (and restored by `rollback`): if a user must keep
 scheduling jobs, set that switch to `false` and maintain the file yourself.
-`false` only stops managing a part; it does not undo it.
+`false` only stops managing a part; it does not undo it. A cron path that is
+a symlink is left alone.
 
 ### `[suid]`
 
