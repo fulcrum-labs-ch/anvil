@@ -35,6 +35,7 @@ that config.
 | `[forgejo]` `deploy = "compose"` | ✔ with `[docker]` or a v2 runner | Refused (use `"quadlet"`) |
 | `[forgejo]` `deploy = "quadlet"` | Refused | ✔ Quadlet `forgejo.container` |
 | `[greptimedb]` | ✔ installs Docker | ✔ Quadlet `anvil-greptimedb.container` |
+| `[itsaplan]` | ✔ installs Docker | Refused (`runs under Docker Compose`) |
 | `[headscale]` | ✔ | ✔ |
 | `[headscale]` `headplane = true` | ✔ installs Docker | ✔ Quadlet `headplane.container` |
 | `[headscale]` `headplane_docker_socket = true` | ✔ | Refused |
@@ -63,7 +64,7 @@ must be running for the check to see images.
 | What | Docker host | Podman host |
 |---|---|---|
 | Container logs | 10m × 3 per container: `[docker]`, a v2 runner, or (neither) a logs-only `daemon.json` anvil creates; an existing one is kept. `[docker] log_driver = "journald"`: the journal instead, capped by journald's `SystemMaxUse` ([monitoring](monitoring.md)) | `log_size_max` 10m in the containers.conf drop-in (k8s-file); `[podman] log_driver = "journald"`: the journal |
-| Superseded images | After a pull and restart, older images of the same repository go once no container uses them: Forgejo, compose projects, `[greptimedb]`, Headplane, the v2 sandbox base | Same, for Quadlets |
+| Superseded images | After a pull and restart, older images of the same repository go once no container uses them: Forgejo, compose projects, `[greptimedb]`, `[itsaplan]`, Headplane, the v2 sandbox base | Same, for Quadlets |
 
 New log limits reach containers created after the change. On a Docker host
 without `daemon.json`, the first apply creates it and restarts dockerd once:

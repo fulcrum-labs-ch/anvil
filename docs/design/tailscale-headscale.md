@@ -60,19 +60,19 @@ As found by the study (line references are to the code at that time). Since fixe
 
 What it does:
 
-- Installs a pinned `headscale` `.deb` by arch (`headscale.rs:265-289`). Default `version` is `0.23.0` (`src/config/schema.rs`, `HeadscaleSection`).
+- Installs a pinned `headscale` `.deb` by arch (`headscale.rs:265-289`). Default `version` is `0.29.8` (`src/config/schema.rs`, `HeadscaleSection`).
 - Writes `/etc/headscale/config.yaml` (`headscale.rs:100-130`), a systemd unit (`:133-153`), and an optional inline ACL (`acl.hujson`, `:70-96`, `:406-408`).
 - Runs `headscale users create` and `headscale preauthkeys create` from `auth_keys`, and stores each key in `/var/lib/headscale/preauth-<name>.key` (`:356`, `:364-365`).
 - Optional Headplane web UI as a Docker container (`:231-260`).
 
 Gaps and risks:
 
-1. **No TLS.** `listen_addr` defaults to plain `0.0.0.0:8080` (`schema.rs` defaults). The generated config has no ACME or cert keys (`headscale.rs:100-130`). Clients need HTTPS, so something else must front it. The `tls` module is nginx-based and its own docs say it "needs a domain" (`scripts/smoke.sh:206`), so it is not wired for this.
+1. **(Fixed: `tls_cert_path`/`tls_key_path` or `tls_letsencrypt_hostname` make headscale serve TLS itself, PR #38; a reverse proxy such as `[caddy]` remains the other option.) No TLS.** `listen_addr` defaulted to plain `0.0.0.0:8080` (`schema.rs` defaults). The generated config had no ACME or cert keys (`headscale.rs:100-130`). Clients need HTTPS, so something else had to front it. The `tls` module is nginx-based and its own docs say it "needs a domain" (`scripts/smoke.sh:206`), so it is not wired for this.
 2. **Keys go stale.** The marker `[ -s preauth-<name>.key ]` (`headscale.rs:364`) means a key is created once with `expiration = "24h"` (schema default) and never refreshed. Nothing copies it to the operator, so the bridge to `auth_key` is manual.
 3. **No tags or ephemeral flag.** `AuthKeySpec` has only `name`, `reusable`, `expiration` (`schema.rs`, `AuthKeySpec`). Tag-based ACLs cannot be expressed through anvil.
 4. **Headplane exposes the Docker socket and port 3000.** The container mounts `/var/run/docker.sock` (`headscale.rs:38`, `:250`), and the default listen is `0.0.0.0:3000` (`schema.rs`, `:457`). Anvil does not open 3000 in ufw, but any future rule would expose it.
 5. **`base_domain: headscale.internal` is hardcoded** (`headscale.rs:123`).
-6. **Version drift.** The default pin is old, and the headscale CLI has changed across releases (namespaces became users). Verify before bumping (see §8).
+6. **(Fixed: the default is now `0.29.8`, PR #38.) Version drift.** The default pin was old, and the headscale CLI has changed across releases (namespaces became users). Verify before bumping (see §8).
 
 ### Ordering today (`src/order.rs`)
 
@@ -503,7 +503,7 @@ Dependencies: T1 before anything that enables `tailnet_only_ssh` in production. 
 ## 9. Uncertainties (what this study did not verify)
 
 - **netcup REST API:** the firewall endpoint paths and schemas are not verified against an official netcup page. The only sources are third-party CLIs and SDKs.
-- **Headscale version behaviour:** the `0.23.0` default and whether `headscale users create` / `preauthkeys create --user <name>` still take a name (vs an ID) on current releases. Not checked against release notes.
+- **Headscale version behaviour:** the default is now `0.29.8` (PR #38). `headscale users create` still takes a name; `preauthkeys create --user` takes the user's numeric ID from 0.26 on, so anvil looks the ID up with `users list --name` (a name before 0.26). Other CLI changes between releases are not checked against release notes.
 - **Headscale ACME ports:** that headscale's native ACME needs 80 and 443 — assumed from general knowledge; check the headscale docs for your version.
 - **Tailscale default ports** (WireGuard 41641, STUN 3478): from general knowledge; not re-fetched.
 - **`tailscale up` with changed flags:** tailscale refuses a re-`up` that does not name every non-default flag already set (e.g. `--ssh` once RunSSH is on), so anvil passes the node's current `--ssh` value (PR #23). Whether changing other flags needs `--reset` is not tested.
