@@ -2085,6 +2085,12 @@ jwt_secret = "j"
     fn kernel_disable_ipv6_is_opt_in() {
         let k: KernelSection = empty();
         assert!(k.harden_network, "network hardening defaults on");
+        assert!(k.restrict_ptrace && k.restrict_unprivileged_bpf && k.self_protection);
+        let off: KernelSection = toml::from_str(
+            "restrict_ptrace = false\nrestrict_unprivileged_bpf = false\nself_protection = false",
+        )
+        .unwrap();
+        assert!(!off.restrict_ptrace && !off.restrict_unprivileged_bpf && !off.self_protection);
         assert!(
             !k.disable_ipv6,
             "disable_ipv6 must default off — it breaks dual-stack hosts"
