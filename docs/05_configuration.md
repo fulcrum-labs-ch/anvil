@@ -698,7 +698,9 @@ served minor (the step baseline) stays where it was; a floor alone is no
 baseline. Without a record (hosts set up before it, or a database
 whose served minor was never recorded) it takes the installed package's version only while
 headscale runs that binary with this database open, and otherwise refuses:
-start headscale on its installed version once, then apply again.
+start headscale on its installed version once, with a config that names
+this database, then apply again (a database that a failed apply just created
+holds nothing yet: deleting it works too).
 `anvil rollback` removes the record once the restored config passes
 `configtest`, just before its restart (which may migrate a database the
 restored config names with the installed binary), which puts the host in
@@ -708,10 +710,11 @@ migrated whichever database that config names). A rollback that removes the
 config keeps the record. The record
 does not identify the database's contents, and the gate never moves to an
 older minor, so restoring an older backup over `db_path` is done by hand:
-stop headscale (`systemctl stop headscale`) before replacing the SQLite
-file, never under a running daemon, and remove any `-wal`, `-shm` or
-`-journal` file next to `db_path` (left by an unclean stop, SQLite would
-apply it to the restored database); then install the release that made the backup (`dpkg -i` its `.deb`), start
+stop headscale (`systemctl stop headscale`), remove the current database's
+`-wal`, `-shm` and `-journal` files next to `db_path` (SQLite would apply a
+leftover one to the restored database), then copy the backup over `db_path`
+together with any such files that belong to it (or use a self-contained
+copy, e.g. made with `sqlite3 <db> .backup`); then install the release that made the backup (`dpkg -i` its `.deb`), start
 headscale on the restored database, delete
 `/var/lib/anvil/headscale-served`, pin `version` (and its `sha256` pins) to
 that release, and apply; the gate then takes the running daemon as its
