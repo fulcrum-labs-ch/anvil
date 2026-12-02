@@ -574,7 +574,8 @@ impl GithubRunnerModule {
         )
     }
 
-    fn rollback(name: &str, r: &GithubRunner) -> String {
+    /// `var` holds the remove_token at run time (#49): the script never does.
+    fn rollback(name: &str, var: &str) -> String {
         let dir = shell_escape(&runner_dir(name));
         let unit = shell_escape(&unit_name(name));
         let n = shell_escape(name);
@@ -583,7 +584,7 @@ impl GithubRunnerModule {
              systemctl stop {unit} 2>/dev/null || true\n\
              rm -f /etc/systemd/system/multi-user.target.wants/{unit}\n\
              systemctl daemon-reload 2>/dev/null || true\n\
-             __rt={rt}\n\
+             __rt=${{{var}:-}}\n\
              __keep=0\n\
              __unreg=0\n\
              if [ -f {dir}/.runner ]; then\n\
@@ -616,7 +617,6 @@ impl GithubRunnerModule {
              \x20 printf '{ok} github_runner %s: removed from this host, but still registered on GitHub (no remove_token). \
              It shows as Offline and GitHub deletes it after 14 days; remove it sooner under Settings → Actions → Runners.\\n' {n}\n\
              fi\n",
-            rt = shell_escape(&r.remove_token),
             home = shell_escape(&runner_home(name)),
             img = shell_escape(&image_path(name)),
             img_dir = shell_escape(IMAGE_DIR),
@@ -741,7 +741,12 @@ impl Module for GithubRunnerModule {
                     ));
             }
         }
-        for (name, r) in &self.cfg.runners {
+        for (i, (name, r)) in self.cfg.runners.iter().enumerate() {
+            // By index: `-` is valid in a runner name, not in a variable.
+            let var = format!("__gr_remove_token_{i}");
+            if !r.remove_token.is_empty() {
+                decl = decl.rollback_env(&var, &r.remove_token);
+            }
             decl = decl
                 .command(Self::home_dir(name))
                 .command(self.register(name, r))
@@ -759,7 +764,7 @@ impl Module for GithubRunnerModule {
                     "root:root",
                 ));
             }
-            decl = decl.rollback_script(Self::rollback(name, r));
+            decl = decl.rollback_script(Self::rollback(name, &var));
         }
         decl = decl
             .rollback_first(self.rollback_first())
@@ -1436,9 +1441,15 @@ mod tests {
 
     #[test]
     fn rollback_deregisters_only_with_a_token_and_removes_only_marked_trees() {
-        let rb = module(|_| {}).declaration().render_rollback();
+        let d = module(|_| {}).declaration();
+        let rb = d.render_rollback();
         assert!(rb.contains("systemctl stop 'anvil-github-runner-build-1.service'"));
-        assert!(rb.contains("__rt='RMTOKEN-s3cret'"));
+        // #49: the token arrives only with the real run, never in the script.
+        assert!(rb.contains("__rt=${__gr_remove_token_0:-}\n") && !rb.contains("RMTOKEN"));
+        assert_eq!(
+            d.rollback_prelude(),
+            "__gr_remove_token_0='RMTOKEN-s3cret'\n"
+        );
         assert!(rb.contains(
             "ACTIONS_RUNNER_INPUT_TOKEN=\"$__rt\" runuser -u github-runner -- ./config.sh remove"
         ));

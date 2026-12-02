@@ -207,6 +207,11 @@ pub struct Declaration {
     /// Kept in the header of the stored rollback so `rollback` can refuse to
     /// lock out the account anvil logs in as without the config (#39).
     pub guard_accounts: Vec<String>,
+    /// Shell variables (name, value) the real rollback run sets ahead of the
+    /// script, so a credential it needs (a runner's `remove_token`) is never
+    /// in a rendered, shown or stored rollback (#49). See
+    /// [`Declaration::rollback_prelude`].
+    pub rollback_env: Vec<(String, String)>,
 }
 
 impl Declaration {
@@ -312,6 +317,20 @@ impl Declaration {
     pub fn guard_account(mut self, name: impl Into<String>) -> Self {
         self.guard_accounts.push(name.into());
         self
+    }
+
+    /// See [`Declaration::rollback_env`]. `name` must be a bash identifier.
+    pub fn rollback_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.rollback_env.push((name.into(), value.into()));
+        self
+    }
+
+    /// The assignments sent ahead of the rollback script on a real run only.
+    pub fn rollback_prelude(&self) -> String {
+        self.rollback_env
+            .iter()
+            .map(|(k, v)| format!("{k}={}\n", shell_escape(v)))
+            .collect()
     }
 
     /// Mark this declaration as running on the operator's machine instead of
@@ -1082,6 +1101,22 @@ mod tests {
             apply.ends_with("echo tidy-1\necho tidy-2\n") && guard < apply.find("tidy-1").unwrap()
         );
         assert!(!d.render_rollback().contains("tidy") && !d.render_probe().contains("tidy"));
+    }
+
+    #[test]
+    fn rollback_env_reaches_the_script_only_through_the_prelude() {
+        let v = "t'o\"k $(x) \\";
+        let d = sample()
+            .rollback_script("printf '%s|%s' \"${__a:-}\" \"${__b:-}\"\n")
+            .rollback_env("__a", v)
+            .rollback_env("__b", "two");
+        assert!(!d.render_rollback().contains("t'o"));
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(d.rollback_prelude() + &d.rollback.clone().unwrap_or_default())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{v}|two"));
     }
 
     #[test]
