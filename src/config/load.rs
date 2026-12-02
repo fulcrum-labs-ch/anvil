@@ -655,6 +655,9 @@ restrict_ssh = true
 harden_network = true
 restrict_dmesg = true
 restrict_kernel_pointers = true
+restrict_ptrace = true
+restrict_unprivileged_bpf = true
+self_protection = true
 
 [kernel_modules]
 blacklist_filesystems = true

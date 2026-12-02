@@ -1,6 +1,6 @@
 //! The `kernel` module (R68): a sysctl drop-in applying network hardening, the
-//! dmesg/kernel-pointer restrictions and any operator-supplied `extra_sysctl`,
-//! loaded with `sysctl --system`.
+//! dmesg/kernel-pointer restrictions, the kernel self-protection keys (#13)
+//! and any operator-supplied `extra_sysctl`, loaded with `sysctl --system`.
 //!
 //! The load is expressed as a [`ReloadGuard`] rather than a [`ManagedCommand`]
 //! on purpose: `sysctl --system` reads the drop-in we write, so it must run
@@ -57,6 +57,54 @@ const DMESG_RESTRICT: (&str, &str) = ("kernel.dmesg_restrict", "1");
 /// `restrict_kernel_pointers` key/value (Fixed Contract).
 const KPTR_RESTRICT: (&str, &str) = ("kernel.kptr_restrict", "2");
 
+/// `restrict_ptrace` key/value (Fixed Contract). `1`, not `2`/`3`: a process
+/// may still trace its own descendants, so `gdb ./prog` and `strace cmd` keep
+/// working for unprivileged users (the coding agents); only attaching to an
+/// unrelated running process needs root.
+const PTRACE_SCOPE: (&str, &str) = ("kernel.yama.ptrace_scope", "1");
+
+/// `restrict_unprivileged_bpf` keys (Fixed Contract). `unprivileged_bpf_disabled
+/// = 2`, not the one-way `1`: root can still lower it at runtime, so rollback
+/// restores the earlier value without a reboot.
+const UNPRIVILEGED_BPF: &[(&str, &str)] = &[
+    ("kernel.unprivileged_bpf_disabled", "2"),
+    ("net.core.bpf_jit_harden", "2"),
+];
+
+/// `self_protection` keys (Fixed Contract): the KSPP/Lynis settings that are
+/// already the Debian/Ubuntu default or stricter by one step. Deliberately not
+/// here, because they break working hosts: `kernel.kexec_load_disabled`
+/// (kexec/kdump, one-way), `kernel.perf_event_paranoid` (profilers; Ubuntu's
+/// default is already stricter) and the unprivileged-userns switches (rootless
+/// containers and sandboxes). Those stay in `extra_sysctl`.
+const SELF_PROTECTION: &[(&str, &str)] = &[
+    ("kernel.randomize_va_space", "2"),
+    ("fs.protected_hardlinks", "1"),
+    ("fs.protected_symlinks", "1"),
+    ("fs.protected_fifos", "2"),
+    ("fs.protected_regular", "2"),
+    ("dev.tty.ldisc_autoload", "0"),
+];
+
+/// The dotted spelling of a sysctl key. sysctl's own rule: when the first
+/// separator is `/`, `.` and `/` swap roles (`net/ipv4/conf/eth0.100/…`).
+/// A leading `-` only tells sysctl to ignore a failed write; it is not part
+/// of the key.
+fn dotted(key: &str) -> String {
+    let key = key.strip_prefix('-').unwrap_or(key);
+    match key.find(['.', '/']) {
+        Some(i) if key[i..].starts_with('/') => key
+            .chars()
+            .map(|c| match c {
+                '/' => '.',
+                '.' => '/',
+                c => c,
+            })
+            .collect(),
+        _ => key.to_string(),
+    }
+}
+
 pub struct KernelModule {
     cfg: KernelSection,
 }
@@ -72,25 +120,48 @@ impl KernelModule {
     pub fn desired_content(&self) -> String {
         let c = &self.cfg;
         let mut lines = vec!["# Managed by anvil — do not edit by hand".to_string()];
-        if c.harden_network {
-            lines.push("# network hardening (harden_network)".into());
-            for &(k, v) in NETWORK_HARDENING {
-                lines.push(format!("{k} = {v}"));
+        // An `extra_sysctl` key replaces the built-in line instead of
+        // following it: one line per key, and a key the operator locks
+        // (`unprivileged_bpf_disabled = 1`) must not follow a built-in value.
+        // The operator may spell it `kernel/unprivileged_bpf_disabled`.
+        let overridden: Vec<String> = c.extra_sysctl.keys().map(|k| dotted(k)).collect();
+        let mut group = |comment: &str, pairs: &[(&str, &str)]| {
+            lines.push(format!("# {comment}"));
+            for &(k, v) in pairs {
+                if !overridden.iter().any(|o| o == k) {
+                    lines.push(format!("{k} = {v}"));
+                }
             }
+        };
+        if c.harden_network {
+            group("network hardening (harden_network)", NETWORK_HARDENING);
         }
         if c.disable_ipv6 {
-            lines.push("# IPv6 disabled (disable_ipv6)".into());
-            for &(k, v) in DISABLE_IPV6 {
-                lines.push(format!("{k} = {v}"));
-            }
+            group("IPv6 disabled (disable_ipv6)", DISABLE_IPV6);
         }
         if c.restrict_dmesg {
-            lines.push("# dmesg restriction (restrict_dmesg)".into());
-            lines.push(format!("{} = {}", DMESG_RESTRICT.0, DMESG_RESTRICT.1));
+            group("dmesg restriction (restrict_dmesg)", &[DMESG_RESTRICT]);
         }
         if c.restrict_kernel_pointers {
-            lines.push("# kernel pointer restriction (restrict_kernel_pointers)".into());
-            lines.push(format!("{} = {}", KPTR_RESTRICT.0, KPTR_RESTRICT.1));
+            group(
+                "kernel pointer restriction (restrict_kernel_pointers)",
+                &[KPTR_RESTRICT],
+            );
+        }
+        if c.restrict_ptrace {
+            group(
+                "ptrace restricted to descendants (restrict_ptrace)",
+                &[PTRACE_SCOPE],
+            );
+        }
+        if c.restrict_unprivileged_bpf {
+            group(
+                "unprivileged BPF off (restrict_unprivileged_bpf)",
+                UNPRIVILEGED_BPF,
+            );
+        }
+        if c.self_protection {
+            group("kernel self-protection (self_protection)", SELF_PROTECTION);
         }
         if !c.extra_sysctl.is_empty() {
             lines.push("# extra_sysctl".into());
@@ -121,7 +192,9 @@ impl Module for KernelModule {
         let content = self.desired_content();
         let keys: Vec<&str> = content
             .lines()
-            .filter_map(|l| l.split_once(" = ").map(|(k, _)| k))
+            .filter_map(|l| l.split_once(" = "))
+            // `-key = value` is sysctl's "ignore errors" form of `key`.
+            .map(|(k, _)| k.strip_prefix('-').unwrap_or(k))
             .collect();
         let (snapshot, restore) = super::sysctl_snapshot("kernel", DROP_IN, &keys);
         Declaration::new("kernel")
@@ -157,6 +230,9 @@ mod tests {
             restrict_dmesg: true,
             restrict_kernel_pointers: true,
             disable_ipv6: false,
+            restrict_ptrace: true,
+            restrict_unprivileged_bpf: true,
+            self_protection: true,
             extra_sysctl: BTreeMap::new(),
             order_override: Default::default(),
         }
@@ -197,6 +273,113 @@ mod tests {
         assert!(!none.contains("kernel.kptr_restrict"));
         // Always keeps its managed header so the file is never empty.
         assert!(none.contains("Managed by anvil"));
+    }
+
+    #[test]
+    fn self_protection_keys_are_on_by_default_with_safe_values() {
+        let content = module(|_| {}).desired_content();
+        for needle in [
+            // 1, never 2/3: a debugger may still trace the children it starts.
+            "kernel.yama.ptrace_scope = 1",
+            // 2, not 1: root can still lower it at runtime, so rollback works.
+            "kernel.unprivileged_bpf_disabled = 2",
+            "net.core.bpf_jit_harden = 2",
+            "kernel.randomize_va_space = 2",
+            "fs.protected_hardlinks = 1",
+            "fs.protected_symlinks = 1",
+            "fs.protected_fifos = 2",
+            "fs.protected_regular = 2",
+            "dev.tty.ldisc_autoload = 0",
+        ] {
+            assert!(content.lines().any(|l| l == needle), "missing {needle:?}");
+        }
+        // Left to the operator: these break kexec/kdump, profilers and
+        // rootless containers.
+        for absent in ["kexec_load_disabled", "perf_event_paranoid", "userns"] {
+            assert!(!content.contains(absent), "{absent} must stay opt-in");
+        }
+    }
+
+    #[test]
+    fn self_protection_groups_are_independent() {
+        let no_ptrace = module(|c| c.restrict_ptrace = false).desired_content();
+        assert!(!no_ptrace.contains("ptrace_scope"));
+        assert!(no_ptrace.contains("kernel.unprivileged_bpf_disabled"));
+        assert!(no_ptrace.contains("fs.protected_fifos"));
+
+        let no_bpf = module(|c| c.restrict_unprivileged_bpf = false).desired_content();
+        assert!(!no_bpf.contains("bpf"));
+        assert!(no_bpf.contains("kernel.yama.ptrace_scope"));
+
+        let no_self = module(|c| c.self_protection = false).desired_content();
+        for absent in ["randomize_va_space", "fs.protected_", "ldisc_autoload"] {
+            assert!(!no_self.contains(absent), "{absent}");
+        }
+        assert!(no_self.contains("kernel.yama.ptrace_scope"));
+    }
+
+    #[test]
+    fn extra_sysctl_replaces_a_built_in_key() {
+        // The built-in line must go, not just come first: one line per key, and
+        // an operator's locked `1` must not follow a built-in it cannot undo.
+        // sysctl also accepts the slash spelling of the same key.
+        for key in [
+            "kernel.unprivileged_bpf_disabled",
+            "kernel/unprivileged_bpf_disabled",
+            "-kernel.unprivileged_bpf_disabled",
+            "-kernel/unprivileged_bpf_disabled",
+        ] {
+            for value in ["0", "1"] {
+                let content = module(|c| {
+                    c.extra_sysctl.insert(key.into(), value.into());
+                })
+                .desired_content();
+                let assigned: Vec<&str> = content
+                    .lines()
+                    .filter(|l| l.contains("unprivileged_bpf_disabled"))
+                    .collect();
+                assert_eq!(assigned, [format!("{key} = {value}")]);
+                // The rest of the group is untouched.
+                assert!(content.contains("net.core.bpf_jit_harden = 2"));
+            }
+        }
+        // Without an override the built-in value stays.
+        assert!(module(|_| {})
+            .desired_content()
+            .contains("kernel.unprivileged_bpf_disabled = 2"));
+    }
+
+    #[test]
+    fn dotted_follows_sysctls_separator_rule() {
+        assert_eq!(dotted("vm.swappiness"), "vm.swappiness");
+        assert_eq!(dotted("vm/swappiness"), "vm.swappiness");
+        assert_eq!(dotted("swappiness"), "swappiness");
+        assert_eq!(dotted("-vm/swappiness"), "vm.swappiness");
+        // A slash-first key keeps a literal dot (a VLAN interface) apart.
+        assert_eq!(
+            dotted("net/ipv4/conf/eth0.100/rp_filter"),
+            "net.ipv4.conf.eth0/100.rp_filter"
+        );
+        assert_eq!(
+            dotted("net.ipv4.conf.eth0/100.rp_filter"),
+            "net.ipv4.conf.eth0/100.rp_filter"
+        );
+    }
+
+    #[test]
+    fn new_keys_are_snapshotted_for_rollback() {
+        let apply = module(|_| {}).declaration().render_apply();
+        for key in ["'kernel.yama.ptrace_scope'", "'fs.protected_regular'"] {
+            assert!(apply.contains(key), "{key} not in the sysctl snapshot");
+        }
+        // The snapshot reads the key itself, without the ignore-errors prefix.
+        let apply = module(|c| {
+            c.extra_sysctl.insert("-vm.swappiness".into(), "10".into());
+        })
+        .declaration()
+        .render_apply();
+        assert!(apply.contains(" 'vm.swappiness'"), "{apply}");
+        assert!(!apply.contains("'-vm.swappiness'"));
     }
 
     #[test]

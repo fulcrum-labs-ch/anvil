@@ -219,7 +219,9 @@ Each section deserializes to a spec; every spec also accepts an `order_override`
   ssh_authorized_keys:[string]? }`). **Validation:** `name` restricted to a safe
   charset (used in sudoers paths).
 - R28. `[kernel]` — `harden_network`(bool), `restrict_dmesg`(bool),
-  `restrict_kernel_pointers`(bool), `extra_sysctl`(map string→string).
+  `restrict_kernel_pointers`(bool), `disable_ipv6`(bool), `restrict_ptrace`(bool),
+  `restrict_unprivileged_bpf`(bool), `self_protection`(bool),
+  `extra_sysctl`(map string→string).
 - R29. `[kernel_modules]` — `blacklist_filesystems`, `blacklist_squashfs`,
   `blacklist_vfat`, `blacklist_usb_storage`, `blacklist_network_protocols` (bools).
 - R30. `[ssh_crypto]` — (no user fields beyond `order_override`; applies a strong,

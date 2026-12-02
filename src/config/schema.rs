@@ -273,6 +273,18 @@ pub struct KernelSection {
     /// operator must ask for it explicitly.
     #[serde(default)]
     pub disable_ipv6: bool,
+    /// `kernel.yama.ptrace_scope = 1`: a process may only trace its own
+    /// descendants, so a debugger still works on what it starts.
+    #[serde(default = "t")]
+    pub restrict_ptrace: bool,
+    /// `kernel.unprivileged_bpf_disabled = 2` (root can lower it at runtime) and
+    /// `net.core.bpf_jit_harden = 2`.
+    #[serde(default = "t")]
+    pub restrict_unprivileged_bpf: bool,
+    /// ASLR, link/FIFO/regular-file protections, no tty line-discipline
+    /// autoload.
+    #[serde(default = "t")]
+    pub self_protection: bool,
     #[serde(default)]
     pub extra_sysctl: BTreeMap<String, String>,
     #[serde(default)]
@@ -2073,6 +2085,12 @@ jwt_secret = "j"
     fn kernel_disable_ipv6_is_opt_in() {
         let k: KernelSection = empty();
         assert!(k.harden_network, "network hardening defaults on");
+        assert!(k.restrict_ptrace && k.restrict_unprivileged_bpf && k.self_protection);
+        let off: KernelSection = toml::from_str(
+            "restrict_ptrace = false\nrestrict_unprivileged_bpf = false\nself_protection = false",
+        )
+        .unwrap();
+        assert!(!off.restrict_ptrace && !off.restrict_unprivileged_bpf && !off.self_protection);
         assert!(
             !k.disable_ipv6,
             "disable_ipv6 must default off — it breaks dual-stack hosts"

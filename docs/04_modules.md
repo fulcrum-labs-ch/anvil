@@ -85,7 +85,8 @@ These constraints are **hard edges** that no `order_override` or
 - **dns** — systemd-resolved drop-in `/etc/systemd/resolved.conf.d/99-anvil.conf`
   (DNS-over-TLS to Quad9/Cloudflare by default).
 - **kernel** — network-hardening sysctls in `/etc/sysctl.d/99-anvil-kernel.conf`
-  (plus `dmesg`/kptr restrictions and `extra_sysctl`); keys the running
+  (plus `dmesg`/kptr restrictions, ptrace/BPF/self-protection keys and
+  `extra_sysctl`); keys the running
   kernel rejects are tolerated.
 - **hetzner** — a **local** module: drives the `hcloud` CLI to create/
   update a Hetzner Cloud firewall and apply it to the server. Keeps the
