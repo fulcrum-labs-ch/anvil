@@ -21,12 +21,14 @@ aborts the others; the exit code reflects the aggregate.
 | Code | Meaning |
 |---|---|
 | `0` | Success — nothing failed (and for `check`: nothing drifted) |
-| `1` | Any module/host failed; `validate` found an invalid config; `check` found drift; `score --threshold` not met |
+| `1` | Any module/host failed (including a host registry that cannot be read); `validate` found an invalid config; `check` found drift or an app that left the config; `score --threshold` not met |
 | `2` | Command-line usage error (clap) |
 
 Note the deliberate asymmetry between the two probe commands: **`check`
 treats drift as actionable** (exit `1`), **`status` treats it as
-informational** (exit `0`; only probe *failures* are non-zero).
+informational** (exit `0`; only probe *failures* are non-zero). The same holds
+for [modules that left the config](#modules-that-left-the-config): only
+`check` fails, and only for an app.
 
 ## `validate`
 
@@ -64,9 +66,13 @@ provider firewalls. `updates` only runs after a clean run.
 `status` vocabulary (stable, for machines): `changed`, `ok`, `failed`,
 `skipped`, `dry-run`. A `failed` entry carries a `reason`.
 
+`apply` also prints the [modules that left the config](#modules-that-left-the-config).
+They do not change its exit code yet: `apply` cannot remove them yet.
+
 ## `check`
 
-Read-only drift probe. Exit `1` on any drift or probe failure.
+Read-only drift probe. Exit `1` on any drift or probe failure, or when an app
+has [left the config](#modules-that-left-the-config).
 
 ```json
 [{ "host": "10.0.0.9", "modules": [
@@ -99,6 +105,41 @@ diff is possible). Change vocabulary: `create`, `modify`, `none`, `computed`.
 ```
 
 An unreadable host yields `{ "host": …, "error": … }` and exit `1`.
+
+## Modules that left the config
+
+`apply`, `check`, `status` and `diff` first read the host's record of what
+anvil applied (`/var/lib/anvil/applied`, see
+[02_concepts.md](02_concepts.md#removing-a-section-versus-going-back)) and list
+every module recorded there that is no longer in the config, also when the
+config has no modules left. Nothing is removed:
+
+```text
+== host 10.0.0.9 ==
+  no longer in the config:
+    itsaplan       app         applied 2026-11-30T10:00:00Z from harden.toml, anvil 0.1.0
+                               to remove it: put its section back, run `anvil rollback --only itsaplan`, then delete the section
+    kernel         hardening   applied 2026-11-30T10:00:00Z from harden.toml, anvil 0.1.0
+                               left in place; to undo it: put its section back and run `anvil rollback --only kernel`
+```
+
+| Class | `action` | Exit code |
+|---|---|---|
+| `app` (a service with data) | `remove` | `check` exits `1` |
+| `access`, `hardening`, `engine` | `keep` | unchanged |
+| `no-rollback` (`packages`, `lynis`, `hetzner`, plugins) | `clean-up` | unchanged |
+| `unknown` (a module this anvil does not have), `unreadable` | `clean-up` | unchanged |
+
+JSON and NDJSON documents carry a `left_config` array per host
+(`module`, `class`, `applied_at`, `action`). A registry that cannot be read is
+a failure (exit `1`): a `registry` row with `"status": "failed"` in `apply`,
+`check` and `status`, a `registry_error` field in `diff`.
+
+```json
+[{ "host": "10.0.0.9", "modules": [ … ], "left_config": [
+  { "module": "itsaplan", "class": "app", "applied_at": "2026-11-30T10:00:00Z", "action": "remove" }
+]}]
+```
 
 ## `rollback`
 

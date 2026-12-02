@@ -2722,10 +2722,23 @@ fn validate_rejects_bad_coding_agents_configs() {
 
 /// A shim that answers every step itself (`FAKE_REGISTRY=body`) and logs
 /// each step's kind, in order, to `log`: `probe`, `apply`, `rollback`, or the
-/// registry step (`record`, `hashes`, `delete <hash>`). Each argument is the
-/// bash that answers that kind.
+/// registry step (`list`, `record`, `hashes`, `delete <hash>`). Each argument
+/// is the bash that answers that kind; `list` answers an empty registry
+/// (see [`listing_shim`] for one with entries).
 fn registry_shim(
     test: &str,
+    probe: &str,
+    record: &str,
+    hashes: &str,
+    module: &str,
+) -> std::ffi::OsString {
+    listing_shim(test, REC_OK, probe, record, hashes, module)
+}
+
+/// [`registry_shim`] whose `list` step is answered by `list`.
+fn listing_shim(
+    test: &str,
+    list: &str,
     probe: &str,
     record: &str,
     hashes: &str,
@@ -2738,6 +2751,7 @@ fn registry_shim(
              case \"$__reg\" in\n\
              record) echo record >> \"$log\"; {record} ;;\n\
              hashes) echo hashes >> \"$log\"; {hashes} ;;\n\
+             list) echo list >> \"$log\"; {list} ;;\n\
              delete) echo \"delete $(printf '%s\\n' \"$__in\" | sed -n \"s/.* = '\\([0-9a-f]*\\)' ].*/\\1/p\")\" >> \"$log\"; \
              echo 'anvil-registry: done' ;;\n\
              *) case \"$__in\" in\n\
@@ -2777,14 +2791,14 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
 
     let (code, _, log) = run("rec-drift", "echo 'DRIFTED: x'", REC_OK, &[]);
     assert_eq!(code, Some(0));
-    assert_eq!(log, "probe\nrecord\napply\n");
+    assert_eq!(log, "list\nprobe\nrecord\napply\n");
     let (code, _, log) = run("rec-nocheck", ":", REC_OK, &["--no-check"]);
     assert_eq!(code, Some(0));
-    assert_eq!(log, "record\napply\n");
+    assert_eq!(log, "list\nrecord\napply\n");
 
     // Aligned: recorded in one step after the probes, nothing converged.
     let (code, v, log) = run("rec-aligned", "echo 'OK: x'", REC_OK, &[]);
-    assert_eq!((code, log.as_str()), (Some(0), "probe\nrecord\n"));
+    assert_eq!((code, log.as_str()), (Some(0), "list\nprobe\nrecord\n"));
     assert_eq!(v[0]["modules"].as_array().unwrap().len(), 1, "{v}");
 
     // The record cannot be written: the module is not converged.
@@ -2794,7 +2808,10 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
     ] {
         let (code, v, log) = run(test, "echo 'DRIFTED: x'", record, &[]);
         assert_eq!(code, Some(1), "{test}");
-        assert_eq!(log, "probe\nrecord\n", "{test}: the apply script never ran");
+        assert_eq!(
+            log, "list\nprobe\nrecord\n",
+            "{test}: the apply script never ran"
+        );
         assert_eq!(v[0]["modules"][0]["status"], "failed");
         let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
         assert!(
@@ -2824,7 +2841,7 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
 
     // Aligned modules whose record fails: a failed `record` step, exit 1.
     let (code, v, log) = run("rec-aligned-fail", "echo 'OK: x'", "exit 1", &[]);
-    assert_eq!((code, log.as_str()), (Some(1), "probe\nrecord\n"));
+    assert_eq!((code, log.as_str()), (Some(1), "list\nprobe\nrecord\n"));
     assert_eq!(v[0]["modules"][0]["status"], "ok");
     assert_eq!(v[0]["modules"][1]["module"], "record");
     assert_eq!(v[0]["modules"][1]["status"], "failed");
@@ -2860,12 +2877,12 @@ fn apply_records_aligned_modules_with_the_next_change_and_stops_after_a_failed_r
     let (code, log) = run("rec-two", REC_OK);
     assert_eq!(code, Some(0));
     assert_eq!(
-        log, "probe\nprobe\nrecord\napply\n",
+        log, "list\nprobe\nprobe\nrecord\napply\n",
         "one record step for both"
     );
     let (code, log) = run("rec-two-fail", "exit 1");
     assert_eq!(code, Some(1));
-    assert_eq!(log, "probe\nprobe\nrecord\n", "no retry, no converge");
+    assert_eq!(log, "list\nprobe\nprobe\nrecord\n", "no retry, no converge");
 }
 
 #[test]
@@ -2988,4 +3005,235 @@ fn rollback_never_clears_a_no_rollback_entry_by_itself() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(shim_log("rb-norollback"), "hashes\nrollback\n");
+}
+
+// --- modules that left the config (#39 step 2) ----------------------------
+
+/// Bash answering the `list` step with entries for `ids`, as a host whose
+/// registry holds them would.
+fn listing(ids: &[&str]) -> String {
+    use base64::Engine as _;
+    let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let meta = "version=0.1.0\napplied_at=2026-11-30T10:00:00Z\nclass=x\nconfig=old.toml\n";
+    let mut s: String = ids
+        .iter()
+        .map(|id| format!("echo 'entry {} {} 1'; ", b(id), b(meta)))
+        .collect();
+    s.push_str("echo 'anvil-registry: done'");
+    s
+}
+
+/// Run `args` against `cfg` with a host whose registry lists `ids`, every
+/// probe aligned and every apply unchanged.
+fn run_left(test: &str, cfg: &Path, ids: &[&str], args: &[&str]) -> (Option<i32>, String, String) {
+    let path = listing_shim(
+        test,
+        &listing(ids),
+        "echo 'OK: x'",
+        REC_OK,
+        REC_OK,
+        "echo 'OK: x'",
+    );
+    let out = Command::new(bin())
+        .env("PATH", &path)
+        .env("FAKE_REGISTRY", "body")
+        .args(args)
+        .arg("-c")
+        .arg(cfg)
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn every_connecting_command_lists_what_left_the_config() {
+    let cfg = one_host_cfg(&tmpdir(), "left.toml");
+    let ids = ["sshd", "itsaplan", "kernel", "packages", "retired", "../x"];
+    for cmd in ["apply", "check", "status", "diff"] {
+        let (_, out, _) = run_left(&format!("left-{cmd}"), &cfg, &ids, &[cmd]);
+        let block = out
+            .split_once("  no longer in the config:\n")
+            .unwrap_or_else(|| panic!("{cmd}: no list\n{out}"))
+            .1;
+        for (id, class, todo) in [
+            (
+                "itsaplan",
+                "app",
+                "to remove it: put its section back, run `anvil rollback --only itsaplan`",
+            ),
+            ("kernel", "hardening", "left in place; to undo it"),
+            ("packages", "no-rollback", "anvil cannot undo this"),
+            ("retired", "unknown", "recorded by anvil 0.1.0"),
+            ("../x", "unreadable", "unreadable registry entry"),
+        ] {
+            assert!(
+                block.contains(&format!("    {id:<14} {class:<11} applied 2026-11-30T10:00:00Z from old.toml, anvil 0.1.0\n")),
+                "{cmd} {id}:\n{out}"
+            );
+            assert!(block.contains(todo), "{cmd} {id}:\n{out}");
+        }
+        assert!(
+            !block.contains("    sshd "),
+            "{cmd}: sshd is in the plan\n{out}"
+        );
+
+        let (_, out, _) = run_left(
+            &format!("left-{cmd}-json"),
+            &cfg,
+            &ids,
+            &[cmd, "--output", "json"],
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let left = v[0]["left_config"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{cmd}: {v}"));
+        assert_eq!(left.len(), 5, "{cmd}: {v}");
+        assert_eq!(
+            left[1],
+            serde_json::json!({
+                "module": "itsaplan",
+                "class": "app",
+                "applied_at": "2026-11-30T10:00:00Z",
+                "action": "remove",
+            }),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn only_check_fails_for_an_app_that_left_the_config() {
+    let cfg = one_host_cfg(&tmpdir(), "left-exit.toml");
+    for (cmd, app, baseline) in [
+        ("check", 1, 0),
+        ("status", 0, 0),
+        ("diff", 0, 0),
+        // Step 2 holds apply's exit code back until it can remove (step 3).
+        ("apply", 0, 0),
+    ] {
+        let (code, out, _) = run_left(&format!("exit-{cmd}-app"), &cfg, &["itsaplan"], &[cmd]);
+        assert_eq!(code, Some(app), "{cmd} with an app\n{out}");
+        let (code, out, _) = run_left(
+            &format!("exit-{cmd}-base"),
+            &cfg,
+            &["kernel", "docker", "packages", "retired", "../x"],
+            &[cmd],
+        );
+        assert_eq!(code, Some(baseline), "{cmd} with no app\n{out}");
+    }
+}
+
+#[test]
+fn an_unreadable_registry_fails_every_connecting_command() {
+    let cfg = one_host_cfg(&tmpdir(), "left-fail.toml");
+    for cmd in ["apply", "check", "status", "diff"] {
+        let path = listing_shim(
+            &format!("list-fail-{cmd}"),
+            "echo 'permission denied' >&2; exit 1",
+            "echo 'OK: x'",
+            REC_OK,
+            REC_OK,
+            "echo 'OK: x'",
+        );
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args([cmd, "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{cmd}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("could not read the registry: permission denied"),
+            "{cmd}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_plan_still_reads_the_registry() {
+    let cfg = tmpdir().join("left-empty.toml");
+    std::fs::write(&cfg, "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n").unwrap();
+    for cmd in ["apply", "check", "status", "diff"] {
+        // Nothing recorded: today's error.
+        let (code, _, err) = run_left(&format!("empty-none-{cmd}"), &cfg, &[], &[cmd]);
+        assert_eq!(code, Some(1), "{cmd}");
+        assert!(
+            err.contains("execution order is empty; nothing to do"),
+            "{cmd}: {err}"
+        );
+        // Something recorded: the list, and the exit code by the rules.
+        let (code, out, _) = run_left(&format!("empty-app-{cmd}"), &cfg, &["itsaplan"], &[cmd]);
+        assert_eq!(
+            code,
+            Some(if cmd == "check" { 1 } else { 0 }),
+            "{cmd}\n{out}"
+        );
+        assert!(out.contains("    itsaplan       app "), "{cmd}\n{out}");
+    }
+    // apply --dry-run is offline: it cannot know, so an empty plan is empty.
+    let out = Command::new(bin())
+        .args(["apply", "--dry-run", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("execution order is empty"));
+}
+
+#[test]
+fn registry_listing_edge_cases() {
+    let cfg = one_host_cfg(&tmpdir(), "left-edges.toml");
+    let run = |test: &str, list: &str, probe: &str, args: &[&str]| {
+        let path = listing_shim(test, list, probe, REC_OK, REC_OK, "echo 'OK: x'");
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args(args)
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    // Nothing left the config: no list header at all.
+    let (code, out) = run("edge-empty", REC_OK, "echo 'OK: x'", &["check"]);
+    assert_eq!(code, Some(0));
+    assert!(!out.contains("no longer in the config"), "{out}");
+    // A listing cut off before its closing line is a failure, named so.
+    let (code, out) = run("edge-cut", "exit 0", "echo 'OK: x'", &["status"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        out.contains("could not read the registry: the registry listing did not complete"),
+        "{out}"
+    );
+    // diff: a host whose files cannot be read fails, the registry read fine.
+    let (code, out) = run(
+        "edge-diff",
+        REC_OK,
+        "echo 'disk gone' >&2; exit 3",
+        &["diff"],
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("failed to read files: disk gone"), "{out}");
+    // ...also when the read never answers.
+    let (code, out) = run(
+        "edge-diff-hang",
+        REC_OK,
+        "sleep 3",
+        &["diff", "--timeout", "1"],
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("failed to read files: ") && out.contains("timed out"),
+        "{out}"
+    );
 }

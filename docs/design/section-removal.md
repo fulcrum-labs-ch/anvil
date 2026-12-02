@@ -1,7 +1,8 @@
 # Removing a config section (#39)
 
-Status: **accepted by the owner on 2026-12-02. Step 1 (record) is
-implemented;** the implementation plan below is the order of work.
+Status: **accepted by the owner on 2026-12-02. Steps 1 (record) and 2
+(report) are implemented;** the implementation plan below is the order of
+work.
 
 Deleting a section from the config does not undo it: anvil acts only on the
 sections present, and `rollback` builds its module list from the same config.
@@ -572,7 +573,11 @@ One PR each; none starts before this document is accepted.
    the section back, roll back, delete), which is the only one that works
    until step 3; a module without one (plugins, `packages`, `lynis`,
    `hetzner`) carries the clean-up-by-hand text. Docs: commands, concepts, and the two
-   journeys ("gone" versus "last good value").
+   journeys ("gone" versus "last good value"). `apply`'s exit code is held
+   back until step 3: in step 2 it prints the list and exits as before, since
+   nothing can remove an app yet; `check` already exits 1 for one, and
+   `status` and `diff` report without changing their exit codes (decided
+   2026-12-02). The non-zero `apply` exit ships with `--remove-apps`.
 3. **Stored scripts run.** `rollback --only <module>` for a module that left
    the config, the `users` guard from the script header and the
    acknowledgement for no-rollback entries; then removal of apps by `apply`

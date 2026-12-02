@@ -735,6 +735,8 @@ struct ApplyOutcome {
 
 struct HostApplyReport {
     host: String,
+    /// Modules recorded on the host that left the config (#39).
+    left: std::result::Result<Vec<Left>, String>,
     outcomes: Vec<ApplyOutcome>,
 }
 
@@ -831,7 +833,10 @@ fn apply_host(
     timeout: Option<Duration>,
     closes_public_ssh: &[&str],
     config: &Path,
+    plan: &[String],
 ) -> HostApplyReport {
+    // The registry is read in a step of its own, before any probe (#39).
+    let left = read_left(host, plan, timeout);
     let mut failed: Vec<&'static str> = Vec::new();
     let mut outcomes: Vec<ApplyOutcome> = Vec::new();
     let mut unrecorded: Vec<&registry::Entry> = Vec::new();
@@ -964,13 +969,14 @@ fn apply_host(
 
     HostApplyReport {
         host: host.address.clone(),
+        left,
         outcomes,
     }
 }
 
 fn cmd_apply(args: ApplyArgs) -> Result<i32> {
     let (cfg, plugins) = load_config(&args.config)?;
-    let plan = Plan::build_with_plugins(&cfg, &plugins)?;
+    let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
     // The firewall-after-sshd edge (R56) lives only in ordering, so
     // applying a fence without sshd could fence the live SSH port.
@@ -1006,6 +1012,10 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
     }
 
     if args.dry_run {
+        // Offline: what a host holds is unknown, so an empty plan is empty.
+        if plan.order.is_empty() {
+            return Err(AnvilError::EmptyOrder.into());
+        }
         if args.output == OutputFormat::Human {
             println!("# dry-run: resolved order: {}", plan.order.join(" -> "));
             for m in selected(&plan, &only) {
@@ -1047,18 +1057,24 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             args.timeout.map(Duration::from_secs),
             &closes_public_ssh,
             &args.config,
+            &plan.order,
         )
     });
+    nothing_to_do(&plan, reports.iter().map(|r| &r.left))?;
 
+    // A module that left the config does not change apply's exit code until
+    // apply can remove it (#39 step 3); a registry that cannot be read does.
     let failures: usize = reports
         .iter()
         .flat_map(|h| &h.outcomes)
         .filter(|o| o.status == ApplyStatus::Failed)
-        .count();
+        .count()
+        + reports.iter().filter(|h| h.left.is_err()).count();
 
     if args.output == OutputFormat::Human {
         for h in &reports {
             println!("== host {} ==", h.host);
+            print_left(&h.left);
             for o in &h.outcomes {
                 match &o.detail {
                     Some(d) => println!("  {:<14} {} ({d})", o.id, o.status.as_str()),
@@ -1090,7 +1106,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
                         obj
                     })
                     .collect();
-                json!({ "host": h.host, "modules": modules })
+                host_doc(&h.host, modules, &h.left, "reason")
             })
             .collect();
         print_machine(args.output, &docs)?;
@@ -1099,11 +1115,223 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
     Ok(if failures == 0 { 0 } else { 1 })
 }
 
+// --- modules that left the config (#39) -----------------------------------
+
+/// A module recorded on a host (`/var/lib/anvil/applied`) that is not in the
+/// resolved plan. Everything but `class` and `action` came from the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Left {
+    /// The entry's id, made inert for display.
+    module: String,
+    /// A [`crate::modules::Class`] string, `unknown` or `unreadable`.
+    class: &'static str,
+    applied_at: Option<String>,
+    /// `remove` (an app), `keep` (baseline or engine) or `clean-up`.
+    action: &'static str,
+    /// Who recorded it: time, config file, anvil version.
+    origin: String,
+    /// What the operator can do about it.
+    todo: String,
+}
+
+/// Host text made inert for a terminal: control characters become `?`,
+/// and it is cut to 64 characters.
+fn inert(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// What anvil cannot undo for a no-rollback module, for the operator to
+/// clean up by hand.
+fn by_hand(id: &str) -> &'static str {
+    match id {
+        "packages" => "the packages it installed or purged",
+        "lynis" => "the lynis package",
+        "hetzner" => "the Hetzner cloud firewall it attached (detach it in the Hetzner console)",
+        _ => "whatever the plugin's apply.sh changed",
+    }
+}
+
+/// The entries in `listed` whose module is not in `plan` (the resolved
+/// order, `--only` ignored), sorted by id. Ids from the host are untrusted:
+/// one outside `^[A-Za-z0-9_:-]+$` is reported as unreadable, one this anvil
+/// has no module for as unknown. Step 2 of #39 removes nothing, so the
+/// way out for an app is the manual one.
+fn left_config(plan: &[String], listed: &[registry::Listed]) -> Vec<Left> {
+    use crate::modules::Class;
+    let mut left: Vec<Left> = listed
+        .iter()
+        .filter_map(|e| {
+            let id = e.id.as_str();
+            let valid = !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'));
+            if valid && plan.iter().any(|p| p == id) {
+                return None;
+            }
+            let show = |v: &Option<String>| v.as_deref().map_or("?".into(), inert);
+            let version = show(&e.version);
+            let origin = format!(
+                "applied {} from {}, anvil {version}",
+                show(&e.applied_at),
+                show(&e.config)
+            );
+            let class = valid.then(|| crate::modules::class_of(id)).flatten();
+            let (class, action, todo) = match class {
+                _ if !valid => (
+                    "unreadable",
+                    "clean-up",
+                    "unreadable registry entry; inspect /var/lib/anvil/applied on the host".into(),
+                ),
+                None => (
+                    "unknown",
+                    "clean-up",
+                    format!("recorded by anvil {version}, which has a module this anvil does not know; clean up by hand"),
+                ),
+                Some(Class::App) => (
+                    "app",
+                    "remove",
+                    format!("to remove it: put its section back, run `anvil rollback --only {id}`, then delete the section"),
+                ),
+                Some(Class::NoRollback) => (
+                    "no-rollback",
+                    "clean-up",
+                    format!("anvil cannot undo this; clean up by hand: {}", by_hand(id)),
+                ),
+                Some(c) => (
+                    c.as_str(),
+                    "keep",
+                    format!("left in place; to undo it: put its section back and run `anvil rollback --only {id}`"),
+                ),
+            };
+            Some(Left {
+                module: inert(id),
+                class,
+                applied_at: e.applied_at.as_deref().map(inert),
+                action,
+                origin,
+                todo,
+            })
+        })
+        .collect();
+    left.sort_by(|a, b| a.module.cmp(&b.module));
+    left
+}
+
+/// Read the host's registry in a step of its own: the modules recorded there
+/// that left `plan`. `Err` is the reason the listing failed.
+fn read_left(
+    host: &HostSpec,
+    plan: &[String],
+    timeout: Option<Duration>,
+) -> std::result::Result<Vec<Left>, String> {
+    match exec_script(host, &registry::render_list(), false, timeout) {
+        Ok(out) if registry::completed(out.success(), &out.stdout) => {
+            Ok(left_config(plan, &registry::parse_list(&out.stdout)))
+        }
+        Ok(out) if out.success() => Err("the registry listing did not complete".into()),
+        Ok(out) => Err(remote_error(&out)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The human block for one host's [`read_left`] result.
+fn print_left(left: &std::result::Result<Vec<Left>, String>) {
+    match left {
+        Ok(l) if l.is_empty() => {}
+        Ok(l) => {
+            println!("  no longer in the config:");
+            for e in l {
+                println!("    {:<14} {:<11} {}", e.module, e.class, e.origin);
+                println!("    {:<26} {}", "", e.todo);
+            }
+        }
+        Err(e) => println!(
+            "  {:<14} failed: could not read the registry: {e}",
+            "registry"
+        ),
+    }
+}
+
+/// The `left_config` JSON array, or `None` when the listing failed.
+fn left_json(left: &std::result::Result<Vec<Left>, String>) -> Option<serde_json::Value> {
+    left.as_ref().ok().map(|l| {
+        l.iter()
+            .map(|e| {
+                json!({
+                    "module": e.module,
+                    "class": e.class,
+                    "applied_at": e.applied_at,
+                    "action": e.action,
+                })
+            })
+            .collect()
+    })
+}
+
+/// A per-host JSON document: `modules`, plus `left_config`, or a failed
+/// `registry` row when the listing failed.
+fn host_doc(
+    host: &str,
+    mut modules: Vec<serde_json::Value>,
+    left: &std::result::Result<Vec<Left>, String>,
+    reason_key: &str,
+) -> serde_json::Value {
+    if let Err(e) = left {
+        let mut row = json!({ "module": "registry", "status": "failed" });
+        row[reason_key] = json!(format!("could not read the registry: {e}"));
+        modules.insert(0, row);
+    }
+    let mut doc = json!({ "host": host, "modules": modules });
+    if let Some(l) = left_json(left) {
+        doc["left_config"] = l;
+    }
+    doc
+}
+
+/// [`host_doc`] for `check`/`status`, which name a failure `error`.
+fn host_status_doc(h: &HostStatus, modules: Vec<serde_json::Value>) -> serde_json::Value {
+    match &h.left {
+        Some(l) => host_doc(&h.host, modules, l, "error"),
+        None => json!({ "host": h.host, "modules": modules }),
+    }
+}
+
+/// [`Plan::build_with_plugins`], but an empty plan is a plan (#39): a host
+/// may still hold modules that left the config. A command that finds none
+/// on any host returns [`AnvilError::EmptyOrder`] as before.
+fn build_plan(
+    cfg: &Config,
+    plugins: &[plugin::EnabledPlugin],
+) -> std::result::Result<Plan, AnvilError> {
+    match Plan::build_with_plugins(cfg, plugins) {
+        Err(AnvilError::EmptyOrder) => Ok(Plan {
+            order: Vec::new(),
+            modules: Vec::new(),
+        }),
+        r => r,
+    }
+}
+
+/// With an empty plan and nothing recorded on any host, today's error.
+fn nothing_to_do<'a>(
+    plan: &Plan,
+    mut lefts: impl Iterator<Item = &'a std::result::Result<Vec<Left>, String>>,
+) -> std::result::Result<(), AnvilError> {
+    if plan.order.is_empty() && lefts.all(|l| matches!(l, Ok(v) if v.is_empty())) {
+        return Err(AnvilError::EmptyOrder);
+    }
+    Ok(())
+}
+
 // --- check ---------------------------------------------------------------
 
 fn cmd_check(args: CheckArgs) -> Result<i32> {
     let (cfg, plugins) = load_config(&args.config)?;
-    let plan = Plan::build_with_plugins(&cfg, &plugins)?;
+    let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
@@ -1113,7 +1341,14 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         .map(|m| (m.id().to_string(), m.declaration().installs))
         .filter(|(_, i)| !i.is_empty())
         .collect();
-    let results = probe_fleet(&hosts, &modules, args.parallel, args.timeout);
+    let results = probe_fleet(
+        &hosts,
+        &modules,
+        args.parallel,
+        args.timeout,
+        Some(&plan.order),
+    );
+    nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
     let mut drifted = 0usize;
     let mut failures = 0usize;
@@ -1124,10 +1359,21 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
             ProbeOutcome::Aligned => {}
         }
     }
+    // Of the modules that left the config, only an app is drift: the next
+    // apply is to remove it (#39). The others are reported only.
+    for left in results.iter().filter_map(|h| h.left.as_ref()) {
+        match left {
+            Ok(l) => drifted += l.iter().filter(|e| e.action == "remove").count(),
+            Err(_) => failures += 1,
+        }
+    }
 
     if args.output == OutputFormat::Human {
         for h in &results {
             println!("== host {} ==", h.host);
+            if let Some(l) = &h.left {
+                print_left(l);
+            }
             for (id, outcome) in &h.modules {
                 match outcome {
                     ProbeOutcome::Aligned => println!("  {id:<14} aligned"),
@@ -1175,7 +1421,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
                         v
                     })
                     .collect();
-                json!({ "host": h.host, "modules": modules })
+                host_status_doc(h, modules)
             })
             .collect();
         print_machine(args.output, &docs)?;
@@ -1298,17 +1544,21 @@ impl ProbeOutcome {
 
 struct HostStatus {
     host: String,
+    /// Modules recorded on the host that left the plan (#39), when asked.
+    left: Option<std::result::Result<Vec<Left>, String>>,
     modules: Vec<(&'static str, ProbeOutcome)>,
 }
 
 /// Probe every module on every host (shared by check, status and
 /// `report --check`). Probes are rendered once (pure); the fan-out only ships
 /// strings.
+/// With `plan`, the host's registry is read first, in a step of its own.
 fn probe_fleet(
     hosts: &[&HostSpec],
     mods: &[&dyn Module],
     parallel: u32,
     timeout: Option<u64>,
+    plan: Option<&[String]>,
 ) -> Vec<HostStatus> {
     let probes: Vec<(&'static str, String, bool)> = mods
         .iter()
@@ -1319,6 +1569,7 @@ fn probe_fleet(
         .collect();
     fanout(hosts, parallel, |host| HostStatus {
         host: host.address.clone(),
+        left: plan.map(|p| read_left(host, p, timeout.map(Duration::from_secs))),
         modules: probes
             .iter()
             .map(|(id, script, local)| {
@@ -1331,20 +1582,36 @@ fn probe_fleet(
 
 fn cmd_status(args: FanoutArgs) -> Result<i32> {
     let (cfg, plugins) = load_config(&args.config)?;
-    let plan = Plan::build_with_plugins(&cfg, &plugins)?;
+    let plan = build_plan(&cfg, &plugins)?;
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
-    let results = probe_fleet(&hosts, &selected(&plan, &[]), args.parallel, args.timeout);
+    let results = probe_fleet(
+        &hosts,
+        &selected(&plan, &[]),
+        args.parallel,
+        args.timeout,
+        Some(&plan.order),
+    );
+    nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
+    // Drift does not fail status, and neither does a module that left the
+    // config; a registry that cannot be read does.
     let failures: usize = results
         .iter()
         .flat_map(|h| &h.modules)
         .filter(|(_, o)| matches!(o, ProbeOutcome::Failed(_)))
-        .count();
+        .count()
+        + results
+            .iter()
+            .filter(|h| matches!(h.left, Some(Err(_))))
+            .count();
 
     if args.output == OutputFormat::Human {
         for h in &results {
             println!("== host {} ==", h.host);
+            if let Some(l) = &h.left {
+                print_left(l);
+            }
             for (id, outcome) in &h.modules {
                 match outcome {
                     ProbeOutcome::Aligned => println!("  {id:<14} aligned"),
@@ -1375,7 +1642,7 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
                         }
                     })
                     .collect();
-                json!({ "host": h.host, "modules": modules })
+                host_status_doc(h, modules)
             })
             .collect();
         print_machine(args.output, &docs)?;
@@ -1445,7 +1712,7 @@ fn file_diff_for(
 
 fn cmd_diff(args: DiffArgs) -> Result<i32> {
     let (cfg, plugins) = load_config(&args.config)?;
-    let plan = Plan::build_with_plugins(&cfg, &plugins)?;
+    let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
 
     let targets = collect_diff_targets(&selected(&plan, &only));
@@ -1459,38 +1726,37 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
     let script = diff::read_files_script(&paths);
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
-    let mut failures = 0;
+    let timeout = args.timeout.map(Duration::from_secs);
+    // Every host's registry first: an empty plan needs all of them (#39).
+    let lefts: Vec<_> = hosts
+        .iter()
+        .map(|h| read_left(h, &plan.order, timeout))
+        .collect();
+    nothing_to_do(&plan, lefts.iter())?;
+    // A module that left the config does not change diff's exit code; a
+    // registry that cannot be read does.
+    let mut failures = lefts.iter().filter(|l| l.is_err()).count();
     let mut docs: Vec<serde_json::Value> = Vec::new();
 
-    for host in &hosts {
+    for (host, left) in hosts.iter().zip(&lefts) {
         // No remote content needed at all: report and move on. Targets come
         // only from remote (non-local) declarations, so the read is over SSH.
         let remote: HashMap<String, (RemoteFile, Option<RemoteStat>)> = if paths.is_empty() {
             HashMap::new()
         } else {
-            match exec_script(host, &script, false, args.timeout.map(Duration::from_secs)) {
+            match exec_script(host, &script, false, timeout) {
                 Ok(out) if out.success() => diff::parse_remote_files(&out.stdout)
                     .into_iter()
                     .map(|(path, file, stat)| (path, (file, stat)))
                     .collect(),
                 Ok(out) => {
                     failures += 1;
-                    if args.output == OutputFormat::Human {
-                        println!("== host {} ==", host.address);
-                        println!("  failed to read files: {}", remote_error(&out));
-                    } else {
-                        docs.push(json!({ "host": host.address, "error": remote_error(&out) }));
-                    }
+                    diff_read_failed(&mut docs, args.output, host, left, remote_error(&out));
                     continue;
                 }
                 Err(e) => {
                     failures += 1;
-                    if args.output == OutputFormat::Human {
-                        println!("== host {} ==", host.address);
-                        println!("  failed to read files: {e}");
-                    } else {
-                        docs.push(json!({ "host": host.address, "error": e.to_string() }));
-                    }
+                    diff_read_failed(&mut docs, args.output, host, left, e.to_string());
                     continue;
                 }
             }
@@ -1498,6 +1764,7 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
 
         if args.output == OutputFormat::Human {
             println!("== host {} ==", host.address);
+            print_left(left);
             if targets.is_empty() {
                 println!("  no managed files to diff");
             }
@@ -1535,7 +1802,9 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
                     }
                 })
                 .collect();
-            docs.push(json!({ "host": host.address, "files": files }));
+            let mut doc = json!({ "host": host.address, "files": files });
+            add_left(&mut doc, left);
+            docs.push(doc);
         }
     }
 
@@ -1543,6 +1812,38 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
         print_machine(args.output, &docs)?;
     }
     Ok(if failures == 0 { 0 } else { 1 })
+}
+
+/// `diff`'s report for a host whose files could not be read.
+fn diff_read_failed(
+    docs: &mut Vec<serde_json::Value>,
+    output: OutputFormat,
+    host: &HostSpec,
+    left: &std::result::Result<Vec<Left>, String>,
+    error: String,
+) {
+    if output == OutputFormat::Human {
+        println!("== host {} ==", host.address);
+        print_left(left);
+        println!("  failed to read files: {error}");
+    } else {
+        let mut doc = json!({ "host": host.address, "error": error });
+        add_left(&mut doc, left);
+        docs.push(doc);
+    }
+}
+
+/// `diff`'s documents have no `modules`: `left_config`, or a
+/// `registry_error` when the listing failed.
+fn add_left(doc: &mut serde_json::Value, left: &std::result::Result<Vec<Left>, String>) {
+    match left_json(left) {
+        Some(l) => doc["left_config"] = l,
+        None => {
+            if let Err(e) = left {
+                doc["registry_error"] = json!(e);
+            }
+        }
+    }
 }
 
 // --- score (R78) --------------------------------------------------------
@@ -1859,7 +2160,7 @@ fn cmd_report(args: ReportArgs) -> Result<i32> {
     let mut failures = 0;
     if args.check {
         let hosts = args.host_filter.select(&cfg.hosts())?;
-        let results = probe_fleet(&hosts, &selected(&plan, &[]), 1, args.timeout);
+        let results = probe_fleet(&hosts, &selected(&plan, &[]), 1, args.timeout, None);
         for (i, m) in plan.modules.iter().enumerate() {
             let outcomes = || results.iter().map(|h| &h.modules[i].1);
             let state = if outcomes().any(|o| matches!(o, ProbeOutcome::Failed(_))) {
@@ -2286,6 +2587,85 @@ port = 6769                                # not 6768: Orca's SSH-target runtime
 
 #[cfg(test)]
 mod tests {
+    fn listed(id: &str) -> crate::registry::Listed {
+        crate::registry::Listed {
+            id: id.into(),
+            version: Some("0.1.0".into()),
+            applied_at: Some("2026-11-30T10:00:00Z".into()),
+            class: Some("ignored: the class comes from this anvil".into()),
+            config: Some("harden.toml".into()),
+            has_script: true,
+        }
+    }
+
+    #[test]
+    fn left_config_lists_what_left_the_plan_by_class() {
+        let plan = vec!["sshd".to_string(), "firewall".to_string()];
+        let ids = [
+            "sshd",
+            "itsaplan",
+            "kernel",
+            "docker",
+            "packages",
+            "hetzner",
+            "plugin::p",
+            "retired",
+            "../x",
+            "sshd;rm",
+            "a\u{7}b",
+            "",
+        ];
+        let entries: Vec<_> = ids.iter().map(|i| listed(i)).collect();
+        let got: Vec<(String, &str, &str)> = super::left_config(&plan, &entries)
+            .into_iter()
+            .map(|l| (l.module, l.class, l.action))
+            .collect();
+        let want: Vec<(String, &str, &str)> = [
+            ("", "unreadable", "clean-up"),
+            ("../x", "unreadable", "clean-up"),
+            ("a?b", "unreadable", "clean-up"),
+            ("docker", "engine", "keep"),
+            ("hetzner", "no-rollback", "clean-up"),
+            ("itsaplan", "app", "remove"),
+            ("kernel", "hardening", "keep"),
+            ("packages", "no-rollback", "clean-up"),
+            ("plugin::p", "no-rollback", "clean-up"),
+            ("retired", "unknown", "clean-up"),
+            ("sshd;rm", "unreadable", "clean-up"),
+        ]
+        .into_iter()
+        .map(|(m, c, a)| (m.to_string(), c, a))
+        .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn left_config_text_names_the_origin_and_the_way_out() {
+        let mut e = listed("itsaplan");
+        e.config = Some("h\u{1b}[2J.toml".into());
+        e.version = None;
+        let l = &super::left_config(&[], &[e])[0];
+        assert_eq!(
+            l.origin,
+            "applied 2026-11-30T10:00:00Z from h?[2J.toml, anvil ?"
+        );
+        assert_eq!(
+            l.todo,
+            "to remove it: put its section back, run `anvil rollback --only itsaplan`, then delete the section"
+        );
+        assert_eq!(l.applied_at.as_deref(), Some("2026-11-30T10:00:00Z"));
+        let todo = |id: &str| super::left_config(&[], &[listed(id)])[0].todo.clone();
+        assert_eq!(
+            todo("sshd"),
+            "left in place; to undo it: put its section back and run `anvil rollback --only sshd`"
+        );
+        assert!(todo("hetzner").ends_with("detach it in the Hetzner console)"));
+        assert!(todo("packages").ends_with("clean up by hand: the packages it installed or purged"));
+        assert!(todo("lynis").ends_with(": the lynis package"));
+        assert!(todo("plugin::p").ends_with(": whatever the plugin's apply.sh changed"));
+        assert!(todo("retired").starts_with("recorded by anvil 0.1.0, which has a module"));
+        assert_eq!(super::inert(&"x".repeat(80)).len(), 64);
+    }
     #[test]
     fn only_a_rollback_that_undoes_the_module_clears_its_entry() {
         for id in ["sshd", "containers", "docker", "users"] {

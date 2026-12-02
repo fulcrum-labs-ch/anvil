@@ -858,3 +858,39 @@ fn a_retried_rollback_keeps_a_restore_whose_apply_left_no_manifest_line() {
         );
     }
 }
+
+#[test]
+fn registry_list_reports_every_entry_and_survives_hostile_names() {
+    use fulcrum_anvil::registry::{completed, parse_list, render_list, render_record, Entry};
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    let state = format!("{}/state", scratch("list"));
+    // No registry yet: a finished, empty listing.
+    let (ok, out) = registry_run(&state, &render_list());
+    assert!(completed(ok, &out), "{out}");
+    assert!(parse_list(&out).is_empty());
+
+    let app = Entry::new(&Declaration::new("demo").rollback_script(":\n"), "app");
+    let local = Entry::new(&Declaration::new("hetzner").local(), "no-rollback");
+    let (ok, _) = registry_run(&state, &render_record(&[&app, &local], Path::new("h.toml")));
+    assert!(ok);
+    fs::create_dir_all(format!("{state}/applied/evil\nentry x - 1")).unwrap();
+    fs::write(format!("{state}/applied/not-a-dir"), "x").unwrap();
+
+    let (ok, out) = registry_run(&state, &render_list());
+    assert!(completed(ok, &out), "{out}");
+    let mut listed = parse_list(&out);
+    listed.sort_by(|a, b| a.id.cmp(&b.id));
+    let ids: Vec<&str> = listed.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["demo", "evil\nentry x - 1", "hetzner"]);
+    assert!(listed[0].has_script && !listed[2].has_script);
+    assert_eq!(listed[0].class.as_deref(), Some("app"));
+    assert_eq!(listed[0].config.as_deref(), Some("h.toml"));
+    assert!(listed[0]
+        .applied_at
+        .as_deref()
+        .is_some_and(|t| t.ends_with('Z')));
+    assert_eq!(listed[1].class, None, "no meta");
+}
