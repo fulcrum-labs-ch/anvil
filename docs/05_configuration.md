@@ -205,7 +205,24 @@ systemd instead.
 | `restrict_dmesg` | `true` |
 | `restrict_kernel_pointers` | `true` |
 | `disable_ipv6` | `false` (opt-in — breaks dual-stack hosts) |
+| `restrict_ptrace` | `true` — `kernel.yama.ptrace_scope = 1` |
+| `restrict_unprivileged_bpf` | `true` — `kernel.unprivileged_bpf_disabled = 1`, `net.core.bpf_jit_harden = 2` |
+| `self_protection` | `true` — `kernel.randomize_va_space = 2`, `fs.protected_hardlinks`/`symlinks = 1`, `fs.protected_fifos`/`regular = 2`, `dev.tty.ldisc_autoload = 0` |
 | `extra_sysctl` | `{}` (map of `key = "value"`) |
+
+`restrict_ptrace` uses scope `1`: a process may trace only its own
+descendants, so `gdb ./prog` and `strace cmd` keep working without root, while
+attaching to an unrelated running process (`gdb -p`, `strace -p`, `py-spy
+--pid`) needs `sudo`. Set it to `false` if a non-root user must attach.
+
+`kernel.unprivileged_bpf_disabled = 1` is one-way: the kernel does not lower it
+again before a reboot, so `rollback` removes the setting but the running value
+stays until then.
+
+`extra_sysctl` is written last and overrides a built-in key. anvil leaves
+`kernel.kexec_load_disabled` (breaks kexec and kdump), `kernel.perf_event_paranoid`
+(breaks profilers) and the unprivileged user-namespace switches (break rootless
+containers) to you: add them there if the host can take them.
 
 ### `[kernel_modules]` (modprobe blacklist)
 

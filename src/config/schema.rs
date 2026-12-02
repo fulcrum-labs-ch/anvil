@@ -273,6 +273,18 @@ pub struct KernelSection {
     /// operator must ask for it explicitly.
     #[serde(default)]
     pub disable_ipv6: bool,
+    /// `kernel.yama.ptrace_scope = 1`: a process may only trace its own
+    /// descendants, so a debugger still works on what it starts.
+    #[serde(default = "t")]
+    pub restrict_ptrace: bool,
+    /// `kernel.unprivileged_bpf_disabled = 1` (one-way until reboot) and
+    /// `net.core.bpf_jit_harden = 2`.
+    #[serde(default = "t")]
+    pub restrict_unprivileged_bpf: bool,
+    /// ASLR, link/FIFO/regular-file protections, no tty line-discipline
+    /// autoload.
+    #[serde(default = "t")]
+    pub self_protection: bool,
     #[serde(default)]
     pub extra_sysctl: BTreeMap<String, String>,
     #[serde(default)]

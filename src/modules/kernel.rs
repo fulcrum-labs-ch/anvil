@@ -1,6 +1,6 @@
 //! The `kernel` module (R68): a sysctl drop-in applying network hardening, the
-//! dmesg/kernel-pointer restrictions and any operator-supplied `extra_sysctl`,
-//! loaded with `sysctl --system`.
+//! dmesg/kernel-pointer restrictions, the kernel self-protection keys (#13)
+//! and any operator-supplied `extra_sysctl`, loaded with `sysctl --system`.
 //!
 //! The load is expressed as a [`ReloadGuard`] rather than a [`ManagedCommand`]
 //! on purpose: `sysctl --system` reads the drop-in we write, so it must run
@@ -57,6 +57,34 @@ const DMESG_RESTRICT: (&str, &str) = ("kernel.dmesg_restrict", "1");
 /// `restrict_kernel_pointers` key/value (Fixed Contract).
 const KPTR_RESTRICT: (&str, &str) = ("kernel.kptr_restrict", "2");
 
+/// `restrict_ptrace` key/value (Fixed Contract). `1`, not `2`/`3`: a process
+/// may still trace its own descendants, so `gdb ./prog` and `strace cmd` keep
+/// working for unprivileged users (the coding agents); only attaching to an
+/// unrelated running process needs root.
+const PTRACE_SCOPE: (&str, &str) = ("kernel.yama.ptrace_scope", "1");
+
+/// `restrict_unprivileged_bpf` keys (Fixed Contract). `unprivileged_bpf_disabled
+/// = 1` is one-way: the kernel refuses to lower it again until reboot.
+const UNPRIVILEGED_BPF: &[(&str, &str)] = &[
+    ("kernel.unprivileged_bpf_disabled", "1"),
+    ("net.core.bpf_jit_harden", "2"),
+];
+
+/// `self_protection` keys (Fixed Contract): the KSPP/Lynis settings that are
+/// already the Debian/Ubuntu default or stricter by one step. Deliberately not
+/// here, because they break working hosts: `kernel.kexec_load_disabled`
+/// (kexec/kdump, one-way), `kernel.perf_event_paranoid` (profilers; Ubuntu's
+/// default is already stricter) and the unprivileged-userns switches (rootless
+/// containers and sandboxes). Those stay in `extra_sysctl`.
+const SELF_PROTECTION: &[(&str, &str)] = &[
+    ("kernel.randomize_va_space", "2"),
+    ("fs.protected_hardlinks", "1"),
+    ("fs.protected_symlinks", "1"),
+    ("fs.protected_fifos", "2"),
+    ("fs.protected_regular", "2"),
+    ("dev.tty.ldisc_autoload", "0"),
+];
+
 pub struct KernelModule {
     cfg: KernelSection,
 }
@@ -92,6 +120,24 @@ impl KernelModule {
             lines.push("# kernel pointer restriction (restrict_kernel_pointers)".into());
             lines.push(format!("{} = {}", KPTR_RESTRICT.0, KPTR_RESTRICT.1));
         }
+        if c.restrict_ptrace {
+            lines.push("# ptrace restricted to descendants (restrict_ptrace)".into());
+            lines.push(format!("{} = {}", PTRACE_SCOPE.0, PTRACE_SCOPE.1));
+        }
+        if c.restrict_unprivileged_bpf {
+            lines.push("# unprivileged BPF off (restrict_unprivileged_bpf)".into());
+            for &(k, v) in UNPRIVILEGED_BPF {
+                lines.push(format!("{k} = {v}"));
+            }
+        }
+        if c.self_protection {
+            lines.push("# kernel self-protection (self_protection)".into());
+            for &(k, v) in SELF_PROTECTION {
+                lines.push(format!("{k} = {v}"));
+            }
+        }
+        // Last on purpose: sysctl applies the file top to bottom, so an
+        // operator key overrides a built-in one.
         if !c.extra_sysctl.is_empty() {
             lines.push("# extra_sysctl".into());
             // BTreeMap iterates in sorted key order → deterministic output.
@@ -157,6 +203,9 @@ mod tests {
             restrict_dmesg: true,
             restrict_kernel_pointers: true,
             disable_ipv6: false,
+            restrict_ptrace: true,
+            restrict_unprivileged_bpf: true,
+            self_protection: true,
             extra_sysctl: BTreeMap::new(),
             order_override: Default::default(),
         }
@@ -197,6 +246,70 @@ mod tests {
         assert!(!none.contains("kernel.kptr_restrict"));
         // Always keeps its managed header so the file is never empty.
         assert!(none.contains("Managed by anvil"));
+    }
+
+    #[test]
+    fn self_protection_keys_are_on_by_default_with_safe_values() {
+        let content = module(|_| {}).desired_content();
+        for needle in [
+            // 1, never 2/3: a debugger may still trace the children it starts.
+            "kernel.yama.ptrace_scope = 1",
+            "kernel.unprivileged_bpf_disabled = 1",
+            "net.core.bpf_jit_harden = 2",
+            "kernel.randomize_va_space = 2",
+            "fs.protected_hardlinks = 1",
+            "fs.protected_symlinks = 1",
+            "fs.protected_fifos = 2",
+            "fs.protected_regular = 2",
+            "dev.tty.ldisc_autoload = 0",
+        ] {
+            assert!(content.lines().any(|l| l == needle), "missing {needle:?}");
+        }
+        // Left to the operator: these break kexec/kdump, profilers and
+        // rootless containers.
+        for absent in ["kexec_load_disabled", "perf_event_paranoid", "userns"] {
+            assert!(!content.contains(absent), "{absent} must stay opt-in");
+        }
+    }
+
+    #[test]
+    fn self_protection_groups_are_independent() {
+        let no_ptrace = module(|c| c.restrict_ptrace = false).desired_content();
+        assert!(!no_ptrace.contains("ptrace_scope"));
+        assert!(no_ptrace.contains("kernel.unprivileged_bpf_disabled"));
+        assert!(no_ptrace.contains("fs.protected_fifos"));
+
+        let no_bpf = module(|c| c.restrict_unprivileged_bpf = false).desired_content();
+        assert!(!no_bpf.contains("bpf"));
+        assert!(no_bpf.contains("kernel.yama.ptrace_scope"));
+
+        let no_self = module(|c| c.self_protection = false).desired_content();
+        for absent in ["randomize_va_space", "fs.protected_", "ldisc_autoload"] {
+            assert!(!no_self.contains(absent), "{absent}");
+        }
+        assert!(no_self.contains("kernel.yama.ptrace_scope"));
+    }
+
+    #[test]
+    fn extra_sysctl_overrides_a_built_in_key() {
+        // sysctl applies a file top to bottom, so the operator's line must
+        // come last to win (e.g. ptrace_scope = 2 on a host with no debuggers).
+        let content = module(|c| {
+            c.extra_sysctl
+                .insert("kernel.yama.ptrace_scope".into(), "2".into());
+        })
+        .desired_content();
+        let built_in = content.find("kernel.yama.ptrace_scope = 1").unwrap();
+        let extra = content.find("kernel.yama.ptrace_scope = 2").unwrap();
+        assert!(built_in < extra);
+    }
+
+    #[test]
+    fn new_keys_are_snapshotted_for_rollback() {
+        let apply = module(|_| {}).declaration().render_apply();
+        for key in ["'kernel.yama.ptrace_scope'", "'fs.protected_regular'"] {
+            assert!(apply.contains(key), "{key} not in the sysctl snapshot");
+        }
     }
 
     #[test]
