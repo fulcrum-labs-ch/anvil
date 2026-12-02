@@ -116,6 +116,12 @@ Two different wishes, two different ways:
      (for example `[podman]`, or `[containers]` with `runtime = "podman"`),
      even where the config would validate without it.
   2. Run `anvil rollback --only <module>` with the same `-c` and `--host`.
+     For `users`, the lockout guard checks every host in the config, before
+     `--host` narrows them: if any host logs in as an account from
+     `[users] create`, the rollback is refused for all of them. To roll back
+     `users` on one host anyway, use a separate config holding only that host
+     and the `[users]` section as it was applied, logging in as an account
+     the rollback does not remove.
   3. Delete those sections again, except any that a remaining module still
      needs.
 
