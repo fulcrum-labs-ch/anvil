@@ -177,6 +177,12 @@ pub struct Declaration {
     pub rollback_first: Option<String>,
     /// Optional guarded reload evaluated after all files/commands.
     pub reload: Option<ReloadGuard>,
+    /// More of the guarded reload, run after [`ReloadGuard::reload`] in
+    /// apply only (a failure reverts like one of the reload). Rollback
+    /// re-runs the reload without it, so a credential it needs (forgejo's
+    /// admin password) never reaches a rollback script, which the host keeps
+    /// (#39).
+    pub apply_only_reload: Option<String>,
     /// Module-authored cleanup run last in apply only, after the reload
     /// succeeded (never in rollback), e.g. images a restart just released.
     /// Must not fail the apply.
@@ -246,6 +252,12 @@ impl Declaration {
 
     pub fn guarded_reload(mut self, r: ReloadGuard) -> Self {
         self.reload = Some(r);
+        self
+    }
+
+    /// See [`Declaration::apply_only_reload`].
+    pub fn apply_only_reload(mut self, script: impl Into<String>) -> Self {
+        self.apply_only_reload = Some(script.into());
         self
     }
 
@@ -545,7 +557,10 @@ impl Declaration {
             s.push_str(&render_file_apply(f));
         }
         if let Some(guard) = &self.reload {
-            s.push_str(&render_reload_guard(guard));
+            s.push_str(&render_reload_guard(
+                guard,
+                self.apply_only_reload.as_deref(),
+            ));
         }
         if let Some(after) = &self.after_apply {
             s.push_str(after);
@@ -845,12 +860,15 @@ fn render_command_apply(c: &ManagedCommand) -> String {
 /// *modified* are restored from their `.anvil.bak` backups (paths registered
 /// by module commands without a backup are removed likewise). It then reports
 /// FAILED and exits 1 **without** a successful reload.
-fn render_reload_guard(g: &ReloadGuard) -> String {
+fn render_reload_guard(g: &ReloadGuard, apply_only: Option<&str>) -> String {
     let desc = shell_escape(&g.describe);
+    let more = apply_only
+        .map(|x| format!("\n}} && {{ {x}"))
+        .unwrap_or_default();
     format!(
         "\n# guarded reload: {comment}\n\
          if {{ {validate}\n\
-         }} && {{ {reload}\n\
+         }} && {{ {reload}{more}\n\
          }}; then\n\
          \x20 printf '{ok} %s validated and reloaded\\n' {desc}\n\
          else\n\
@@ -900,6 +918,29 @@ mod tests {
                 "test -e /usr/bin/widget",
                 "apt-get install -y widget",
             ))
+    }
+
+    #[test]
+    fn apply_only_reload_runs_inside_the_guard_in_apply_and_never_in_rollback() {
+        let d = sample()
+            .guarded_reload(ReloadGuard {
+                describe: "demo".into(),
+                validate: "demo -t".into(),
+                reload: "systemctl reload demo".into(),
+            })
+            .apply_only_reload("bootstrap SECRET");
+        let apply = d.render_apply();
+        assert!(
+            apply.contains(
+                "} && { systemctl reload demo\n} && { bootstrap SECRET\n}; then\n  printf 'OK: %s validated"
+            ),
+            "{apply}"
+        );
+        let rb = d.render_rollback();
+        assert!(
+            rb.contains("systemctl reload demo") && !rb.contains("SECRET"),
+            "{rb}"
+        );
     }
 
     #[test]

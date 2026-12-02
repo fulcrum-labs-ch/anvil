@@ -615,15 +615,23 @@ impl ForgejoModule {
                 self.cfg.http_port
             )),
         );
-        if let Some((user, email, pass)) = self.admin() {
-            r.push_str(" && \\\n\x20 ");
-            r.push_str(&self.admin_bootstrap(user, email, pass));
-        }
         r.push_str(
             "\nfi && { [ \"$__fj_ng\" = 0 ] || ! command -v nginx >/dev/null 2>&1 || \
              systemctl reload nginx; }",
         );
         r
+    }
+
+    /// The admin bootstrap, in apply only: it carries the password, which a
+    /// rollback (stored on the host, #39) must not.
+    fn admin_reload(&self) -> Option<String> {
+        self.admin().map(|(user, email, pass)| {
+            format!(
+                "[ ! -f {} ] || {}",
+                self.unit_file(),
+                self.admin_bootstrap(user, email, pass)
+            )
+        })
     }
 
     fn rollback(&self) -> String {
@@ -881,6 +889,9 @@ impl Module for ForgejoModule {
         if let Some(p) = &self.cfg.admin_password {
             // The PATCH body carries it JSON-escaped; redact that form too.
             decl = decl.secret(admin_body(p));
+        }
+        if let Some(admin) = self.admin_reload() {
+            decl = decl.apply_only_reload(admin);
         }
         decl.secret(&self.cfg.secret_key)
             .secret(&self.cfg.internal_token)
@@ -1566,7 +1577,13 @@ mod tests {
 
     #[test]
     fn reload_restarts_on_change_waits_for_health_then_creates_admin() {
-        let r = decl(true).reload.unwrap().reload;
+        let d = decl(true);
+        // The admin bootstrap runs in apply only: the rollback, which the
+        // host keeps (#39), must not carry the password.
+        assert!(!d.render_rollback().contains("pa ss"));
+        let admin = d.apply_only_reload.clone().unwrap();
+        assert!(admin.starts_with("[ ! -f /etc/systemd/system/forgejo.service ] || { "));
+        let r = format!("{}\n{admin}", d.reload.unwrap().reload);
         let restart = r.find("systemctl restart forgejo").unwrap();
         let health = r.find("http://127.0.0.1:3000/api/healthz").unwrap();
         let create = r
@@ -1592,11 +1609,9 @@ mod tests {
             }),
             true,
         )
-        .declaration()
-        .reload
-        .unwrap()
-        .reload;
-        assert!(!r.contains("admin user create"));
+        .declaration();
+        assert_eq!(r.apply_only_reload, None);
+        assert!(!r.render_apply().contains("admin user create"));
     }
 
     /// Runs the bootstrap with `runuser`/`curl`/`base64` stubbed.
@@ -1877,14 +1892,14 @@ mod tests {
             "{ [ ! -f /etc/forgejo/compose.yaml ] || docker compose -p forgejo -f /etc/forgejo/compose.yaml \
              --env-file /etc/forgejo/compose.env config -q; }"
         ));
-        assert!(r
-            .reload
-            .contains("docker exec forgejo /app/gitea/gitea --work-path /var/lib/forgejo --config /etc/forgejo/app.ini admin user create --admin --random-password"));
+        assert!(d.apply_only_reload.as_ref().unwrap().contains("docker exec forgejo /app/gitea/gitea --work-path /var/lib/forgejo --config /etc/forgejo/app.ini admin user create --admin --random-password"));
         assert!(r
             .reload
             .contains("/etc/forgejo/compose.yaml|/etc/forgejo/compose.env|/etc/containers/systemd/forgejo.container) __fj_restart=1"));
-        assert!(r
-            .reload
+        assert!(d
+            .apply_only_reload
+            .as_ref()
+            .unwrap()
             .contains("docker exec forgejo /app/gitea/gitea --work-path"));
         assert!(r.reload.contains("(docker logs forgejo)"));
         // Native has none of it, but takes a leftover compose project down first.
@@ -2126,11 +2141,13 @@ mod tests {
         assert!(r
             .reload
             .contains(&format!("if [ -f {QUADLET_PATH} ]; then")));
-        assert!(r.reload.contains(
+        assert!(d.apply_only_reload.as_ref().unwrap().contains(
             "podman exec forgejo /app/gitea/gitea --work-path /var/lib/forgejo --config /etc/forgejo/app.ini admin user create --admin --random-password"
         ));
-        assert!(r
-            .reload
+        assert!(d
+            .apply_only_reload
+            .as_ref()
+            .unwrap()
             .contains("podman exec forgejo /app/gitea/gitea --work-path"));
         assert!(!r.reload.contains("compose -p forgejo down"));
         let rb = d.render_rollback();
