@@ -1113,6 +1113,28 @@ mod tests {
         }
     }
 
+    /// #39: a profile change must never make `apply` remove anything, so no
+    /// built-in profile may enable an app.
+    #[test]
+    fn no_builtin_profile_enables_an_app() {
+        let dir = tmp();
+        for name in BUILTIN_PROFILES {
+            let p = write(
+                &dir,
+                &format!("no-app-{name}.toml"),
+                &format!("profile = \"{name}\"\n[host]\naddress = \"h\"\nuser = \"u\"\n"),
+            );
+            let plan = crate::modules::Plan::build(&load(&p).unwrap()).unwrap();
+            for id in &plan.order {
+                assert_ne!(
+                    crate::modules::class_of(id),
+                    Some(crate::modules::Class::App),
+                    "profile {name} enables app {id}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn builtin_profile_module_sets_match_their_intent() {
         let dir = tmp();

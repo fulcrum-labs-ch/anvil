@@ -357,6 +357,54 @@ pub trait Module {
     fn declaration(&self) -> Declaration;
 }
 
+/// What `apply` may do with a module that is recorded on a host but has left
+/// the plan (docs/design/section-removal.md, "Module classes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Reaching the host: never removed by `apply`.
+    Access,
+    /// Hardening: never removed by `apply`.
+    Hardening,
+    /// Shared by other modules: never removed by `apply`.
+    Engine,
+    /// A service with data: removed by `apply` after confirmation, data kept.
+    App,
+    /// Nothing anvil can undo; cleaned up by hand.
+    NoRollback,
+}
+
+impl Class {
+    /// Stable machine string, stored in the host's registry `meta`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Access => "access",
+            Class::Hardening => "hardening",
+            Class::Engine => "engine",
+            Class::App => "app",
+            Class::NoRollback => "no-rollback",
+        }
+    }
+}
+
+/// The class of module `id`; `None` for an id this version does not know
+/// (an entry left by a renamed or retired module).
+pub fn class_of(id: &str) -> Option<Class> {
+    Some(match id {
+        "users" | "sshd" | "ssh_crypto" | "pam" | "firewall" | "tailscale" | "headscale"
+        | "netcup" => Class::Access,
+        "sudo" | "kernel" | "kernel_modules" | "process" | "dns" | "suid" | "cron"
+        | "filesystem" | "auditd" | "journald" | "fail2ban" | "crowdsec" | "updates" | "tls" => {
+            Class::Hardening
+        }
+        "docker" | "podman" | "apps_resources" | "ci_resources" => Class::Engine,
+        "containers" | "itsaplan" | "forgejo" | "greptimedb" | "caddy" | "vector" | "beszel"
+        | "restic" | "github_runner" | "forgejo_runner" | "coding_agents" => Class::App,
+        "packages" | "lynis" | "hetzner" => Class::NoRollback,
+        p if p.starts_with("plugin::") => Class::NoRollback,
+        _ => return None,
+    })
+}
+
 /// Construct a module instance for `id` from `config`, if that module is
 /// implemented in this scaffold.
 fn build_module(id: &str, config: &Config) -> Option<Box<dyn Module>> {
@@ -619,6 +667,48 @@ mod tests {
 
     fn cfg(toml: &str) -> Config {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn every_module_has_a_class() {
+        // A new module must choose what `apply` may do once its section is gone.
+        for id in crate::config::MODULE_IDS {
+            assert!(class_of(id).is_some(), "module {id} has no class");
+        }
+        assert_eq!(class_of("plugin::x"), Some(Class::NoRollback));
+        assert_eq!(class_of("retired"), None);
+        // Pinned per class, so a module cannot drift into `App` unnoticed.
+        for (id, class, s) in [
+            ("sshd", Class::Access, "access"),
+            ("kernel", Class::Hardening, "hardening"),
+            ("docker", Class::Engine, "engine"),
+            ("containers", Class::App, "app"),
+            ("packages", Class::NoRollback, "no-rollback"),
+        ] {
+            assert_eq!(class_of(id), Some(class), "{id}");
+            assert_eq!(class.as_str(), s);
+        }
+        let apps: Vec<&str> = crate::config::MODULE_IDS
+            .iter()
+            .copied()
+            .filter(|id| class_of(id) == Some(Class::App))
+            .collect();
+        assert_eq!(
+            apps,
+            [
+                "containers",
+                "forgejo",
+                "greptimedb",
+                "itsaplan",
+                "vector",
+                "beszel",
+                "caddy",
+                "github_runner",
+                "forgejo_runner",
+                "restic",
+                "coding_agents"
+            ]
+        );
     }
 
     #[test]

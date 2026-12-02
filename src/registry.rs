@@ -1,0 +1,308 @@
+//! The per-host record of applied modules (#39, docs/design/section-removal.md):
+//! `/var/lib/anvil/applied/<module>/` holds `meta` and, for a remote module
+//! whose rollback may be kept on the host, `rollback.sh`. Only the control
+//! plane writes or deletes an entry, each in a remote step of its own; probes
+//! never touch it. This file renders those steps; `cli.rs` runs them.
+
+use crate::engine::{parse_apply, ApplyStatus, Declaration};
+use crate::escape::{shell_escape, shell_escape_join};
+
+/// Where the registry lives on a host. `ANVIL_STATE_DIR` relocates its parent
+/// for tests, as for [`crate::engine::CREATED_LIST`].
+pub const APPLIED_DIR: &str = "/var/lib/anvil/applied";
+/// Last line of every registry step that finished, and of a rollback whose
+/// script returned 0. Its absence means the step did not complete.
+pub const DONE: &str = "anvil-registry: done";
+/// Header line of a stored rollback naming the accounts its `users` guard
+/// checks against the login account.
+pub const GUARD_HEADER: &str = "# anvil-guard-accounts:";
+
+/// One module's registry entry, rendered once per run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    pub class: &'static str,
+    /// `None`: `meta` only (a local module, or a rollback marked not to store).
+    pub script: Option<String>,
+}
+
+impl Entry {
+    pub fn new(decl: &Declaration, class: &'static str) -> Entry {
+        // A script stored on a host must never run on the operator's machine.
+        let keep = !decl.runs_locally && !decl.rollback_not_stored;
+        Entry {
+            id: decl.module_id.clone(),
+            class,
+            script: keep.then(|| stored_rollback(decl)),
+        }
+    }
+}
+
+/// The module's rollback with the guard inputs in its header (after the
+/// shebang), so script and guard always come from the same apply.
+pub fn stored_rollback(decl: &Declaration) -> String {
+    let rb = decl.render_rollback();
+    let (first, rest) = rb.split_once('\n').unwrap_or((&rb, ""));
+    format!(
+        "{first}\n{GUARD_HEADER} {}\n{rest}",
+        decl.guard_accounts.join(" ")
+    )
+}
+
+/// Opening lines of a registry step: strict mode, a name for logs, `__d`.
+fn prologue(step: &str) -> String {
+    format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\n# anvil registry: {step}\n\
+         __d=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"\n"
+    )
+}
+
+/// Take the registry lock, so an entry is never half-written by two runs.
+const LOCK: &str = "exec 9>\"$__d/.lock\"\nflock 9\n";
+
+/// Hash of the entry's script, or of `meta` for an entry without one.
+const ENTRY_HASH: &str = "__f=\"$__e/rollback.sh\"\n[ -f \"$__f\" ] || __f=\"$__e/meta\"\n";
+
+/// The config file name for `meta`: base name only, inert characters only.
+fn config_label(config: &std::path::Path) -> String {
+    config
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._+-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Write `entries` in one step: `meta` (version, UTC time, class, config file
+/// name) and `rollback.sh` (0600) or none, each through a temp file renamed
+/// over the old one, so an interrupted write leaves the previous file whole.
+pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
+    let mut s = prologue("record");
+    s.push_str(
+        "mkdir -p \"${ANVIL_STATE_DIR:-/var/lib/anvil}\"\n\
+         [ ! -L \"$__d\" ] || { echo \"anvil: $__d is a symlink; refusing\" >&2; exit 1; }\n\
+         [ -d \"$__d\" ] || mkdir -m 0700 \"$__d\"\n\
+         chmod 0700 \"$__d\"\n",
+    );
+    s.push_str(LOCK);
+    s.push_str("umask 077\n__at=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n");
+    let version = shell_escape(env!("CARGO_PKG_VERSION"));
+    let config = shell_escape(&config_label(config));
+    for e in entries {
+        s.push_str(&format!(
+            "__e=\"$__d\"/{id}\n\
+             [ ! -L \"$__e\" ] || {{ echo \"anvil: $__e is a symlink; refusing\" >&2; exit 1; }}\n\
+             mkdir -p \"$__e\"\n",
+            id = shell_escape(&e.id)
+        ));
+        match &e.script {
+            Some(script) => s.push_str(&format!(
+                "__t=$(mktemp \"$__e/.rollback.XXXXXX\")\n\
+                 printf '%s' {b64} | base64 -d > \"$__t\"\n\
+                 chmod 0600 \"$__t\"\n\
+                 mv -f \"$__t\" \"$__e/rollback.sh\"\n",
+                b64 = shell_escape(&crate::engine::b64(script)),
+            )),
+            None => s.push_str("rm -f \"$__e/rollback.sh\"\n"),
+        }
+        s.push_str(&format!(
+            "__t=$(mktemp \"$__e/.meta.XXXXXX\")\n\
+             printf 'version=%s\\napplied_at=%s\\nclass=%s\\nconfig=%s\\n' {version} \"$__at\" {class} {config} > \"$__t\"\n\
+             chmod 0600 \"$__t\"\n\
+             mv -f \"$__t\" \"$__e/meta\"\n",
+            class = shell_escape(e.class),
+        ));
+    }
+    s.push_str(&format!("printf '%s\\n' {}\n", shell_escape(DONE)));
+    s
+}
+
+/// Read-only: print `<id>\t<sha256>` for each of `ids` that has an entry.
+pub fn render_hashes(ids: &[&str]) -> String {
+    let mut s = prologue("hashes");
+    s.push_str(&format!(
+        "for __id in {ids}; do\n\
+         __e=\"$__d/$__id\"\n\
+         {ENTRY_HASH}\
+         if [ -f \"$__f\" ]; then printf '%s\\t%s\\n' \"$__id\" \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\"; fi\n\
+         done\n\
+         printf '%s\\n' {done}\n",
+        ids = shell_escape_join(ids),
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
+/// The hashes [`render_hashes`] printed, for `ids` only and only well-formed:
+/// output from the host is untrusted.
+pub fn parse_hashes(stdout: &str, ids: &[&str]) -> Vec<(String, String)> {
+    stdout
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(id, h)| {
+            ids.contains(id)
+                && h.len() == 64
+                && h.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .map(|(id, h)| (id.to_string(), h.to_string()))
+        .collect()
+}
+
+/// Delete `id`'s entry, but only if it still has `hash`: an entry another
+/// run rewrote since is left in place.
+pub fn render_delete(id: &str, hash: &str) -> String {
+    let mut s = prologue("delete");
+    s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
+    s.push_str("if [ -d \"$__e\" ]; then\n");
+    s.push_str(LOCK);
+    s.push_str(ENTRY_HASH);
+    s.push_str(&format!(
+        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ]; then rm -rf -- \"$__e\"; fi\n\
+         fi\n\
+         printf '%s\\n' {done}\n",
+        hash = shell_escape(hash),
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
+/// Run a rollback script in a subshell and print [`DONE`] only after it
+/// returned 0, so a dropped connection or an early failure is never read as
+/// a finished rollback. Not `( … ) && printf`: bash ignores `set -e` inside
+/// a command whose status `&&` tests, and the script would run on past a
+/// failure.
+pub fn wrap_rollback(script: &str) -> String {
+    format!(
+        "set +e\n(\n{script}\n)\n__rc=$?\n\
+         [ \"$__rc\" -ne 0 ] || printf '\\n%s\\n' {}\n\
+         exit \"$__rc\"\n",
+        shell_escape(DONE)
+    )
+}
+
+/// A registry step finished: exit 0 and [`DONE`] as the last line.
+pub fn completed(exit_ok: bool, stdout: &str) -> bool {
+    exit_ok && stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()) == Some(DONE)
+}
+
+/// Proof that a wrapped rollback completed: [`completed`] and no `FAILED:`.
+pub fn rollback_completed(exit_ok: bool, stdout: &str) -> bool {
+    completed(exit_ok, stdout) && parse_apply(stdout) != ApplyStatus::Failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn decl() -> Declaration {
+        Declaration::new("demo").rollback_script("printf 'CHANGED: undone\\n'\n")
+    }
+
+    #[test]
+    fn local_and_marked_modules_store_meta_only() {
+        assert!(Entry::new(&decl(), "app").script.is_some());
+        assert_eq!(Entry::new(&decl().local(), "access").script, None);
+        assert_eq!(
+            Entry::new(&decl().rollback_not_stored(), "app").script,
+            None
+        );
+        let e = Entry::new(&decl(), "app");
+        assert_eq!((e.id.as_str(), e.class), ("demo", "app"));
+    }
+
+    #[test]
+    fn stored_rollback_carries_the_guard_accounts_after_the_shebang() {
+        let d = decl().guard_account("alice").guard_account("ops");
+        let s = stored_rollback(&d);
+        assert!(s.starts_with(
+            "#!/usr/bin/env bash\n# anvil-guard-accounts: alice ops\nset -euo pipefail\n"
+        ));
+        assert!(s.ends_with(&d.render_rollback()[20..]), "{s}");
+        // Without accounts the header is still there: missing means unreadable.
+        assert!(stored_rollback(&decl()).contains("\n# anvil-guard-accounts: \n"));
+    }
+
+    #[test]
+    fn config_label_keeps_only_the_inert_base_name() {
+        assert_eq!(
+            config_label(Path::new("/srv/cfg/harden.toml")),
+            "harden.toml"
+        );
+        assert_eq!(config_label(Path::new("a b$`x'.toml")), "a_b__x_.toml");
+        assert_eq!(config_label(Path::new("/")), "");
+    }
+
+    #[test]
+    fn record_writes_through_a_temp_file_and_ends_with_done() {
+        let e = Entry::new(&decl(), "app");
+        let meta_only = Entry::new(&decl().local(), "access");
+        let s = render_record(&[&e, &meta_only], Path::new("x/h.toml"));
+        let lock = s.find("flock 9").unwrap();
+        let tmp = s.find("mktemp \"$__e/.rollback.XXXXXX\"").unwrap();
+        let mv = s.find("mv -f \"$__t\" \"$__e/rollback.sh\"").unwrap();
+        assert!(lock < tmp && tmp < mv);
+        assert!(s.contains("chmod 0700 \"$__d\""));
+        assert!(s.contains("chmod 0600 \"$__t\""));
+        assert!(
+            s.contains("rm -f \"$__e/rollback.sh\""),
+            "meta-only drops an old script"
+        );
+        assert!(s.contains("'app' 'h.toml'") && s.contains("'access' 'h.toml'"));
+        assert!(s.ends_with("printf '%s\\n' 'anvil-registry: done'\n"));
+    }
+
+    #[test]
+    fn hashes_are_parsed_only_for_asked_ids_and_well_formed() {
+        let h = "a".repeat(64);
+        let out = format!(
+            "sshd\t{h}\nother\t{h}\nkernel\tnot-a-hash\nfirewall\t{}\n{DONE}\n",
+            "A".repeat(64)
+        );
+        assert_eq!(
+            parse_hashes(&out, &["sshd", "kernel", "firewall"]),
+            [("sshd".to_string(), h)]
+        );
+        assert!(
+            render_hashes(&["sshd", "plugin::x"]).contains("for __id in 'sshd' 'plugin::x'; do")
+        );
+    }
+
+    #[test]
+    fn completion_needs_exit_zero_done_last_and_no_failure() {
+        assert!(completed(true, "x\nanvil-registry: done\n\n"));
+        assert!(!completed(false, "anvil-registry: done\n"));
+        assert!(!completed(true, "anvil-registry: done\nmore\n"));
+        assert!(!completed(true, ""));
+        assert!(rollback_completed(
+            true,
+            "CHANGED: x\nanvil-registry: done\n"
+        ));
+        assert!(!rollback_completed(
+            true,
+            "FAILED: x\nanvil-registry: done\n"
+        ));
+        assert!(!rollback_completed(
+            false,
+            "CHANGED: x\nanvil-registry: done\n"
+        ));
+    }
+
+    #[test]
+    fn delete_compares_the_hash_under_the_lock() {
+        let s = render_delete("sshd", "abc");
+        let lock = s.find("flock 9").unwrap();
+        let rm = s.find("= 'abc' ]; then rm -rf -- \"$__e\"; fi").unwrap();
+        assert!(s.contains("__e=\"$__d\"/'sshd'"));
+        assert!(lock < rm);
+        assert!(wrap_rollback("exit 3").starts_with("set +e\n(\nexit 3\n)\n__rc=$?\n"));
+    }
+}

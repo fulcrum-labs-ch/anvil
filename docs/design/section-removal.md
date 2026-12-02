@@ -1,7 +1,7 @@
 # Removing a config section (#39)
 
-Status: **accepted by the owner on 2026-12-02. Nothing here is implemented
-yet;** the implementation plan below is the order of work.
+Status: **accepted by the owner on 2026-12-02. Step 1 (record) is
+implemented;** the implementation plan below is the order of work.
 
 Deleting a section from the config does not undo it: anvil acts only on the
 sections present, and `rollback` builds its module list from the same config.
@@ -255,10 +255,13 @@ probes are not recorded.
   `/var/lib/anvil` is read-only or full can then no longer be changed by
   anvil until that is fixed. The price is accepted: a change anvil cannot
   record is a change it can never report or remove.
-- **Aligned modules** changed nothing in this run. They are recorded in one
-  remote write per host after the probe phase. If that write fails, the host
-  is reported with a failed `record` step and a non-zero exit, and the
-  modules that need converging are not started.
+- **Aligned modules** changed nothing in this run. `apply` probes and
+  converges module by module (a later probe must see an earlier change), so
+  there is no separate probe phase: aligned modules are written together
+  with the next module's record step, or in one final step per host. Once a
+  record step fails, no further module is converged and each is reported
+  `failed`; a failed final step is reported as a failed `record` step.
+  Either way the exit is non-zero.
 - **Replaced atomically.** The new `rollback.sh` is written to a temporary
   file in the same directory and renamed over the old one, so an entry
   always holds exactly one complete script.
@@ -316,6 +319,12 @@ probes are not recorded.
   not removed. A gate test fills every secret field of the wide config with a
   unique sentinel and fails if a sentinel appears in an unmarked rollback
   script.
+- That gate found one more: rollback re-runs a module's guarded reload, and
+  forgejo's reload created the admin with `admin_password`. The owner chose
+  (2026-12-02) to keep forgejo removable: a declaration's
+  `apply_only_reload` runs inside the reload guard in apply only, and
+  forgejo's admin bootstrap moved there. A rollback never needs to create
+  an admin.
 - **Local modules** (`hetzner`, `netcup`): `meta` only. A script stored on a
   host must never run on the operator's machine.
 
@@ -329,7 +338,7 @@ anything.
 | Class | Modules | When it is on the host but not in the plan |
 |---|---|---|
 | **Baseline: access** | users, sshd, ssh_crypto, pam, firewall, tailscale, headscale, netcup | Reported as still on the host. Never removed by `apply`, with no flag to override. |
-| **Baseline: hardening** | kernel, kernel_modules, process, dns, suid, filesystem, auditd, fail2ban, crowdsec, updates, tls | Same. |
+| **Baseline: hardening** | sudo, kernel, kernel_modules, process, dns, suid, cron, filesystem, auditd, journald, fail2ban, crowdsec, updates, tls | Same. `sudo`, `journald` and `cron` landed after this table and were classed here by the owner on 2026-12-02. |
 | **Engine**: shared by other modules | docker, podman, apps_resources, ci_resources | Same: other modules may still depend on it. |
 | **Apps**: services with data | containers, itsaplan, forgejo, greptimedb, caddy, vector, beszel, restic, github_runner, forgejo_runner, coding_agents | Removed by `apply` after confirmation. Data kept. |
 | **No rollback** | packages, lynis, hetzner, plugins (`plugin::<name>`) | Reported as "anvil cannot undo this; clean up by hand", with what to clean up. |

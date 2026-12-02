@@ -625,6 +625,113 @@ fn rollback_never_deletes_a_preexisting_file_anvil_only_chmodded() {
     assert!(std::path::Path::new(&path).exists());
 }
 
+// --- registry of applied modules (#39) ------------------------------------
+
+fn registry_run(state: &str, script: &str) -> (bool, String) {
+    run_script(
+        &format!("ANVIL_STATE_DIR='{state}'\n{script}"),
+        "/nonexistent",
+    )
+}
+
+#[test]
+fn registry_record_replaces_entries_and_delete_needs_the_same_hash() {
+    use fulcrum_anvil::registry::{
+        completed, parse_hashes, render_delete, render_hashes, render_record, Entry,
+    };
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    let state = format!("{}/state", scratch("registry"));
+    let decl = Declaration::new("demo").rollback_script("printf 'CHANGED: v1\\n'\n");
+    let v1 = Entry::new(&decl, "app");
+    let local = Entry::new(&Declaration::new("hetzner").local(), "no-rollback");
+    let (ok, out) = registry_run(&state, &render_record(&[&v1, &local], Path::new("h.toml")));
+    assert!(ok && completed(ok, &out), "{out}");
+    let applied = format!("{state}/applied");
+    assert_eq!(mode_of(&applied), "700");
+    assert_eq!(mode_of(&format!("{applied}/demo/rollback.sh")), "600");
+    assert_eq!(mode_of(&format!("{applied}/demo/meta")), "600");
+    assert_eq!(
+        fs::read_to_string(format!("{applied}/demo/rollback.sh")).unwrap(),
+        v1.script.clone().unwrap()
+    );
+    let meta = fs::read_to_string(format!("{applied}/demo/meta")).unwrap();
+    assert!(meta.starts_with(&format!(
+        "version={}\napplied_at=",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(meta.ends_with("Z\nclass=app\nconfig=h.toml\n"), "{meta}");
+    assert!(!Path::new(&format!("{applied}/hetzner/rollback.sh")).exists());
+
+    // An interrupted write (the rename fails) keeps the previous script whole.
+    let v2 = Entry::new(
+        &Declaration::new("demo").rollback_script("printf 'CHANGED: v2\\n'\n"),
+        "app",
+    );
+    let broken = render_record(&[&v2], Path::new("h.toml")).replace(
+        "# anvil registry: record\n",
+        "# anvil registry: record\nmv() { return 1; }\n",
+    );
+    let (ok, _) = registry_run(&state, &broken);
+    assert!(!ok);
+    assert_eq!(
+        fs::read_to_string(format!("{applied}/demo/rollback.sh")).unwrap(),
+        v1.script.clone().unwrap()
+    );
+
+    let (ok, out) = registry_run(&state, &render_hashes(&["demo", "hetzner", "none"]));
+    assert!(completed(ok, &out), "{out}");
+    let hashes = parse_hashes(&out, &["demo", "hetzner", "none"]);
+    assert_eq!(
+        hashes.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["demo", "hetzner"]
+    );
+    let old = hashes[0].1.clone();
+
+    // Another run rewrote the entry since: the stale hash keeps it.
+    let (ok, _) = registry_run(&state, &render_record(&[&v2], Path::new("h.toml")));
+    assert!(ok);
+    let (ok, out) = registry_run(&state, &render_delete("demo", &old));
+    assert!(completed(ok, &out), "{out}");
+    assert!(Path::new(&format!("{applied}/demo")).exists());
+
+    let (_, out) = registry_run(&state, &render_hashes(&["demo"]));
+    let new = parse_hashes(&out, &["demo"])[0].1.clone();
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new));
+    assert!(completed(ok, &out), "{out}");
+    assert!(!Path::new(&format!("{applied}/demo")).exists());
+    // Deleting what is not there is a finished no-op.
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new));
+    assert!(completed(ok, &out), "{out}");
+}
+
+#[test]
+fn wrapped_rollback_prints_done_only_after_the_script_returned_zero() {
+    use fulcrum_anvil::registry::{rollback_completed, wrap_rollback};
+    if !ready() {
+        return;
+    }
+    let state = scratch("wrap");
+    let ok_script = Declaration::new("demo")
+        .rollback_script("printf 'CHANGED: undone\\n'\n")
+        .render_rollback();
+    let (ok, out) = registry_run(&state, &wrap_rollback(&ok_script));
+    assert!(rollback_completed(ok, &out), "{out}");
+    for bad in [
+        "printf 'CHANGED: half\\n'\nfalse\nprintf 'CHANGED: never\\n'\n",
+        "printf 'FAILED: no\\n'\n",
+        "exit 4\n",
+    ] {
+        let script = Declaration::new("demo")
+            .rollback_script(bad)
+            .render_rollback();
+        let (ok, out) = registry_run(&state, &wrap_rollback(&script));
+        assert!(!rollback_completed(ok, &out), "{bad}: {out}");
+    }
+}
+
 #[test]
 fn a_retried_rollback_never_deletes_a_file_it_restored() {
     // #39: an old manifest lists the path as Created (an earlier run created

@@ -57,12 +57,13 @@ When the task is unclear, stop and ask.
 `A ─► B` means A imports B (production code, tests excluded):
 
 ```text
-cli.rs ─► config/, order.rs, modules/, plugin.rs, engine.rs, diff.rs, report.rs, ssh.rs, local.rs
+cli.rs ─► config/, order.rs, modules/, plugin.rs, engine.rs, diff.rs, report.rs, registry.rs, ssh.rs, local.rs
 config/ ─► modules/ (defaults, validation, registry), plugin.rs
 order.rs ─► config/                  safety edges are hard edges
 modules/ ─► engine.rs, escape.rs, config/ (mod.rs also ─► order.rs, plugin.rs)
 plugin.rs ─► engine.rs, escape.rs, config/
 diff.rs ─► engine.rs, escape.rs      report.rs ─► config/
+registry.rs ─► engine.rs, escape.rs
 engine.rs ─► escape.rs
 ssh.rs ─► config/   local.rs ─► engine.rs, ssh.rs   transport: thin, no logic
 cli, config/, modules/, order, plugin, ssh, local ─► error.rs (AnvilError)
@@ -115,6 +116,9 @@ effect: `docs/design/acceptance.md`.
   `apply.sh`/optional `check.sh`), trust checks, and `{{VAR}}` substitution
   from the bound config section. An enabled plugin becomes a regular
   `Declaration` addressed as `plugin::<name>` in ordering and results.
+- `src/registry.rs` — the per-host record of applied modules
+  (`/var/lib/anvil/applied/<module>/`, #39): record, hash, delete and
+  rollback-wrapper scripts the control plane runs as steps of their own.
 - `src/cli.rs` — clap CLI and command handlers. `src/escape.rs`, `src/error.rs`,
   `src/diff.rs`, `src/report.rs` — quoting, `AnvilError`, diff/report renderers.
 - `docs/diagrams/` — diagram sources (`*.html`, inline SVG) and stills

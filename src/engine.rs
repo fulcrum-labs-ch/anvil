@@ -199,6 +199,14 @@ pub struct Declaration {
     /// Host software this module adds beyond its own files, named by
     /// `check` so it is never a surprise, e.g. "Docker".
     pub installs: Vec<String>,
+    /// The rendered rollback must not be kept on the host (it embeds a
+    /// credential, e.g. a runner's `remove_token`): the registry stores only
+    /// `meta` for this module (#39).
+    pub rollback_not_stored: bool,
+    /// Login accounts whose access this module's rollback removes (`users`).
+    /// Kept in the header of the stored rollback so `rollback` can refuse to
+    /// lock out the account anvil logs in as without the config (#39).
+    pub guard_accounts: Vec<String>,
 }
 
 impl Declaration {
@@ -292,6 +300,18 @@ impl Declaration {
             }
         }
         s
+    }
+
+    /// See [`Declaration::rollback_not_stored`].
+    pub fn rollback_not_stored(mut self) -> Self {
+        self.rollback_not_stored = true;
+        self
+    }
+
+    /// See [`Declaration::guard_accounts`].
+    pub fn guard_account(mut self, name: impl Into<String>) -> Self {
+        self.guard_accounts.push(name.into());
+        self
     }
 
     /// Mark this declaration as running on the operator's machine instead of
@@ -402,7 +422,7 @@ fn header(module_id: &str) -> String {
     )
 }
 
-fn b64(content: &str) -> String {
+pub(crate) fn b64(content: &str) -> String {
     B64.encode(content.as_bytes())
 }
 
