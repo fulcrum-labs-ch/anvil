@@ -165,30 +165,28 @@ probes are not recorded.
   <module-id>/
     meta          anvil version, UTC time of last apply, class
     rollback.sh   root:root 0600; exactly render_rollback() of that run
-    pending/      earlier rollback scripts, only while a converge is unfinished
 ```
 
 - **Recorded before the first change.** A module that needs converging
   writes its entry at the top of its apply script, ahead of the first
   command. If that write fails the script reports `FAILED:` and changes
   nothing. An interrupted or failed converge is therefore always on record.
-- **Earlier scripts are kept until a converge succeeds.** That write moves
-  an existing `rollback.sh` into `pending/` under a new name (identical
-  content is stored once) and never overwrites or deletes what is already
-  there, so any number of interrupted attempts keep every script. Only the
-  end of a successful apply script empties `pending/`. While it holds
-  anything the host may still carry state of an earlier config (a renamed
-  compose project, say), so removal runs `rollback.sh` and then every
-  pending script, newest first. Rollback scripts are safe to re-run, and
-  each acts only on what it finds on the host.
+- **Replaced atomically.** The new `rollback.sh` is written to a temporary
+  file in the same directory and renamed over the old one, so an entry
+  always holds exactly one complete script.
+- **One script, the latest config.** The entry covers the config of the last
+  apply that reached the module, finished or not. Items that an earlier
+  config had and this one dropped (a renamed compose project) are not in it.
+  That is the gap inside a section (open question 8), and it is the same
+  whether the apply that dropped them completed or was interrupted. Keeping
+  and replaying older scripts was considered and rejected for this design:
+  two scripts over the same path can undo each other's restore.
 - A module probed aligned changed nothing in this run; those are recorded in
   one remote write per host right after the probe phase. If the run is cut
   short before it, the next apply records them.
 - Probes never write, so `check`, `status` and `diff` stay strictly
   read-only.
-- Refreshed on every apply: after a successful apply the stored script
-  matches the applied config. It does not cover items that a *completed*
-  apply dropped from a section that stays (open question 8).
+- Refreshed on every apply.
 - `anvil rollback` of a module (configured or orphaned) deletes its entry on
   success. The next apply writes it again if the section is still there.
 - **Secrets are never stored.** The config and the apply script are never
@@ -327,8 +325,8 @@ the inventory. `restic` is removable but its warning says that backups stop.
 
 - **Engine/unit:** the record step's content and modes; in the apply script
   it precedes the first command and a failed write stops the script; the
-  earlier scripts survive two interrupted converges in a row and are gone
-  after a successful one; entry removed after rollback; secret-bearing and local declarations store `meta` only.
+  script is replaced by rename and an interrupted write leaves the old one
+  intact; entry removed after rollback; secret-bearing and local declarations store `meta` only.
 - **Generated-bash gate** (`tests/generated_bash.rs`): record script and
   stored-script runner parse under `bash -n` for the wide config; the
   sentinel-secret test above.
@@ -396,7 +394,9 @@ Until step 3 ships, the documented rule stays: run
 7. **Legacy hosts.** Is best-effort detection from old manifests wanted, or
    is "the first apply with the new version starts the record" enough?
 8. **Inside a section.** Compose projects, runners and accounts removed from
-   a section that stays are left behind the same way. Separate issue, or
-   extend this design (compare the stored script with the new one)?
+   a section that stays are left behind the same way, also when the apply
+   that dropped them was interrupted. Separate issue (recommended), or extend
+   this design? A solution has to record per item, not per module: replaying
+   older module scripts is not safe.
 9. **Stored scripts with config names** in `/var/lib/anvil/applied` (root
    only): acceptable?
