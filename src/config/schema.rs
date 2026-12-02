@@ -501,6 +501,29 @@ impl CrowdsecSection {
     }
 }
 
+// --- [journald] (#13, CIS 6.1) ----------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournaldSection {
+    /// `Storage=persistent`: the journal survives a reboot.
+    #[serde(default = "t")]
+    pub persistent: bool,
+    /// `SystemMaxUse=`: disk cap for the journal (`"500M"`, `"1G"`); `""`
+    /// keeps journald's own limit. journald deletes the oldest entries above it.
+    #[serde(default = "default_journald_system_max_use")]
+    pub system_max_use: String,
+    /// `Compress=yes`.
+    #[serde(default = "t")]
+    pub compress: bool,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
+fn default_journald_system_max_use() -> String {
+    "1G".into()
+}
+
 // --- [auditd] (R37) ---------------------------------------------------------
 
 /// The rule sets the auditd module actually ships. Single source of truth:
@@ -2138,6 +2161,16 @@ jwt_secret = "j"
         assert_eq!(p.pass_max_days, 365);
         assert_eq!(p.pass_min_days, 1);
         assert_eq!(p.pass_warn_age, 7);
+    }
+
+    #[test]
+    fn journald_defaults_are_pinned() {
+        let j: JournaldSection = empty();
+        assert!(j.persistent && j.compress);
+        assert_eq!(j.system_max_use, "1G");
+        let set: JournaldSection =
+            toml::from_str("persistent = false\nsystem_max_use = \"\"\ncompress = false").unwrap();
+        assert!(!set.persistent && !set.compress && set.system_max_use.is_empty());
     }
 
     #[test]

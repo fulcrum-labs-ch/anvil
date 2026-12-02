@@ -44,6 +44,7 @@ const CIS_CATEGORIES: &[(&str, &str)] = &[
     ("hetzner", "3 Network Configuration"),
     ("netcup", "3 Network Configuration"),
     ("auditd", "4 Logging and Auditing"),
+    ("journald", "4 Logging and Auditing"),
     ("lynis", "4 Logging and Auditing"),
     ("vector", "4 Logging and Auditing"),
     ("beszel", "2 Services"),

@@ -24,6 +24,7 @@ pub mod greptimedb;
 pub mod headscale;
 pub mod hetzner;
 pub mod itsaplan;
+pub mod journald;
 pub mod kernel;
 pub mod kernel_modules;
 pub mod lynis;
@@ -397,6 +398,7 @@ fn build_module(id: &str, config: &Config) -> Option<Box<dyn Module>> {
         "suid" => m!(suid, suid::SuidModule::new),
         "filesystem" => m!(filesystem, filesystem::FilesystemModule::new),
         "auditd" => m!(auditd, auditd::AuditdModule::new),
+        "journald" => m!(journald, journald::JournaldModule::new),
         "lynis" => m!(lynis, lynis::LynisModule::new),
         // fail2ban's sshd jail must watch the effective SSH port, not blindly
         // assume 22. With a tailnet, its addresses are never banned (nor by
