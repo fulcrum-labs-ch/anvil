@@ -1094,7 +1094,7 @@ mod tests {
                 "{stubs}{}",
                 m.install_command()
                     .converge
-                    .replace(SERVED_PATH, "/nonexistent/anvil-test/served")
+                    .replace("/var/lib/anvil", "/nonexistent/anvil-test")
             ))
             .output()
             .unwrap();
@@ -1348,7 +1348,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("db.sqlite");
         let dbs = db.to_string_lossy().into_owned();
-        let served = dir.join("served");
+        let served = dir.join("headscale-served");
         // `serving`: headscale is active on the installed binary, holding
         // `open` open.
         let fd = dir.join("fd");
@@ -1380,7 +1380,7 @@ mod tests {
                     serving = if serving { "true" } else { "false" },
                     detect = gate
                         .detect
-                        .replace(SERVED_PATH, &served.to_string_lossy())
+                        .replace("/var/lib/anvil", &dir.to_string_lossy())
                         .replace(
                             "/proc/${__hs_pid:-0}/fd/",
                             &format!("{}/", fd.to_string_lossy())
@@ -1389,7 +1389,7 @@ mod tests {
                     install = m
                         .install_command()
                         .converge
-                        .replace(SERVED_PATH, &served.to_string_lossy()),
+                        .replace("/var/lib/anvil", &dir.to_string_lossy()),
                 );
                 let out = std::process::Command::new("bash")
                     .args(["-c", &script])
