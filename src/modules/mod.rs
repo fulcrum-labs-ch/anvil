@@ -9,6 +9,7 @@ pub mod caddy;
 pub mod ci_resources;
 pub mod coding_agents;
 pub mod containers;
+pub mod cron;
 pub mod crowdsec;
 pub mod dns;
 pub mod docker;
@@ -396,6 +397,7 @@ fn build_module(id: &str, config: &Config) -> Option<Box<dyn Module>> {
         "process" => m!(process, process::ProcessModule::new),
         "dns" => m!(dns, dns::DnsModule::new),
         "suid" => m!(suid, suid::SuidModule::new),
+        "cron" => m!(cron, cron::CronModule::new),
         "filesystem" => m!(filesystem, filesystem::FilesystemModule::new),
         "auditd" => m!(auditd, auditd::AuditdModule::new),
         "journald" => m!(journald, journald::JournaldModule::new),

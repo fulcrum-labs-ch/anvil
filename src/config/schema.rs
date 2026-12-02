@@ -319,6 +319,25 @@ pub struct SshCryptoSection {
     pub order_override: OrderOverride,
 }
 
+// --- [cron] (#13, CIS 5.1) --------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CronSection {
+    /// `/etc/cron.allow` = `root`: only root may run `crontab`.
+    #[serde(default = "t")]
+    pub restrict_crontab: bool,
+    /// `/etc/at.allow` = `root`: only root may run `at`.
+    #[serde(default = "t")]
+    pub restrict_at: bool,
+    /// `/etc/crontab` and the `/etc/cron.*` directories: `root:root`, no
+    /// group/other access.
+    #[serde(default = "t")]
+    pub restrict_permissions: bool,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
 // --- [suid] (R31) -----------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

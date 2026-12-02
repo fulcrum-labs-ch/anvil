@@ -48,6 +48,7 @@ const CIS_CATEGORIES: &[(&str, &str)] = &[
     ("lynis", "4 Logging and Auditing"),
     ("vector", "4 Logging and Auditing"),
     ("beszel", "2 Services"),
+    ("cron", "5 Access, Authentication and Authorization"),
     ("sshd", "5 Access, Authentication and Authorization"),
     ("ssh_crypto", "5 Access, Authentication and Authorization"),
     ("pam", "5 Access, Authentication and Authorization"),
