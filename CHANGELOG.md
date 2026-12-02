@@ -298,7 +298,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   line-discipline autoload). A host with `[kernel]` gets them on the next
   `apply`. With ptrace scope `1` a debugger still traces what it starts;
   attaching to another running process needs `sudo`.
-  `unprivileged_bpf_disabled = 1` cannot be lowered before a reboot.
+  `unprivileged_bpf_disabled = 1` cannot be lowered before a reboot. A key
+  in `extra_sysctl` now replaces the built-in line for that key.
+- The sysctl snapshot that `rollback` restores (`kernel`, `process`) now also
+  records a key the module starts managing later (a new release, a new
+  `extra_sysctl` entry), before changing it. On the first `apply` after the
+  upgrade, a host whose snapshot is incomplete reports the snapshot step as
+  changed once.
 - `/etc/docker/daemon.json` is one anvil `ManagedFile` (backup, diff,
   rollback) instead of a jq merge: json-file logs capped at `max-size=10m`,
   `max-file=3`, the `[docker]` keys and, on v2 runner hosts, the sysbox

@@ -100,44 +100,47 @@ impl KernelModule {
     pub fn desired_content(&self) -> String {
         let c = &self.cfg;
         let mut lines = vec!["# Managed by anvil — do not edit by hand".to_string()];
-        if c.harden_network {
-            lines.push("# network hardening (harden_network)".into());
-            for &(k, v) in NETWORK_HARDENING {
-                lines.push(format!("{k} = {v}"));
+        // An `extra_sysctl` key replaces the built-in line instead of
+        // following it: sysctl applies both in order, and a one-way key
+        // (`unprivileged_bpf_disabled = 1`) would refuse the operator's value.
+        let mut group = |comment: &str, pairs: &[(&str, &str)]| {
+            lines.push(format!("# {comment}"));
+            for &(k, v) in pairs {
+                if !c.extra_sysctl.contains_key(k) {
+                    lines.push(format!("{k} = {v}"));
+                }
             }
+        };
+        if c.harden_network {
+            group("network hardening (harden_network)", NETWORK_HARDENING);
         }
         if c.disable_ipv6 {
-            lines.push("# IPv6 disabled (disable_ipv6)".into());
-            for &(k, v) in DISABLE_IPV6 {
-                lines.push(format!("{k} = {v}"));
-            }
+            group("IPv6 disabled (disable_ipv6)", DISABLE_IPV6);
         }
         if c.restrict_dmesg {
-            lines.push("# dmesg restriction (restrict_dmesg)".into());
-            lines.push(format!("{} = {}", DMESG_RESTRICT.0, DMESG_RESTRICT.1));
+            group("dmesg restriction (restrict_dmesg)", &[DMESG_RESTRICT]);
         }
         if c.restrict_kernel_pointers {
-            lines.push("# kernel pointer restriction (restrict_kernel_pointers)".into());
-            lines.push(format!("{} = {}", KPTR_RESTRICT.0, KPTR_RESTRICT.1));
+            group(
+                "kernel pointer restriction (restrict_kernel_pointers)",
+                &[KPTR_RESTRICT],
+            );
         }
         if c.restrict_ptrace {
-            lines.push("# ptrace restricted to descendants (restrict_ptrace)".into());
-            lines.push(format!("{} = {}", PTRACE_SCOPE.0, PTRACE_SCOPE.1));
+            group(
+                "ptrace restricted to descendants (restrict_ptrace)",
+                &[PTRACE_SCOPE],
+            );
         }
         if c.restrict_unprivileged_bpf {
-            lines.push("# unprivileged BPF off (restrict_unprivileged_bpf)".into());
-            for &(k, v) in UNPRIVILEGED_BPF {
-                lines.push(format!("{k} = {v}"));
-            }
+            group(
+                "unprivileged BPF off (restrict_unprivileged_bpf)",
+                UNPRIVILEGED_BPF,
+            );
         }
         if c.self_protection {
-            lines.push("# kernel self-protection (self_protection)".into());
-            for &(k, v) in SELF_PROTECTION {
-                lines.push(format!("{k} = {v}"));
-            }
+            group("kernel self-protection (self_protection)", SELF_PROTECTION);
         }
-        // Last on purpose: sysctl applies the file top to bottom, so an
-        // operator key overrides a built-in one.
         if !c.extra_sysctl.is_empty() {
             lines.push("# extra_sysctl".into());
             // BTreeMap iterates in sorted key order → deterministic output.
@@ -291,17 +294,30 @@ mod tests {
     }
 
     #[test]
-    fn extra_sysctl_overrides_a_built_in_key() {
-        // sysctl applies a file top to bottom, so the operator's line must
-        // come last to win (e.g. ptrace_scope = 2 on a host with no debuggers).
-        let content = module(|c| {
-            c.extra_sysctl
-                .insert("kernel.yama.ptrace_scope".into(), "2".into());
-        })
-        .desired_content();
-        let built_in = content.find("kernel.yama.ptrace_scope = 1").unwrap();
-        let extra = content.find("kernel.yama.ptrace_scope = 2").unwrap();
-        assert!(built_in < extra);
+    fn extra_sysctl_replaces_a_built_in_key() {
+        // The built-in line must go, not just come first: sysctl applies both
+        // in order and `unprivileged_bpf_disabled = 1` cannot be lowered again.
+        for value in ["0", "2"] {
+            let content = module(|c| {
+                c.extra_sysctl
+                    .insert("kernel.unprivileged_bpf_disabled".into(), value.into());
+            })
+            .desired_content();
+            let assigned: Vec<&str> = content
+                .lines()
+                .filter(|l| l.starts_with("kernel.unprivileged_bpf_disabled"))
+                .collect();
+            assert_eq!(
+                assigned,
+                [format!("kernel.unprivileged_bpf_disabled = {value}")]
+            );
+            // The rest of the group is untouched.
+            assert!(content.contains("net.core.bpf_jit_harden = 2"));
+        }
+        // Without an override the built-in value stays.
+        assert!(module(|_| {})
+            .desired_content()
+            .contains("kernel.unprivileged_bpf_disabled = 1"));
     }
 
     #[test]

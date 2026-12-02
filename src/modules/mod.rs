@@ -108,11 +108,15 @@ pub(crate) fn login_defs_keys(module: &str, keys: &[&str]) -> (String, String) {
 
 /// `sysctl --system` never resets a key whose file was removed, so a
 /// rolled-back sysctl drop-in left the hardened values live until reboot.
-/// The command snapshots the runtime values of `keys` once, before the
-/// module's first write (skipped when `dropin` already exists: a host
-/// hardened before this snapshot existed has no pre-anvil values to save).
-/// The rollback script re-applies the snapshot and removes it. Keys are
-/// compile-time literals or validated `extra_sysctl` keys; all escaped.
+/// The command records the runtime value of each of `keys` once, before the
+/// module first changes it; a key the module starts managing later (a new
+/// release, a new `extra_sysctl` entry) is added to the existing snapshot.
+/// A key that is already in `dropin` has no pre-anvil value left to save (a
+/// host hardened before this snapshot existed) and a key the kernel does not
+/// know has none either: both are recorded as a `# key` comment, which
+/// `sysctl -p` skips. The rollback script re-applies the snapshot and removes
+/// it. Keys are compile-time literals or validated `extra_sysctl` keys; all
+/// escaped.
 pub(crate) fn sysctl_snapshot(
     module: &str,
     dropin: &str,
@@ -121,12 +125,24 @@ pub(crate) fn sysctl_snapshot(
     let state = crate::escape::shell_escape(&format!("/var/lib/anvil/sysctl-{module}.orig"));
     let dropin = crate::escape::shell_escape(dropin);
     let keys = crate::escape::shell_escape_join(keys);
+    // shortcut: the key is used as a regex, so its dots match any character;
+    // sysctl names that differ only there do not exist.
+    let recorded = format!("grep -qE \"^(# )?$__k( = |\\$)\" {state} 2>/dev/null");
     let cmd = ManagedCommand::new(
         format!("snapshot pre-anvil sysctl values ({module})"),
-        format!("[ -e {state} ] || [ -e {dropin} ]"),
+        format!(
+            "{{ __miss=0; for __k in {keys}; do {recorded} || __miss=1; done; [ \"$__miss\" = 0 ]; }}"
+        ),
         format!(
             "mkdir -p /var/lib/anvil\n\
-             for __k in {keys}; do __v=$(sysctl -n \"$__k\" 2>/dev/null) && printf '%s = %s\\n' \"$__k\" \"$__v\"; done > {state}"
+             for __k in {keys}; do\n\
+             \x20 if {recorded}; then continue; fi\n\
+             \x20 if grep -qE \"^$__k( |=)\" {dropin} 2>/dev/null || ! __v=$(sysctl -n \"$__k\" 2>/dev/null); then\n\
+             \x20\x20 printf '# %s\\n' \"$__k\"\n\
+             \x20 else\n\
+             \x20\x20 printf '%s = %s\\n' \"$__k\" \"$__v\"\n\
+             \x20 fi >> {state}\n\
+             done"
         ),
     );
     let rollback = format!(
@@ -668,22 +684,63 @@ mod tests {
     }
 
     #[test]
-    fn sysctl_snapshot_is_taken_once_and_restored_on_rollback() {
-        // Snapshot before the first write only (a present drop-in means
-        // the runtime is already ours), re-apply it on rollback, then drop it.
-        let (cmd, rb) = sysctl_snapshot("kernel", "/etc/sysctl.d/99-x.conf", &["kernel.sysrq"]);
-        assert_eq!(
-            cmd.detect,
-            "[ -e '/var/lib/anvil/sysctl-kernel.orig' ] || [ -e '/etc/sysctl.d/99-x.conf' ]"
+    fn sysctl_snapshot_records_each_key_once_before_anvil_changes_it() {
+        let dir = std::env::temp_dir().join(format!("anvil-sysctl-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dropin = dir.join("99-x.conf");
+        let state = dir.join("sysctl-kernel.orig");
+        let (cmd, rb) = sysctl_snapshot(
+            "kernel",
+            dropin.to_str().unwrap(),
+            &["old.key", "new.key", "gone.key"],
         );
-        assert!(
-            cmd.converge.contains("for __k in 'kernel.sysrq'; do"),
-            "{}",
-            cmd.converge
-        );
-        assert!(cmd
-            .converge
-            .contains("> '/var/lib/anvil/sysctl-kernel.orig'"));
+        // The state directory is fixed; point it into the temp dir for the run.
+        let relocate = |s: &str| s.replace("/var/lib/anvil", dir.to_str().unwrap());
+        // `old.key` is hardened (1), `new.key` is not yet (0), `gone.key` is
+        // unknown to this kernel.
+        let stub =
+            "sysctl() { case \"$2\" in old.key) echo 1;; new.key) echo 0;; *) return 1;; esac; }\n";
+        let bash = |body: String| {
+            std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", &format!("{stub}{body}")])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let converged = || {
+            bash(format!(
+                "if {}; then exit 0; fi; exit 1",
+                relocate(&cmd.detect)
+            ))
+        };
+        let converge = || assert!(bash(relocate(&cmd.converge)));
+        let snapshot = || std::fs::read_to_string(&state).unwrap();
+
+        // Fresh host: no drop-in, every live value is the pre-anvil one.
+        assert!(!converged());
+        converge();
+        assert_eq!(snapshot(), "old.key = 1\nnew.key = 0\n# gone.key\n");
+        assert!(converged());
+
+        // Upgraded host: the snapshot predates `new.key`. The recorded
+        // original is kept and only the new key is added, before the write.
+        std::fs::write(&state, "old.key = 0\n").unwrap();
+        std::fs::write(&dropin, "old.key = 1\n").unwrap();
+        assert!(!converged());
+        converge();
+        assert_eq!(snapshot(), "old.key = 0\nnew.key = 0\n# gone.key\n");
+        converge();
+        assert_eq!(snapshot(), "old.key = 0\nnew.key = 0\n# gone.key\n");
+
+        // Hardened before any snapshot existed: the live value of a key in
+        // the drop-in is anvil's own, so it is not recorded as the original.
+        std::fs::remove_file(&state).unwrap();
+        converge();
+        assert_eq!(snapshot(), "# old.key\nnew.key = 0\n# gone.key\n");
+        assert!(converged());
+        let _ = std::fs::remove_dir_all(&dir);
+
         let restore = rb
             .find("sysctl -q -p '/var/lib/anvil/sysctl-kernel.orig'")
             .unwrap();
