@@ -766,8 +766,11 @@ fn render_file_rollback(f: &ManagedFile) -> String {
          {path_line}\
          if [ -f \"$__path{bak}\" ]; then\n\
          \x20 cp -a \"$__path{bak}\" \"$__path\"\n\
-         \x20 # Recorded first: a retry must not delete what it restored.\n\
-         \x20 if __anvil_restored \"$__path\"; then rm -f \"$__path{bak}\"; fi\n\
+         \x20 # The backup goes only once a retry provably keeps the restored\n\
+         \x20 # file: not in the created list, newest manifest line not Created.\n\
+         \x20 __anvil_forget \"$__path\"\n\
+         \x20 if __anvil_restored \"$__path\" && ! __anvil_created \"$__path\" \\\n\
+         \x20\x20 && [ \"$(__anvil_last_change \"$__path\")\" != Created ]; then rm -f \"$__path{bak}\"; fi\n\
          \x20 printf '{changed} %s restored from backup\\n' \"$__path\"\n\
          elif [ -L \"$__path\" ]; then\n\
          \x20 printf '{ok} %s is a symlink anvil does not manage; left alone\\n' \"$__path\"\n\

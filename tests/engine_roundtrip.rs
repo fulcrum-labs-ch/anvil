@@ -792,13 +792,27 @@ fn a_retried_rollback_never_deletes_a_file_it_restored() {
 fn a_retried_rollback_keeps_a_restore_whose_apply_left_no_manifest_line() {
     // The apply took the backup but stopped before writing its Modified
     // line, so the newest manifest line is still an old Created. Rollback
-    // records the restore before it drops the backup; a retry keeps the file.
-    // If that record cannot be written, the backup stays instead.
+    // records the restore and drops the backup only once a retry provably
+    // keeps the file; otherwise the backup stays and a retry restores again.
     if !ready() {
         eprintln!("skipping: needs bash + GNU stat");
         return;
     }
-    for (name, state_dir) in [("restored", None), ("unrecorded", Some("/dev/null/x"))] {
+    // (case, Created timestamp, path in the created list, state dir, backup kept)
+    for (name, ts, listed, state_dir, kept) in [
+        ("restored", "20200101T000000", false, None, false),
+        (
+            "unrecorded",
+            "20200101T000000",
+            false,
+            Some("/dev/null/x"),
+            true,
+        ),
+        // The host clock went back: the old Created line still sorts last.
+        ("clock-back", "29991231T000000", false, None, true),
+        // A stale created-list entry is forgotten before the backup goes.
+        ("listed", "20200101T000000", true, None, false),
+    ] {
         let dir = scratch(name);
         let owner = current_owner_group();
         let chown_dir = chown_stub_dir();
@@ -806,10 +820,13 @@ fn a_retried_rollback_keeps_a_restore_whose_apply_left_no_manifest_line() {
         let path = format!("{dir}/app.conf");
         fs::create_dir_all(format!("{state}/runs")).unwrap();
         fs::write(
-            format!("{state}/runs/rt.20200101T000000"),
-            format!("Created\t{path}\t20200101T000000\n"),
+            format!("{state}/runs/rt.{ts}"),
+            format!("Created\t{path}\t{ts}\n"),
         )
         .unwrap();
+        if listed {
+            fs::write(format!("{state}/created"), format!("{path}\n")).unwrap();
+        }
         fs::write(&path, "anvil\n").unwrap();
         fs::write(format!("{path}.anvil.bak"), "operator's own\n").unwrap();
         let rollback = Declaration::new("rt")
@@ -827,8 +844,8 @@ fn a_retried_rollback_keeps_a_restore_whose_apply_left_no_manifest_line() {
         }
         assert_eq!(
             std::path::Path::new(&format!("{path}.anvil.bak")).exists(),
-            state_dir.is_some(),
-            "{name}: the backup stays only when the restore could not be recorded"
+            kept,
+            "{name}: backup kept"
         );
     }
 }

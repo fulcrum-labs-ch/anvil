@@ -12,8 +12,11 @@ __anvil_forget() { [ -f "$__created_list" ] || return 0; grep -vxF -- "$1" "$__c
 __path='/etc/golden-computed'
 if [ -f "$__path.anvil.bak" ]; then
   cp -a "$__path.anvil.bak" "$__path"
-  # Recorded first: a retry must not delete what it restored.
-  if __anvil_restored "$__path"; then rm -f "$__path.anvil.bak"; fi
+  # The backup goes only once a retry provably keeps the restored
+  # file: not in the created list, newest manifest line not Created.
+  __anvil_forget "$__path"
+  if __anvil_restored "$__path" && ! __anvil_created "$__path" \
+   && [ "$(__anvil_last_change "$__path")" != Created ]; then rm -f "$__path.anvil.bak"; fi
   printf 'CHANGED: %s restored from backup\n' "$__path"
 elif [ -L "$__path" ]; then
   printf 'OK: %s is a symlink anvil does not manage; left alone\n' "$__path"
@@ -33,8 +36,11 @@ __anvil_forget "$__path"
 __path='/etc/golden-static'
 if [ -f "$__path.anvil.bak" ]; then
   cp -a "$__path.anvil.bak" "$__path"
-  # Recorded first: a retry must not delete what it restored.
-  if __anvil_restored "$__path"; then rm -f "$__path.anvil.bak"; fi
+  # The backup goes only once a retry provably keeps the restored
+  # file: not in the created list, newest manifest line not Created.
+  __anvil_forget "$__path"
+  if __anvil_restored "$__path" && ! __anvil_created "$__path" \
+   && [ "$(__anvil_last_change "$__path")" != Created ]; then rm -f "$__path.anvil.bak"; fi
   printf 'CHANGED: %s restored from backup\n' "$__path"
 elif [ -L "$__path" ]; then
   printf 'OK: %s is a symlink anvil does not manage; left alone\n' "$__path"
