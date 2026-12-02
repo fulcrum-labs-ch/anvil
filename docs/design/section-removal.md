@@ -515,11 +515,11 @@ Until step 3 ships, the documented rule stays: run
 1. **Confirm the model**: apps are removed by `apply` after confirmation, the
    baseline never is by `apply`, there is no `remove` command, and
    `rollback --only <module>` works for a module that left the config.
-2. **One config per host.** Is stating it as a precondition enough
-   (recommended, with the origin shown in the list and no removal in CI
-   without a flag)? Or should `meta` carry a config identity that must match
-   before any removal? That needs a stable identity, which means a new
-   config field.
+2. **One config per host.** Owner's leaning (2026-12-02): yes, as a stated
+   precondition. To confirm: stated only (the origin shown in the list, no
+   removal in CI without the flag), or also enforced with a config identity
+   in `meta` that must match before any removal? Enforcing needs a stable
+   identity, which means a new config field.
 3. **CI flag.** `--remove-apps` (recommended: it says what it does and cannot
    be mistaken for a general "yes"), or `--yes`?
 4. **CI without the flag** exits non-zero while a removal is pending
