@@ -214,6 +214,22 @@ propose removing every app of the first one.
 Whether anvil should also enforce this with a config identity is open
 question 2.
 
+"One config" means one owner per host, as with Terraform's one configuration
+per state. A config may cover many hosts and may be split with `include` and
+a `profile`; those are parts of one config. Several independent configs for
+one host would need per-module ownership and arbitration between them, which
+this design does not attempt.
+
+A lost config is not a lost host, because the record is on the host:
+
+| Situation | What happens |
+|---|---|
+| Config lost, host running | Nothing changes on the host; the record stays |
+| A new config is written and applied | Everything on the host that it lacks is listed; apps wait for confirmation, the baseline stays |
+| One module should go, without rebuilding the config | `rollback --only <module>` runs the stored script |
+| What does this host have? | `status` or `check` with any config for that host prints the list |
+| Not recoverable from the host | The config values, including secrets: the config is never stored there. Keep it in version control |
+
 ### State written at apply
 
 `anvil apply` (not `--dry-run`) records, per host, every selected module that
