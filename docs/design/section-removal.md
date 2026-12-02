@@ -165,19 +165,22 @@ probes are not recorded.
   <module-id>/
     meta          anvil version, UTC time of last apply, class
     rollback.sh   root:root 0600; exactly render_rollback() of that run
-    rollback.prev.sh   only while a converge is unfinished (see below)
+    pending/      earlier rollback scripts, only while a converge is unfinished
 ```
 
 - **Recorded before the first change.** A module that needs converging
   writes its entry at the top of its apply script, ahead of the first
   command. If that write fails the script reports `FAILED:` and changes
   nothing. An interrupted or failed converge is therefore always on record.
-- **The previous script is kept until the converge succeeds.** That write
-  moves an existing `rollback.sh` to `rollback.prev.sh`; the end of a
-  successful apply script deletes it. While it exists the host may still
-  hold state of the previous config (a renamed compose project, say), so
-  removal runs the new script and then the previous one. Rollback scripts
-  are safe to re-run, and both act only on what they find on the host.
+- **Earlier scripts are kept until a converge succeeds.** That write moves
+  an existing `rollback.sh` into `pending/` under a new name (identical
+  content is stored once) and never overwrites or deletes what is already
+  there, so any number of interrupted attempts keep every script. Only the
+  end of a successful apply script empties `pending/`. While it holds
+  anything the host may still carry state of an earlier config (a renamed
+  compose project, say), so removal runs `rollback.sh` and then every
+  pending script, newest first. Rollback scripts are safe to re-run, and
+  each acts only on what it finds on the host.
 - A module probed aligned changed nothing in this run; those are recorded in
   one remote write per host right after the probe phase. If the run is cut
   short before it, the next apply records them.
@@ -324,8 +327,8 @@ the inventory. `restic` is removable but its warning says that backups stop.
 
 - **Engine/unit:** the record step's content and modes; in the apply script
   it precedes the first command and a failed write stops the script; the
-  previous script survives a failed converge and is gone after a successful
-  one; entry removed after rollback; secret-bearing and local declarations store `meta` only.
+  earlier scripts survive two interrupted converges in a row and are gone
+  after a successful one; entry removed after rollback; secret-bearing and local declarations store `meta` only.
 - **Generated-bash gate** (`tests/generated_bash.rs`): record script and
   stored-script runner parse under `bash -n` for the wide config; the
   sentinel-secret test above.
