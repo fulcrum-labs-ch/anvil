@@ -880,6 +880,16 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
     fs::create_dir_all(format!("{state}/applied/.retired")).unwrap();
     fs::create_dir_all(format!("{state}/applied/..x")).unwrap();
     fs::write(format!("{state}/applied/not-a-dir"), "x").unwrap();
+    // Symlinks below the root are listed, never read through.
+    let outside = scratch("list-outside");
+    fs::write(format!("{outside}/meta"), "version=9.9.9\n").unwrap();
+    std::os::unix::fs::symlink(&outside, format!("{state}/applied/linked")).unwrap();
+    fs::create_dir_all(format!("{state}/applied/metalink")).unwrap();
+    std::os::unix::fs::symlink(
+        format!("{outside}/meta"),
+        format!("{state}/applied/metalink/meta"),
+    )
+    .unwrap();
 
     let (ok, out) = registry_run(&state, &render_list());
     assert!(completed(ok, &out), "{out}");
@@ -889,7 +899,19 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
     // Hidden entries too (reported as unreadable later); not `.`, `..`, `.lock`.
     assert_eq!(
         ids,
-        ["..x", ".retired", "demo", "evil\nentry x - 1", "hetzner"]
+        [
+            "..x",
+            ".retired",
+            "demo",
+            "evil\nentry x - 1",
+            "hetzner",
+            "linked",
+            "metalink"
+        ]
+    );
+    assert!(
+        listed[5..].iter().all(|e| e.version.is_none()),
+        "{listed:?}"
     );
     assert!(listed[2].has_script && !listed[4].has_script);
     assert_eq!(listed[2].class.as_deref(), Some("app"));

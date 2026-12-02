@@ -232,12 +232,15 @@ pub fn render_list() -> String {
          \x20 # Names readable but not searchable (mode 0400) would skip every entry.\n\
          \x20 {{ [ -x \"$__d\" ] && ls -A -- \"$__d\" > /dev/null; }} || {{ echo \"anvil: cannot read $__d\" >&2; exit 1; }}\n\
          for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
-         \x20 [ -d \"$__e\" ] || continue\n\
+         \x20 # A symlinked entry is listed but never read through.\n\
+         \x20 [ -d \"$__e\" ] || [ -L \"$__e\" ] || continue\n\
          \x20 __n=$(printf '%s' \"${{__e##*/}}\" | base64 -w0)\n\
          \x20 __m=-\n\
-         \x20 if [ -f \"$__e/meta\" ] && [ -s \"$__e/meta\" ]; then __m=$(base64 -w0 < \"$__e/meta\"); fi\n\
          \x20 __r=0\n\
-         \x20 if [ -f \"$__e/rollback.sh\" ]; then __r=1; fi\n\
+         \x20 if [ ! -L \"$__e\" ]; then\n\
+         \x20\x20 if [ -f \"$__e/meta\" ] && [ ! -L \"$__e/meta\" ] && [ -s \"$__e/meta\" ]; then __m=$(base64 -w0 < \"$__e/meta\"); fi\n\
+         \x20\x20 if [ -f \"$__e/rollback.sh\" ] && [ ! -L \"$__e/rollback.sh\" ]; then __r=1; fi\n\
+         \x20 fi\n\
          \x20 printf 'entry %s %s %s\\n' \"$__n\" \"$__m\" \"$__r\"\n\
          done\n\
          fi\n\

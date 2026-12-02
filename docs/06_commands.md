@@ -123,9 +123,9 @@ Nothing is removed:
 == host 10.0.0.9 ==
   no longer in the config:
     itsaplan       app         applied 2026-11-30T10:00:00Z from harden.toml, anvil 0.1.0
-                               to remove it: put its section back, run `anvil rollback --only itsaplan -c 'harden.toml' --host '10.0.0.9'`, then delete the section
+                               to remove it: put its section back, run `anvil apply --only itsaplan -c 'harden.toml' --host '10.0.0.9'`, then `anvil rollback --only itsaplan -c 'harden.toml' --host '10.0.0.9'`, then delete the section
     kernel         hardening   applied 2026-11-30T10:00:00Z from harden.toml, anvil 0.1.0
-                               left in place; to undo it: put its section back and run `anvil rollback --only kernel -c 'harden.toml' --host '10.0.0.9'`
+                               left in place; to undo it: put its section back (run `anvil apply` first if it differs from the one applied), then run `anvil rollback --only kernel -c 'harden.toml' --host '10.0.0.9'`
 ```
 
 | Class | `action` | Exit code |

@@ -1197,7 +1197,7 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                 Some(Class::App) => (
                     "app",
                     "remove",
-                    format!("to remove it: put its section back, run `anvil rollback --only {id}{target}`, then delete the section"),
+                    format!("to remove it: put its section back, run `anvil apply --only {id}{target}`, then `anvil rollback --only {id}{target}`, then delete the section"),
                 ),
                 Some(Class::NoRollback) => (
                     "no-rollback",
@@ -1207,7 +1207,7 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                 Some(c) => (
                     c.as_str(),
                     "keep",
-                    format!("left in place; to undo it: put its section back and run `anvil rollback --only {id}{target}`"),
+                    format!("left in place; to undo it: put its section back (run `anvil apply` first if it differs from the one applied), then run `anvil rollback --only {id}{target}`"),
                 ),
             };
             Some(Left {
@@ -2667,13 +2667,13 @@ mod tests {
         );
         assert_eq!(
             l.todo,
-            "to remove it: put its section back, run `anvil rollback --only itsaplan -c 'h.toml' --host 'h'`, then delete the section"
+            "to remove it: put its section back, run `anvil apply --only itsaplan -c 'h.toml' --host 'h'`, then `anvil rollback --only itsaplan -c 'h.toml' --host 'h'`, then delete the section"
         );
         assert_eq!(l.applied_at.as_deref(), Some("2026-11-30T10:00:00Z"));
         let todo = |id: &str| super::left_config(&[], &[listed(id)], "")[0].todo.clone();
         assert_eq!(
             todo("sshd"),
-            "left in place; to undo it: put its section back and run `anvil rollback --only sshd`"
+            "left in place; to undo it: put its section back (run `anvil apply` first if it differs from the one applied), then run `anvil rollback --only sshd`"
         );
         assert!(todo("hetzner").ends_with("detach it in the Hetzner console)"));
         assert!(todo("packages").ends_with("clean up by hand: the packages it installed or purged"));

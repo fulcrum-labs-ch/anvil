@@ -3063,7 +3063,7 @@ fn every_connecting_command_lists_what_left_the_config() {
             (
                 "itsaplan",
                 "app",
-                "to remove it: put its section back, run `anvil rollback --only itsaplan -c ",
+                "to remove it: put its section back, run `anvil apply --only itsaplan -c ",
             ),
             ("kernel", "hardening", "left in place; to undo it"),
             ("packages", "no-rollback", "anvil cannot undo this"),
@@ -3082,7 +3082,7 @@ fn every_connecting_command_lists_what_left_the_config() {
         );
         // The suggested rollback acts on the config and host inspected.
         let target = format!(" -c '{}' --host '10.0.0.9'`", cfg.display());
-        assert_eq!(block.matches(&target).count(), 2, "{cmd}:\n{out}");
+        assert_eq!(block.matches(&target).count(), 3, "{cmd}:\n{out}");
 
         let (_, out, _) = run_left(
             &format!("left-{cmd}-json"),
