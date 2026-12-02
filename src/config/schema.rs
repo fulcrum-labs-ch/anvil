@@ -2000,6 +2000,19 @@ jwt_secret = "j"
     }
 
     #[test]
+    fn sudo_defaults_are_pinned() {
+        let s: SudoSection = empty();
+        assert!(s.use_pty);
+        assert_eq!(s.logfile, "/var/log/sudo.log");
+        assert_eq!(s.timestamp_timeout, 15);
+        let set: SudoSection =
+            toml::from_str("use_pty = false\nlogfile = \"\"\ntimestamp_timeout = 0").unwrap();
+        assert!(!set.use_pty && set.logfile.is_empty() && set.timestamp_timeout == 0);
+        // -1 (never ask again) is not expressible.
+        assert!(toml::from_str::<SudoSection>("timestamp_timeout = -1").is_err());
+    }
+
+    #[test]
     fn pam_minlen_default_is_14() {
         let p: PamSection = empty();
         assert_eq!(p.minlen, 14);

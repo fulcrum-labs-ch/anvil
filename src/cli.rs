@@ -1885,6 +1885,9 @@ create = [
 
 # sudo: commands in their own pty, logged to a file, password cached 15 min.
 [sudo]
+use_pty = true
+logfile = "/var/log/sudo.log"
+timestamp_timeout = 15
 
 [kernel]
 harden_network = true
