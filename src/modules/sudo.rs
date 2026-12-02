@@ -74,12 +74,13 @@ impl Module for SudoModule {
 
     fn declaration(&self) -> Declaration {
         // No reload: sudo reads sudoers on every run. A host without sudo
-        // has no visudo; the file is inert there.
+        // has no visudo; the file is inert there. Rollback runs the guard
+        // again after removing the file: nothing left to check then.
         let guard = ReloadGuard {
             describe: "sudoers".into(),
             validate: format!(
-                "! command -v visudo >/dev/null 2>&1 || visudo -cf {} >/dev/null",
-                shell_escape(DROP_IN)
+                "! [ -e {p} ] || ! command -v visudo >/dev/null 2>&1 || visudo -cf {p} >/dev/null",
+                p = shell_escape(DROP_IN)
             ),
             reload: "true".into(),
         };
@@ -153,6 +154,24 @@ mod tests {
         let write_at = apply.find(DROP_IN).expect("drop-in written");
         let check_at = apply.find("visudo -cf").expect("visudo check");
         assert!(write_at < check_at, "validate after the write");
+    }
+
+    #[test]
+    fn guard_passes_once_rollback_has_removed_the_dropin() {
+        // The engine re-runs the guard after restoring files; a fresh apply
+        // rolled back leaves no drop-in, which must not report FAILED.
+        let decl = module(|_| {}).declaration();
+        let validate = &decl.reload.as_ref().expect("guard").validate;
+        let absent = validate.replace(DROP_IN, "/nonexistent/anvil-sudo-test");
+        // visudo may or may not be installed here; an absent file passes either way.
+        let ok = std::process::Command::new("bash")
+            .args(["-euo", "pipefail", "-c", &absent])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{absent}");
+        // A present file is still handed to visudo.
+        assert!(validate.contains(&format!("visudo -cf '{DROP_IN}'")));
     }
 
     #[test]

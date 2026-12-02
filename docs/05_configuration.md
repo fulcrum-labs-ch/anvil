@@ -192,8 +192,9 @@ operator.
 These are global `Defaults` in `/etc/sudoers.d/99-anvil-defaults`; they do not
 grant or remove any sudo right. `NOPASSWD` accounts (`[users]` `sudo = true`)
 are never asked for a password, whatever `timestamp_timeout` says. With
-`use_pty`, a background job started as `sudo cmd &` is hung up when sudo
-exits: start long-running work through systemd instead.
+`use_pty`, a process that a sudo command leaves behind in the background
+(`sudo sh -c 'cmd &'`) is hung up when that command returns and sudo closes
+the pty. Start long-running work through systemd instead.
 
 ### `[kernel]` (sysctl)
 
