@@ -312,13 +312,14 @@ file's header always names the set actually installed.
 | Field | Default |
 |---|---|
 | `persistent` | `true` — `Storage=persistent`: the journal is kept in `/var/log/journal` across reboots |
-| `system_max_use` | `"1G"` — `SystemMaxUse=`: disk cap for the journal (digits and one of `K`, `M`, `G`, `T`); `""` keeps journald's own limit (10% of the filesystem, at most 4G) |
+| `system_max_use` | `"1G"` — `SystemMaxUse=`: disk cap for the journal (digits and one of `K`, `M`, `G`, `T`); `""` writes no line (journald's built-in limit is 10% of the filesystem, at most 4G) |
 | `compress` | `true` — `Compress=yes` |
 
 journald deletes its oldest entries to get under `system_max_use`. On a host
 whose journal is already larger, the first `apply` therefore drops old log
 entries: raise the value first if you need them. `false` and `""` only stop
-managing a setting; journald then uses its own default.
+managing a setting: whatever the host's other journald configuration says then
+applies, and journald's built-in default only if nothing sets it.
 
 ### `[lynis]`
 

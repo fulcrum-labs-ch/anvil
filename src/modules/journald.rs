@@ -55,8 +55,9 @@ impl Module for JournaldModule {
         let guard = ReloadGuard {
             describe: "journald settings".into(),
             validate: format!("! [ -e {p} ] || [ -s {p} ]", p = shell_escape(DROP_IN)),
-            reload: "systemctl restart systemd-journald\n\
-                     journalctl --flush >/dev/null 2>&1 || true"
+            // `&&`: the guard runs this as an `if` condition, where `set -e`
+            // is off and only the last status counts.
+            reload: "systemctl restart systemd-journald && { journalctl --flush >/dev/null 2>&1 || true; }"
                 .into(),
         };
         Declaration::new("journald")
@@ -124,6 +125,27 @@ mod tests {
             .find("systemctl restart systemd-journald")
             .expect("restart present");
         assert!(file_at < restart_at);
+    }
+
+    #[test]
+    fn a_failed_restart_fails_the_guard_but_a_failed_flush_does_not() {
+        let decl = module(|_| {}).declaration();
+        let reload = &decl.reload.as_ref().expect("guard").reload;
+        // Run it the way the engine does: as an `if` condition.
+        let run = |systemctl: u8, journalctl: u8| {
+            let script = format!(
+                "systemctl() {{ return {systemctl}; }}\njournalctl() {{ return {journalctl}; }}\n\
+                 if {{ {reload}\n}}; then exit 0; fi; exit 1"
+            );
+            std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", &script])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(run(0, 0));
+        assert!(run(0, 1), "the flush is best-effort");
+        assert!(!run(1, 0), "a failed restart must not report OK");
     }
 
     #[test]
