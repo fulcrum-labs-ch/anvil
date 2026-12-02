@@ -169,7 +169,7 @@ pub fn env_generator(p: &ComposeProject) -> String {
     )
 }
 
-fn env_escape(v: &str) -> String {
+pub(super) fn env_escape(v: &str) -> String {
     v.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('$', "\\$")

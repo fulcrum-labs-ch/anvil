@@ -250,8 +250,8 @@ impl Module for ItsaplanModule {
             .declaration();
         decl.module_id = NAME.into();
         // The access key id is an identifier, not a secret: masking it can
-        // blank out ordinary words like `itsaplan` (#50). Kept if a real
-        // secret shares the value.
+        // blank out ordinary words like `itsaplan` (#50). Kept if it equals
+        // a real secret or the escaped form the `.env` generator embeds.
         let c = &self.cfg;
         let id = &c.s3_access_key_id;
         if ![
@@ -260,7 +260,8 @@ impl Module for ItsaplanModule {
             &c.app_encryption_key,
             &c.s3_secret_access_key,
         ]
-        .contains(&id)
+        .iter()
+        .any(|v| *v == id || super::containers::env_escape(v) == *id)
         {
             decl.secrets.retain(|s| s != id);
         }
@@ -304,6 +305,12 @@ mod tests {
         let mut m = module();
         m.cfg.s3_access_key_id = "s3secret".into();
         assert_eq!(m.declaration().redact("s3secret"), "<redacted>");
+
+        // Nor when it equals a secret's `.env`-escaped form.
+        let mut m = module();
+        m.cfg.s3_secret_access_key = "s3\"secret".into();
+        m.cfg.s3_access_key_id = "s3\\\"secret".into();
+        assert_eq!(m.declaration().redact("s3\\\"secret"), "<redacted>");
     }
 
     #[test]
