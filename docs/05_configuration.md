@@ -709,7 +709,9 @@ config keeps the record. The record
 does not identify the database's contents, and the gate never moves to an
 older minor, so restoring an older backup over `db_path` is done by hand:
 stop headscale (`systemctl stop headscale`) before replacing the SQLite
-file, never under a running daemon, then install the release that made the backup (`dpkg -i` its `.deb`), start
+file, never under a running daemon, and remove any `-wal`, `-shm` or
+`-journal` file next to `db_path` (left by an unclean stop, SQLite would
+apply it to the restored database); then install the release that made the backup (`dpkg -i` its `.deb`), start
 headscale on the restored database, delete
 `/var/lib/anvil/headscale-served`, pin `version` (and its `sha256` pins) to
 that release, and apply; the gate then takes the running daemon as its
