@@ -611,7 +611,7 @@ needs `tailscale`). Recovery from a mistake is the SCP console.
 |---|---|
 | `version` | `"0.29.8"`. The `.deb` is SHA-256-verified before install; another version needs `sha256_amd64` and `sha256_arm64` (from the release's `checksums.txt`) |
 | `server_url` | `""` (validated URL) |
-| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP unless `tls_cert_path` or `tls_letsencrypt_hostname` is set (headscale then serves TLS there); use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits up to 90 s for headscale to answer there (`/health`, or the bind alone with Let's Encrypt) and fails the guarded reload otherwise |
+| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP unless `tls_cert_path` or `tls_letsencrypt_hostname` is set (headscale then serves TLS there); use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits for headscale to answer there (`/health`, or the bind alone with Let's Encrypt), with a 90 s deadline overall, and fails the guarded reload otherwise |
 | `db_path` | `"/var/lib/headscale/db.sqlite"` |
 | `base_domain` | `"headscale.internal"` — MagicDNS suffix (`<node>.<base_domain>`); must not contain the `server_url` host |
 | `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them as PEM (checked before the restart; a mismatched pair shows up as headscale not serving). With `headplane`, keep the key out of `/etc/headscale`, which Headplane's container mounts |
@@ -655,7 +655,10 @@ upstream = "127.0.0.1:8080"
 
 Or let headscale serve TLS itself on `listen_addr = "0.0.0.0:443"`, with
 your own certificate (`tls_cert_path`/`tls_key_path`) or a Let's Encrypt one
-(`tls_letsencrypt_hostname`), on a port `[caddy]`/`[tls]` do not use. Open 443/tcp, and 80/tcp for the default
+(`tls_letsencrypt_hostname`), on a port `[caddy]`/`[tls]` do not use (a
+`[tls]` without `domains` runs no nginx and uses none) and not on 9090 or
+50443, where headscale's own metrics and gRPC listeners sit on loopback.
+Open 443/tcp, and 80/tcp for the default
 `HTTP-01` challenge, in `[firewall]` and the provider firewall yourself.
 
 Upgrading `version`: headscale migrates its database one minor release at a
@@ -665,18 +668,64 @@ writing anything, that `version` can open the database at `db_path` (also
 when only `db_path` changed), and refuses a skipped minor, a downgrade, or a
 target it cannot parse. It steps from the minor that last served that
 `db_path` (recorded in the root-owned `/var/lib/anvil/headscale-served`
-once headscale answers after a clean restart, i.e. after its migrations
-ran), so a package that was installed but never served does not count; a
-daemon still running a replaced binary shows as drift and is restarted. The
+once its migrations ran: when the guarded reload's `headscale configtest`
+passes, which opens the database like `serve` does, just before the
+restart; the file keeps one line per `db_path`), so a package that was
+installed but whose migrations never ran on the database does not count,
+while one that passed `configtest` does even if its restart then failed; a daemon whose executable is not exactly the installed
+`/usr/bin/headscale` (a replaced binary, or one from elsewhere) shows as
+drift and is restarted. While the package installs, anvil keeps its install
+script from restarting headscale on the old `config.yaml` (a temporary
+`/usr/sbin/policy-rc.d` for this unit only, left alone if the host has its
+own); the guarded reload restarts it on the new one. A daemon still on the
+replaced binary is stopped before `configtest` (which migrates), by
+`anvil rollback` too, so if that
+validation then fails, headscale stays down until the next successful apply
+(or `systemctl start headscale`) instead of serving a database its binary
+did not migrate; the install already recorded that daemon's minor as the
+served one, so the next apply still has its baseline. If the record cannot be
+written the apply fails, before anything that may migrate is installed,
+tested or (re)started: a stale record would let a later downgrade through.
+One case leaves the database changed: the write before `configtest`
+succeeds, `configtest` migrates, and the write after it fails. The apply
+then fails with the database already migrated; the first write keeps that
+minor as the downgrade floor. The
 record also keeps the highest minor ever started on that database (it may
-have migrated it without serving), and no downgrade goes below it. Without a record (hosts
-set up before it) it takes the installed package's version only while
+have migrated it without serving), and no downgrade goes below it. That
+floor is conservative: the install raises it to its own minor before `dpkg`
+runs, so even an install that then fails refuses a later downgrade, while the
+served minor (the step baseline) stays where it was; a floor alone is no
+baseline. Without a record (hosts set up before it, or a database
+whose served minor was never recorded) it takes the installed package's version only while
 headscale runs that binary with this database open, and otherwise refuses:
-start headscale on its installed version once, then apply again. The record
-does not identify the database's contents: after restoring an older backup
-over `db_path`, delete `/var/lib/anvil/headscale-served`, pin `version` to
-the release that made the backup, apply so headscale serves it, then step up
-again one minor at a time.
+start headscale on its installed version once, with a config that names
+this database, then apply again (a database that a failed apply just created
+holds nothing yet: deleting it works too). Do that only if no newer minor
+than the installed one can have run on this database (it may have, on a host
+set up before the record, or after headscale ran outside anvil): an older
+binary must not open a newer schema. If that cannot be ruled out, restore a
+backup made by the installed release instead (below).
+`anvil rollback` removes the record once the restored config passes
+`configtest`, just before its restart (which may migrate a database the
+restored config names with the installed binary), which puts the host in
+that same state; a rollback whose restored config fails keeps it, with every
+database's floor raised to the installed minor (its `configtest` may have
+migrated whichever database that config names). A rollback that removes the
+config keeps the record. The record
+does not identify the database's contents, and the gate never moves to an
+older minor, so restoring an older backup over `db_path` is done by hand:
+stop and disable headscale (`systemctl disable --now headscale`; the
+package's install script then cannot restart it on the old config), remove the current database's
+`-wal`, `-shm` and `-journal` files next to `db_path` (SQLite would apply a
+leftover one to the restored database), then copy the backup over `db_path`
+together with any such files that belong to it (or use a self-contained
+copy, e.g. made with `sqlite3 <db> '.backup <copy>'`); then install the release that made the backup (`dpkg -i` its `.deb`), start
+headscale on the restored database (`systemctl enable --now headscale`, with
+its config naming `db_path`), remove only this database's line from
+`/var/lib/anvil/headscale-served` (the one whose second tab-separated field
+is `db_path`; other databases keep theirs), pin `version` (and its `sha256` pins) to
+that release, and apply; the gate then takes the running daemon as its
+baseline. Step up again one minor at a time.
 
 ### `[tailscale]`
 

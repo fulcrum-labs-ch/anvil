@@ -365,6 +365,18 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[headscale]` follow-ups to the 0.29.8 upgrade (#40): the package's install
+  script no longer restarts headscale on the old `config.yaml` during an
+  upgrade (the guarded reload restarts it on the new one); the reload
+  guard's `configtest`, which opens and migrates the database, is on record
+  like a start; the wait for headscale to answer has a 90 s deadline instead
+  of 90 attempts; an apply fails when `/var/lib/anvil/headscale-served`
+  cannot be written, before anything that may migrate runs; and the daemon
+  counts as the installed one only when its executable is exactly
+  `/usr/bin/headscale`. At load, a `[tls]` without `domains` no longer
+  reserves ports 80/443 against headscale's own TLS, and headscale's TLS on
+  its own metrics/gRPC ports (9090, 50443) is rejected.
+
 - `coding_agents` `opencode_mcp`: the `opencode.json` write goes through a unique private temp file in the same directory and keeps the existing file's mode; a fixed `opencode.json.tmp` could collide between overlapping applies, and the replace reset a stricter mode.
 - `coding_agents` `orca_server`: apply strips the setuid/setgid bits the `orca-ide` `.deb` sets (`/opt/Orca/chrome-sandbox`) right after installing it. `suid` runs earlier, so an Orca install or upgrade left `suid` drifted until a second apply (#25).
 - `github_runner` ephemeral: on Ubuntu 24.04+, apply adds a sysbox-fs mount rule to `/etc/apparmor.d/local/fusermount3` (existing lines kept, rollback restores) and reloads the profile; its AppArmor profile denied the mount and no sandbox started.
