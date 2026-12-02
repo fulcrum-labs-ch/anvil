@@ -215,7 +215,9 @@ descendants, so `gdb ./prog` and `strace cmd` keep working without root, while
 attaching to an unrelated running process (`gdb -p`, `strace -p`, `py-spy
 --pid`) needs `sudo`. `false` only stops managing the key; it does not reset
 a value an earlier apply set. If a non-root user must attach, set the scope
-yourself: `extra_sysctl = { "kernel.yama.ptrace_scope" = "0" }`.
+yourself: `extra_sysctl = { "kernel.yama.ptrace_scope" = "0" }`. The same
+goes the other way: on a host that already runs scope `2` or `3`, put that
+value in `extra_sysctl`, or anvil's `1` replaces a `2`.
 
 `kernel.unprivileged_bpf_disabled = 1` is one-way: the kernel does not lower it
 again before a reboot, so `rollback` removes the setting but the running value

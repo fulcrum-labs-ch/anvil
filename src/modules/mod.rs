@@ -125,10 +125,17 @@ pub(crate) fn sysctl_snapshot(
     let state = crate::escape::shell_escape(&format!("/var/lib/anvil/sysctl-{module}.orig"));
     let dropin = crate::escape::shell_escape(dropin);
     let keys = crate::escape::shell_escape_join(keys);
-    // sysctl reads `a.b` and `a/b` as the same key, so a key recorded under
-    // one spelling must be found under the other: match either separator.
-    let re = "__re=${__k//[.\\/]/[.\\/]}";
-    let recorded = format!("grep -qE \"^(# )?$__re( = |\\$)\" {state} 2>/dev/null");
+    // sysctl reads `a.b` and `a/b` as the same key (the first separator
+    // decides, the other one is then literal), so a key recorded under one
+    // spelling must be found under the other. `__s` is that other spelling;
+    // the comparison is exact, no pattern.
+    let re = "__s=$(printf '%s' \"$__k\" | tr './' '/.')";
+    let recorded = format!(
+        "awk -v a=\"$__k\" -v b=\"$__s\" '{{ k = $1; if (k == \"#\") k = $2; if (k == a || k == b) f = 1 }} END {{ exit !f }}' {state} 2>/dev/null"
+    );
+    let in_dropin = format!(
+        "awk -v a=\"$__k\" -v b=\"$__s\" '{{ k = $1; sub(/^-/, \"\", k); sub(/=.*/, \"\", k); if (k == a || k == b) f = 1 }} END {{ exit !f }}' {dropin} 2>/dev/null"
+    );
     let cmd = ManagedCommand::new(
         format!("snapshot pre-anvil sysctl values ({module})"),
         format!(
@@ -139,7 +146,7 @@ pub(crate) fn sysctl_snapshot(
              for __k in {keys}; do\n\
              \x20 {re}\n\
              \x20 if {recorded}; then continue; fi\n\
-             \x20 if grep -qE \"^$__re( |=)\" {dropin} 2>/dev/null || ! __v=$(sysctl -n \"$__k\" 2>/dev/null); then\n\
+             \x20 if {in_dropin} || ! __v=$(sysctl -n \"$__k\" 2>/dev/null); then\n\
              \x20\x20 printf '# %s\\n' \"$__k\"\n\
              \x20 else\n\
              \x20\x20 printf '%s = %s\\n' \"$__k\" \"$__v\"\n\
@@ -755,6 +762,24 @@ mod tests {
                 relocate(&respelled.detect)
             )));
         }
+
+        // Two different settings whose spellings differ only in a separator
+        // (interface `eth0.100` vs. `eth0` → `100`) are recorded separately.
+        std::fs::remove_file(&state).unwrap();
+        let (mixed, _) = sysctl_snapshot(
+            "kernel",
+            dropin.to_str().unwrap(),
+            &["net.conf.eth0/100.x", "net.conf.eth0.100.x"],
+        );
+        assert!(bash(relocate(&mixed.converge)));
+        assert_eq!(snapshot(), "# net.conf.eth0/100.x\n# net.conf.eth0.100.x\n");
+        // A `key=value` or `-key = value` drop-in line is still recognised.
+        std::fs::remove_file(&state).unwrap();
+        std::fs::write(&dropin, "old.key=1\n-new/key = 1\n").unwrap();
+        let (tight, _) =
+            sysctl_snapshot("kernel", dropin.to_str().unwrap(), &["old.key", "new.key"]);
+        assert!(bash(relocate(&tight.converge)));
+        assert_eq!(snapshot(), "# old.key\n# new.key\n");
         let _ = std::fs::remove_dir_all(&dir);
 
         let restore = rb
