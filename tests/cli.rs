@@ -49,8 +49,12 @@ fn tmpdir() -> PathBuf {
 
 /// Write an executable fake `ssh` into a fresh dir under `test`'s namespace
 /// and return the PATH value that puts it first. The shim always drains
-/// stdin first — anvil pipes the rendered script into it, and exiting with
-/// the pipe unread races the writer.
+/// stdin first (into `$__in`) — anvil pipes the rendered script into it, and
+/// exiting with the pipe unread races the writer.
+///
+/// Registry steps (#39) are logged by kind to `registry` and answered as a
+/// working host would, before `body` runs, so `body` sees only module
+/// scripts. With `FAKE_REGISTRY=body` in anvil's env, `body` answers them too.
 fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
     let dir = tmpdir().join(format!("shim-{test}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -58,7 +62,14 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
     let shim = dir.join("ssh");
     std::fs::write(
         &shim,
-        format!("#!/usr/bin/env bash\ncat >/dev/null\n{body}\n"),
+        format!(
+            "#!/usr/bin/env bash\n__in=$(cat)\n\
+             __reg=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil registry: //p' | head -n 1)\n\
+             if [ -n \"$__reg\" ]; then\n\
+             printf '%s\\n' \"$__reg\" >> \"$(dirname \"$0\")/registry\"\n\
+             [ \"${{FAKE_REGISTRY:-}}\" = body ] || {{ echo 'anvil-registry: done'; exit 0; }}\n\
+             fi\n{body}\n"
+        ),
     )
     .unwrap();
     let mut perms = std::fs::metadata(&shim).unwrap().permissions();
@@ -2705,4 +2716,276 @@ fn validate_rejects_bad_coding_agents_configs() {
         assert_eq!(out.status.code(), Some(1), "case {i}: {body}");
         assert!(stderr.contains(want), "case {i}: want {want:?}\n{stderr}");
     }
+}
+
+// --- registry of applied modules (#39) ------------------------------------
+
+/// A shim that answers every step itself (`FAKE_REGISTRY=body`) and logs
+/// each step's kind, in order, to `log`: `probe`, `apply`, `rollback`, or the
+/// registry step (`record`, `hashes`, `delete <hash>`). Each argument is the
+/// bash that answers that kind.
+fn registry_shim(
+    test: &str,
+    probe: &str,
+    record: &str,
+    hashes: &str,
+    module: &str,
+) -> std::ffi::OsString {
+    fake_ssh(
+        test,
+        &format!(
+            "log=\"$(dirname \"$0\")/log\"\n\
+             case \"$__reg\" in\n\
+             record) echo record >> \"$log\"; {record} ;;\n\
+             hashes) echo hashes >> \"$log\"; {hashes} ;;\n\
+             delete) echo \"delete $(printf '%s\\n' \"$__in\" | sed -n \"s/.* = '\\([0-9a-f]*\\)' ].*/\\1/p\")\" >> \"$log\"; \
+             echo 'anvil-registry: done' ;;\n\
+             *) case \"$__in\" in\n\
+             'set +e'*) echo rollback >> \"$log\" ;;\n\
+             *__manifest=*) echo apply >> \"$log\" ;;\n\
+             *) echo probe >> \"$log\"; {probe}; exit 0 ;;\n\
+             esac\n\
+             {module} ;;\n\
+             esac"
+        ),
+    )
+}
+
+fn shim_log(test: &str) -> String {
+    std::fs::read_to_string(tmpdir().join(format!("shim-{test}")).join("log")).unwrap_or_default()
+}
+
+const REC_OK: &str = "echo 'anvil-registry: done'";
+
+#[test]
+fn apply_records_a_module_before_its_first_change_and_fails_closed() {
+    let cfg = one_host_cfg(&tmpdir(), "record-order.toml");
+    let run = |test: &str, probe: &str, record: &str, extra: &[&str]| {
+        let path = registry_shim(test, probe, record, REC_OK, "echo 'CHANGED: forced'");
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .arg("apply")
+            .args(extra)
+            .args(["--output", "json", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), v, shim_log(test))
+    };
+
+    let (code, _, log) = run("rec-drift", "echo 'DRIFTED: x'", REC_OK, &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(log, "probe\nrecord\napply\n");
+    let (code, _, log) = run("rec-nocheck", ":", REC_OK, &["--no-check"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(log, "record\napply\n");
+
+    // Aligned: recorded in one step after the probes, nothing converged.
+    let (code, v, log) = run("rec-aligned", "echo 'OK: x'", REC_OK, &[]);
+    assert_eq!((code, log.as_str()), (Some(0), "probe\nrecord\n"));
+    assert_eq!(v[0]["modules"].as_array().unwrap().len(), 1, "{v}");
+
+    // The record cannot be written: the module is not converged.
+    for (test, record) in [
+        ("rec-fail-exit", "echo 'read-only file system' >&2; exit 1"),
+        ("rec-fail-nodone", "exit 0"),
+    ] {
+        let (code, v, log) = run(test, "echo 'DRIFTED: x'", record, &[]);
+        assert_eq!(code, Some(1), "{test}");
+        assert_eq!(log, "probe\nrecord\n", "{test}: the apply script never ran");
+        assert_eq!(v[0]["modules"][0]["status"], "failed");
+        let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("not converged: could not record it on the host: "),
+            "{reason}"
+        );
+    }
+    let (_, v, _) = run("rec-nodone-reason", "echo 'DRIFTED: x'", "exit 0", &[]);
+    let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.ends_with("the record step did not complete"),
+        "{reason}"
+    );
+    let (_, v, _) = run(
+        "rec-fail-reason",
+        "echo 'DRIFTED: x'",
+        "echo 'disk full' >&2; exit 1",
+        &[],
+    );
+    assert!(
+        v[0]["modules"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("disk full"),
+        "{v}"
+    );
+
+    // Aligned modules whose record fails: a failed `record` step, exit 1.
+    let (code, v, log) = run("rec-aligned-fail", "echo 'OK: x'", "exit 1", &[]);
+    assert_eq!((code, log.as_str()), (Some(1), "probe\nrecord\n"));
+    assert_eq!(v[0]["modules"][0]["status"], "ok");
+    assert_eq!(v[0]["modules"][1]["module"], "record");
+    assert_eq!(v[0]["modules"][1]["status"], "failed");
+}
+
+#[test]
+fn apply_records_aligned_modules_with_the_next_change_and_stops_after_a_failed_record() {
+    let dir = tmpdir();
+    let cfg = dir.join("record-two.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[kernel]\n",
+    )
+    .unwrap();
+    let run = |test: &str, record: &str| {
+        // sshd is aligned, kernel drifted.
+        let path = registry_shim(
+            test,
+            "case \"$__in\" in *'anvil module: sshd'*) echo 'OK: x' ;; *) echo 'DRIFTED: x' ;; esac",
+            record,
+            REC_OK,
+            "echo 'CHANGED: forced'",
+        );
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args(["apply", "--output", "json", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        (out.status.code(), shim_log(test))
+    };
+    let (code, log) = run("rec-two", REC_OK);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        log, "probe\nprobe\nrecord\napply\n",
+        "one record step for both"
+    );
+    let (code, log) = run("rec-two-fail", "exit 1");
+    assert_eq!(code, Some(1));
+    assert_eq!(log, "probe\nprobe\nrecord\n", "no retry, no converge");
+}
+
+#[test]
+fn rollback_forgets_a_module_only_on_proof_it_completed() {
+    let cfg = one_host_cfg(&tmpdir(), "rb-forget.toml");
+    let hash = "0123456789abcdef".repeat(4);
+    let hashes = format!("printf 'sshd\\t%s\\n' '{hash}'; echo 'anvil-registry: done'");
+    let run = |test: &str, hashes: &str, module: &str| {
+        let path = registry_shim(test, ":", REC_OK, hashes, module);
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args(["rollback", "--output", "json", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), v, shim_log(test))
+    };
+    let done = "echo 'CHANGED: restored'; echo; echo 'anvil-registry: done'";
+    let (code, _, log) = run("rb-forget-ok", &hashes, done);
+    assert_eq!(code, Some(0));
+    assert_eq!(log, format!("hashes\nrollback\ndelete {hash}\n"));
+
+    for (test, module) in [
+        (
+            "rb-keep-failed",
+            "echo 'FAILED: x'; echo 'anvil-registry: done'",
+        ),
+        (
+            "rb-keep-exit",
+            "echo 'CHANGED: x'; echo 'anvil-registry: done'; exit 1",
+        ),
+        ("rb-keep-dropped", "echo 'CHANGED: x'"),
+        ("rb-keep-empty", "exit 0"),
+        ("rb-keep-ssh", "exit 255"),
+    ] {
+        let (_, _, log) = run(test, &hashes, module);
+        assert_eq!(log, "hashes\nrollback\n", "{test}: entry kept");
+    }
+    // No entry, or an unreadable or cut-off listing: nothing to delete.
+    let cut = format!("printf 'sshd\\t%s\\n' '{hash}'");
+    for (test, h) in [
+        ("rb-no-entry", "echo 'anvil-registry: done'"),
+        ("rb-no-listing", "exit 255"),
+        ("rb-listing-cut", cut.as_str()),
+    ] {
+        let (code, _, log) = run(test, h, done);
+        assert_eq!(
+            (code, log.as_str()),
+            (Some(0), "hashes\nrollback\n"),
+            "{test}"
+        );
+    }
+}
+
+#[test]
+fn rollback_reports_a_record_it_could_not_delete() {
+    let cfg = one_host_cfg(&tmpdir(), "rb-keep.toml");
+    let hash = "f".repeat(64);
+    for (test, delete, reason) in [
+        ("rb-delete-fails", "echo 'no space' >&2; exit 1", "no space"),
+        (
+            "rb-delete-cut",
+            "exit 0",
+            "the delete step did not complete",
+        ),
+    ] {
+        let path = fake_ssh(
+            test,
+            &format!(
+                "case \"$__reg\" in\n\
+                 hashes) printf 'sshd\\t%s\\n' '{hash}'; echo 'anvil-registry: done' ;;\n\
+                 delete) {delete} ;;\n\
+                 *) echo 'CHANGED: restored'; echo 'anvil-registry: done' ;;\n\
+                 esac"
+            ),
+        );
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args(["rollback", "--output", "json", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{test}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v[0]["modules"][0]["status"], "failed");
+        assert_eq!(
+            v[0]["modules"][0]["reason"],
+            format!("rolled back, but its record on the host was kept: {reason}")
+        );
+    }
+}
+
+#[test]
+fn rollback_never_clears_a_no_rollback_entry_by_itself() {
+    // `packages` undoes nothing: a finished rollback must keep its entry
+    // until the explicit acknowledgement (#39 step 3).
+    let cfg = tmpdir().join("rb-norollback.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[packages]\ninstall = [\"htop\"]\n",
+    )
+    .unwrap();
+    let hash = "0123456789abcdef".repeat(4);
+    let path = registry_shim(
+        "rb-norollback",
+        ":",
+        REC_OK,
+        &format!("printf 'packages\\t%s\\n' '{hash}'; echo 'anvil-registry: done'"),
+        "echo 'OK: nothing'; echo 'anvil-registry: done'",
+    );
+    let out = Command::new(bin())
+        .env("PATH", &path)
+        .env("FAKE_REGISTRY", "body")
+        .args(["rollback", "--output", "json", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(shim_log("rb-norollback"), "hashes\nrollback\n");
 }

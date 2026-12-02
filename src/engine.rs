@@ -177,6 +177,12 @@ pub struct Declaration {
     pub rollback_first: Option<String>,
     /// Optional guarded reload evaluated after all files/commands.
     pub reload: Option<ReloadGuard>,
+    /// More of the guarded reload, run after [`ReloadGuard::reload`] in
+    /// apply only (a failure reverts like one of the reload). Rollback
+    /// re-runs the reload without it, so a credential it needs (forgejo's
+    /// admin password) never reaches a rollback script, which the host keeps
+    /// (#39).
+    pub apply_only_reload: Option<String>,
     /// Module-authored cleanup run last in apply only, after the reload
     /// succeeded (never in rollback), e.g. images a restart just released.
     /// Must not fail the apply.
@@ -193,6 +199,14 @@ pub struct Declaration {
     /// Host software this module adds beyond its own files, named by
     /// `check` so it is never a surprise, e.g. "Docker".
     pub installs: Vec<String>,
+    /// The rendered rollback must not be kept on the host (it embeds a
+    /// credential, e.g. a runner's `remove_token`): the registry stores only
+    /// `meta` for this module (#39).
+    pub rollback_not_stored: bool,
+    /// Login accounts whose access this module's rollback removes (`users`).
+    /// Kept in the header of the stored rollback so `rollback` can refuse to
+    /// lock out the account anvil logs in as without the config (#39).
+    pub guard_accounts: Vec<String>,
 }
 
 impl Declaration {
@@ -249,6 +263,12 @@ impl Declaration {
         self
     }
 
+    /// See [`Declaration::apply_only_reload`].
+    pub fn apply_only_reload(mut self, script: impl Into<String>) -> Self {
+        self.apply_only_reload = Some(script.into());
+        self
+    }
+
     /// Register a secret value for [`Declaration::redact`]. Values under 4
     /// chars are no credential and would garble the shown script: ignored.
     pub fn installs(mut self, what: &[&str]) -> Self {
@@ -280,6 +300,18 @@ impl Declaration {
             }
         }
         s
+    }
+
+    /// See [`Declaration::rollback_not_stored`].
+    pub fn rollback_not_stored(mut self) -> Self {
+        self.rollback_not_stored = true;
+        self
+    }
+
+    /// See [`Declaration::guard_accounts`].
+    pub fn guard_account(mut self, name: impl Into<String>) -> Self {
+        self.guard_accounts.push(name.into());
+        self
     }
 
     /// Mark this declaration as running on the operator's machine instead of
@@ -390,7 +422,7 @@ fn header(module_id: &str) -> String {
     )
 }
 
-fn b64(content: &str) -> String {
+pub(crate) fn b64(content: &str) -> String {
     B64.encode(content.as_bytes())
 }
 
@@ -545,7 +577,10 @@ impl Declaration {
             s.push_str(&render_file_apply(f));
         }
         if let Some(guard) = &self.reload {
-            s.push_str(&render_reload_guard(guard));
+            s.push_str(&render_reload_guard(
+                guard,
+                self.apply_only_reload.as_deref(),
+            ));
         }
         if let Some(after) = &self.after_apply {
             s.push_str(after);
@@ -731,12 +766,16 @@ fn render_file_rollback(f: &ManagedFile) -> String {
          {path_line}\
          if [ -f \"$__path{bak}\" ]; then\n\
          \x20 cp -a \"$__path{bak}\" \"$__path\"\n\
-         \x20 rm -f \"$__path{bak}\"\n\
+         \x20 # The backup goes only once a retry provably keeps the restored\n\
+         \x20 # file: not in the created list, newest manifest line not Created.\n\
+         \x20 __anvil_forget \"$__path\"\n\
+         \x20 if __anvil_restored \"$__path\" && ! __anvil_created \"$__path\" \\\n\
+         \x20\x20 && [ \"$(__anvil_last_change \"$__path\")\" != Created ]; then rm -f \"$__path{bak}\"; fi\n\
          \x20 printf '{changed} %s restored from backup\\n' \"$__path\"\n\
          elif [ -L \"$__path\" ]; then\n\
          \x20 printf '{ok} %s is a symlink anvil does not manage; left alone\\n' \"$__path\"\n\
          elif [ -e \"$__path\" ] && {{ __anvil_created \"$__path\" \\\n\
-         \x20 || grep -qsF \"$(printf 'Created\\t%s\\t' \"$__path\")\" \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/*; }}; then\n\
+         \x20 || [ \"$(__anvil_last_change \"$__path\")\" = Created ]; }}; then\n\
          \x20 rm -f \"$__path\"\n\
          \x20 printf '{changed} %s removed (created by anvil, no backup)\\n' \"$__path\"\n\
          elif [ -e \"$__path\" ]; then\n\
@@ -757,11 +796,19 @@ fn render_file_rollback(f: &ManagedFile) -> String {
 /// Shell helpers over [`CREATED_LIST`]: `__anvil_created <path>` tests
 /// membership, `__anvil_remember`/`__anvil_forget` add/remove a line.
 /// Whole-line fixed-string matching (`grep -xF`), so paths are never regexes.
+/// `__anvil_last_change <path>` prints the verb of the path's newest manifest
+/// line (`Created`/`Modified`/`Restored`, by timestamp; a tie never reads as
+/// `Created`): an old `Created` line must not delete a file a later run backed
+/// up and a rollback restored, also when that rollback is retried (#39).
+/// `__anvil_restored <path>` writes the `Restored` line a rollback records
+/// before it drops the backup it restored from.
 fn created_list_fns() -> String {
     format!(
         "__created_list=${{ANVIL_STATE_DIR:-{state}}}/created\n\
          __anvil_created() {{ grep -qsxF -- \"$1\" \"$__created_list\"; }}\n\
          __anvil_remember() {{ __anvil_created \"$1\" || {{ mkdir -p \"$(dirname \"$__created_list\")\" && printf '%s\\n' \"$1\" >> \"$__created_list\"; }} || true; }}\n\
+         __anvil_last_change() {{ __p=\"$1\" awk -F '\\t' '($1 == \"Created\" || $1 == \"Modified\" || $1 == \"Restored\") && $2 == ENVIRON[\"__p\"] {{ print $3 \"\\t\" $1 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }}\n\
+         __anvil_restored() {{ {{ mkdir -p \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs\" && printf 'Restored\\t%s\\t%s\\n' \"$1\" \"$(date +%Y%m%dT%H%M%S)\" >> \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs/restored\"; }} 2>/dev/null; }}\n\
          __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n",
         state = shell_escape(CREATED_LIST.trim_end_matches("/created")),
     )
@@ -840,12 +887,15 @@ fn render_command_apply(c: &ManagedCommand) -> String {
 /// *modified* are restored from their `.anvil.bak` backups (paths registered
 /// by module commands without a backup are removed likewise). It then reports
 /// FAILED and exits 1 **without** a successful reload.
-fn render_reload_guard(g: &ReloadGuard) -> String {
+fn render_reload_guard(g: &ReloadGuard, apply_only: Option<&str>) -> String {
     let desc = shell_escape(&g.describe);
+    let more = apply_only
+        .map(|x| format!("\n}} && {{ {x}"))
+        .unwrap_or_default();
     format!(
         "\n# guarded reload: {comment}\n\
          if {{ {validate}\n\
-         }} && {{ {reload}\n\
+         }} && {{ {reload}{more}\n\
          }}; then\n\
          \x20 printf '{ok} %s validated and reloaded\\n' {desc}\n\
          else\n\
@@ -895,6 +945,29 @@ mod tests {
                 "test -e /usr/bin/widget",
                 "apt-get install -y widget",
             ))
+    }
+
+    #[test]
+    fn apply_only_reload_runs_inside_the_guard_in_apply_and_never_in_rollback() {
+        let d = sample()
+            .guarded_reload(ReloadGuard {
+                describe: "demo".into(),
+                validate: "demo -t".into(),
+                reload: "systemctl reload demo".into(),
+            })
+            .apply_only_reload("bootstrap SECRET");
+        let apply = d.render_apply();
+        assert!(
+            apply.contains(
+                "} && { systemctl reload demo\n} && { bootstrap SECRET\n}; then\n  printf 'OK: %s validated"
+            ),
+            "{apply}"
+        );
+        let rb = d.render_rollback();
+        assert!(
+            rb.contains("systemctl reload demo") && !rb.contains("SECRET"),
+            "{rb}"
+        );
     }
 
     #[test]

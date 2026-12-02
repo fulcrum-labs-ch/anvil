@@ -8,6 +8,7 @@ use fulcrum_anvil::config::{Account, Config, MODULE_IDS};
 use fulcrum_anvil::diff::read_files_script;
 use fulcrum_anvil::engine::MARK_CHANGED;
 use fulcrum_anvil::modules::{lynis, Plan};
+use fulcrum_anvil::registry::{render_delete, render_hashes, render_record, wrap_rollback, Entry};
 
 /// A config with EVERY implemented section enabled, built from the binary's
 /// own `init --full` template (kept valid by cli.rs tests) and sharpened with
@@ -595,11 +596,9 @@ fn ephemeral_forgejo_runner_scripts_parse() {
     }
 }
 
-/// `--dry-run` prints `redact(script)`, so no config secret may survive
-/// it, in apply or rollback, for any module. Each sentinel must be in some
-/// raw script (else the test proves nothing about it).
-#[test]
-fn dry_run_scripts_never_show_a_config_secret() {
+/// The wide config with every secret field set to a sentinel, plus its
+/// beszel-agent and ephemeral-runner variants (fields only those modes use).
+fn sentinel_configs() -> [Config; 3] {
     let mut cfg = wide_config();
     let f = cfg.forgejo.as_mut().expect("--full enables [forgejo]");
     f.secret_key = "SENTINEL-fj-secret-key".into();
@@ -639,6 +638,11 @@ fn dry_run_scripts_never_show_a_config_secret() {
         .unwrap()
         .env
         .insert("API_KEY".into(), "SENTINEL-compose\"$env".into());
+    let ip = cfg.itsaplan.as_mut().unwrap();
+    ip.postgres_password = "SENTINEL-ip-pg".into();
+    ip.better_auth_secret = "SENTINEL-ip-auth".into();
+    ip.app_encryption_key = "SENTINEL-ip-enc".into();
+    ip.s3_secret_access_key = "SENTINEL-ip-s3-secret".into();
     let b = cfg.beszel.as_mut().unwrap();
     b.hub = true;
     b.admin_email = "boss@example.com".into();
@@ -662,9 +666,41 @@ fn dry_run_scripts_never_show_a_config_secret() {
         .expect("ephemeral section"),
     );
     eph.forgejo_runner = Some(ephemeral_forgejo_runner("SENTINEL-fr-api-token"));
+    [cfg, agent, eph]
+}
 
+/// Every secret field [`sentinel_configs`] fills.
+const SENTINELS: &[&str] = &[
+    "SENTINEL-fj-secret-key",
+    "SENTINEL-fj-internal-token",
+    "SENTINELjwt",
+    "SENTINEL-fj-db",
+    "SENTINEL-fj-admin",
+    "SENTINEL-ts-authkey",
+    "SENTINEL-restic",
+    "SENTINEL-restic-env",
+    "SENTINEL-caddy-dns",
+    "SENTINEL-fr-token",
+    "SENTINEL-gh-token-0",
+    "SENTINEL-gh-remove-0",
+    "SENTINEL-beszel-admin",
+    "SENTINEL-beszel-token",
+    "SENTINEL-gh-app-key",
+    "SENTINEL-fr-api-token",
+    "SENTINEL-compose",
+    "SENTINEL-ip-pg",
+    "SENTINEL-ip-auth",
+    "SENTINEL-ip-enc",
+    "SENTINEL-ip-s3-secret",
+];
+
+/// `--dry-run` prints `redact(script)`, so no config secret may survive
+/// it, in apply or rollback, for any module. Each sentinel must be in some
+/// raw script (else the test proves nothing about it).
+#[test]
+fn dry_run_scripts_never_show_a_config_secret() {
     let (mut raw, mut shown) = (String::new(), String::new());
-    for c in [&cfg, &agent, &eph] {
+    for c in &sentinel_configs() {
         for m in &Plan::build(c).expect("plan").modules {
             let d = m.declaration();
             for s in [d.render_apply(), d.render_rollback()] {
@@ -673,25 +709,7 @@ fn dry_run_scripts_never_show_a_config_secret() {
             }
         }
     }
-    for s in [
-        "SENTINEL-fj-secret-key",
-        "SENTINEL-fj-internal-token",
-        "SENTINELjwt",
-        "SENTINEL-fj-db",
-        "SENTINEL-fj-admin",
-        "SENTINEL-ts-authkey",
-        "SENTINEL-restic",
-        "SENTINEL-restic-env",
-        "SENTINEL-caddy-dns",
-        "SENTINEL-fr-token",
-        "SENTINEL-gh-token-0",
-        "SENTINEL-gh-remove-0",
-        "SENTINEL-beszel-admin",
-        "SENTINEL-beszel-token",
-        "SENTINEL-gh-app-key",
-        "SENTINEL-fr-api-token",
-        "SENTINEL-compose",
-    ] {
+    for s in SENTINELS {
         assert!(
             raw.contains(s),
             "{s} not in any raw script: the test misses it"
@@ -700,5 +718,67 @@ fn dry_run_scripts_never_show_a_config_secret() {
     if let Some(i) = shown.find("SENTINEL") {
         let ctx = &shown[i.saturating_sub(300)..(i + 80).min(shown.len())];
         panic!("a secret survives redaction:\n{ctx}");
+    }
+}
+
+/// #39: a stored rollback lives on the host, root-only, for as long as the
+/// module is applied. No config secret may be in one; a module whose rollback
+/// needs one is marked and stores `meta` only.
+#[test]
+fn stored_rollbacks_never_carry_a_config_secret() {
+    let (mut marked, mut leaks) = (Vec::new(), Vec::new());
+    for c in &sentinel_configs() {
+        for m in &Plan::build(c).expect("plan").modules {
+            let d = m.declaration();
+            let entry = Entry::new(&d, "app");
+            // The fingerprint's input travels to the host on every apply.
+            for s in SENTINELS.iter().filter(|s| entry.rollback.contains(*s)) {
+                leaks.push(format!("{} fingerprints {s}", m.id()));
+            }
+            let Some(script) = entry.script else {
+                marked.push(m.id());
+                continue;
+            };
+            for s in SENTINELS.iter().filter(|s| script.contains(*s)) {
+                leaks.push(format!("{} stores {s}", m.id()));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "secrets in stored rollbacks: {leaks:?}");
+    // The mark is the exception: only the runner with a remove_token, and the
+    // local modules, keep no script.
+    marked.sort();
+    marked.dedup();
+    assert_eq!(marked, ["github_runner", "hetzner", "netcup"]);
+}
+
+#[test]
+fn registry_and_wrapped_rollback_scripts_parse_under_bash_n() {
+    if !bash_available() {
+        eprintln!("skipping: bash not available");
+        return;
+    }
+    let plan = Plan::build(&wide_config()).expect("plan");
+    let entries: Vec<Entry> = plan
+        .modules
+        .iter()
+        .map(|m| Entry::new(&m.declaration(), "app"))
+        .collect();
+    let refs: Vec<&Entry> = entries.iter().collect();
+    let ids: Vec<&str> = plan.modules.iter().map(|m| m.id()).collect();
+    let mut scripts = vec![
+        render_record(&refs, std::path::Path::new("h a'rden.toml")),
+        render_hashes(&ids),
+        render_hashes(&[]),
+        render_delete("plugin::x", &"a".repeat(64), "#!/x\n'q'\n"),
+    ];
+    for m in &plan.modules {
+        scripts.push(wrap_rollback(&m.declaration().render_rollback()));
+    }
+    scripts.extend(entries.iter().filter_map(|e| e.script.clone()));
+    for script in scripts {
+        if let Err(err) = bash_parse_ok(&script) {
+            panic!("registry script failed bash -n:\n{err}\n---\n{script}");
+        }
     }
 }

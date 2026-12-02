@@ -17,6 +17,7 @@ use crate::error::AnvilError;
 use crate::local;
 use crate::modules::{lynis, Module, Plan};
 use crate::plugin;
+use crate::registry;
 use crate::report::{self, DriftState};
 use crate::ssh;
 
@@ -680,17 +681,42 @@ struct ApplyStep {
     probe: String,
     apply: String,
     local: bool,
+    /// What the host's registry records for this module (#39).
+    entry: registry::Entry,
 }
 
 impl ApplyStep {
     fn from_module(m: &dyn Module) -> ApplyStep {
         let decl = m.declaration();
+        let class = crate::modules::class_of(m.id()).map_or("unknown", |c| c.as_str());
         ApplyStep {
             id: m.id(),
             probe: decl.render_probe(),
             apply: decl.render_apply(),
             local: decl.runs_locally,
+            entry: registry::Entry::new(&decl, class),
         }
+    }
+}
+
+/// Write `entries` to the host's registry in one remote step (always over
+/// ssh: a local module's entry lives on the host too). `Err` is the reason.
+fn record(
+    host: &HostSpec,
+    entries: &[&registry::Entry],
+    config: &Path,
+    timeout: Option<Duration>,
+) -> std::result::Result<(), String> {
+    match exec_script(
+        host,
+        &registry::render_record(entries, config),
+        false,
+        timeout,
+    ) {
+        Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(()),
+        Ok(out) if out.success() => Err("the record step did not complete".into()),
+        Ok(out) => Err(remote_error(&out)),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -793,15 +819,23 @@ fn step_skip_reason(
 /// drifted; `no_check` skips the probe phase and applies everything.
 /// `closes_public_ssh` lists the provider firewalls with
 /// `keep_public_ssh = false` (T10 gate).
+///
+/// Every module probed aligned or about to converge is recorded in the
+/// host's registry (#39): a converging module in a step before its apply
+/// script, fail closed; aligned ones ride along with that step, or with one
+/// final step. Once a record fails, nothing more is converged.
 fn apply_host(
     host: &HostSpec,
     steps: &[ApplyStep],
     no_check: bool,
     timeout: Option<Duration>,
     closes_public_ssh: &[&str],
+    config: &Path,
 ) -> HostApplyReport {
     let mut failed: Vec<&'static str> = Vec::new();
     let mut outcomes: Vec<ApplyOutcome> = Vec::new();
+    let mut unrecorded: Vec<&registry::Entry> = Vec::new();
+    let mut record_error: Option<String> = None;
 
     for step in steps {
         if let Some(reason) = step_skip_reason(step.id, &failed, closes_public_ssh, host) {
@@ -820,6 +854,7 @@ fn apply_host(
             match exec_script(host, &step.probe, step.local, timeout) {
                 Ok(out) if out.success() => match parse_probe(&out.stdout) {
                     Verdict::Aligned => {
+                        unrecorded.push(&step.entry);
                         outcomes.push(ApplyOutcome {
                             id: step.id,
                             status: ApplyStatus::Ok,
@@ -856,8 +891,31 @@ fn apply_host(
             }
         }
 
-        // Phase 2: converge.
+        // Phase 2: converge, only once the host has recorded the module.
         let drift = (!no_check).then_some("drifted");
+        if record_error.is_none() {
+            unrecorded.push(&step.entry);
+            match record(host, &unrecorded, config, timeout) {
+                Ok(()) => unrecorded.clear(),
+                Err(e) => {
+                    unrecorded.pop();
+                    record_error = Some(e);
+                }
+            }
+        }
+        if let Some(e) = &record_error {
+            failed.push(step.id);
+            outcomes.push(ApplyOutcome {
+                id: step.id,
+                status: ApplyStatus::Failed,
+                drift,
+                detail: Some(format!(
+                    "not converged: could not record it on the host: {e}"
+                )),
+                output: String::new(),
+            });
+            continue;
+        }
         match exec_script(host, &step.apply, step.local, timeout) {
             Ok(out) => {
                 let status = if out.success() {
@@ -887,6 +945,20 @@ fn apply_host(
                     output: String::new(),
                 });
             }
+        }
+    }
+
+    if record_error.is_none() && !unrecorded.is_empty() {
+        if let Err(e) = record(host, &unrecorded, config, timeout) {
+            outcomes.push(ApplyOutcome {
+                id: "record",
+                status: ApplyStatus::Failed,
+                drift: None,
+                detail: Some(format!(
+                    "could not record the aligned modules on the host: {e}"
+                )),
+                output: String::new(),
+            });
         }
     }
 
@@ -974,6 +1046,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             args.no_check,
             args.timeout.map(Duration::from_secs),
             &closes_public_ssh,
+            &args.config,
         )
     });
 
@@ -1611,21 +1684,24 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     // userns-remapped containers), but sshd/ssh_crypto before `firewall`, so
     // the firewall rollback allows the port the restored sshd listens on.
     // The fourth element is the script as shown by --dry-run: secrets masked.
-    let scripts: Vec<(&'static str, String, bool, String)> =
+    // The fifth is the rollback as the registry records it (#39): an entry
+    // is deleted only if it was recorded for exactly that.
+    let scripts: Vec<(&'static str, String, bool, String, String)> =
         crate::order::rollback_order(&selected(&plan, &only), |m| m.id())
             .into_iter()
             .map(|m| {
                 let decl = m.declaration();
                 let script = decl.render_rollback();
                 let shown = decl.redact(&script);
-                (m.id(), script, decl.runs_locally, shown)
+                let stored = registry::fingerprinted(&decl);
+                (m.id(), script, decl.runs_locally, shown, stored)
             })
             .collect();
 
     if args.dry_run {
         if args.output == OutputFormat::Human {
             println!("# dry-run: rollback would run the following per host:");
-            for (id, _, _, shown) in &scripts {
+            for (id, _, _, shown, _) in &scripts {
                 println!("\n# ===== module: {id} (rollback) =====");
                 print!("{shown}");
             }
@@ -1633,7 +1709,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
             let docs: Vec<serde_json::Value> = scripts
                 .iter()
                 .map(
-                    |(id, _, _, shown)| json!({ "module": id, "status": "dry-run", "script": shown }),
+                    |(id, _, _, shown, _)| json!({ "module": id, "status": "dry-run", "script": shown }),
                 )
                 .collect();
             print_machine(args.output, &docs)?;
@@ -1642,26 +1718,46 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     }
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
+    let timeout = args.timeout.map(Duration::from_secs);
+    let ids: Vec<&str> = scripts.iter().map(|(id, ..)| *id).collect();
     let results = fanout(&hosts, args.parallel, |host| {
+        // The registry entries as the run starts (#39); unreadable means
+        // none is deleted.
+        let hashes = match exec_script(host, &registry::render_hashes(&ids), false, timeout) {
+            Ok(out) if registry::completed(out.success(), &out.stdout) => {
+                registry::parse_hashes(&out.stdout, &ids)
+            }
+            _ => Vec::new(),
+        };
         let modules = scripts
             .iter()
-            .map(|(id, script, local, _)| {
-                let (status, reason) = match exec_script(
-                    host,
-                    script,
-                    *local,
-                    args.timeout.map(Duration::from_secs),
-                ) {
+            .map(|(id, script, local, _, stored)| {
+                let wrapped = registry::wrap_rollback(script);
+                let (status, reason) = match exec_script(host, &wrapped, *local, timeout) {
                     Ok(out) => {
                         let status = if out.success() {
                             parse_apply(&out.stdout)
                         } else {
                             ApplyStatus::Failed
                         };
-                        (
-                            status,
-                            (status == ApplyStatus::Failed).then(|| remote_error(&out)),
-                        )
+                        let reason = (status == ApplyStatus::Failed).then(|| remote_error(&out));
+                        // Forget the module only on proof the rollback completed.
+                        // A no-rollback entry undid nothing: it waits for the
+                        // explicit acknowledgement (#39 step 3).
+                        let done = registry::rollback_completed(out.success(), &out.stdout)
+                            && rollback_clears_entry(id);
+                        match hashes.iter().find(|(e, _)| e == id).filter(|_| done) {
+                            Some((_, hash)) => match forget(host, id, hash, stored, timeout) {
+                                Ok(()) => (status, reason),
+                                Err(e) => (
+                                    ApplyStatus::Failed,
+                                    Some(format!(
+                                        "rolled back, but its record on the host was kept: {e}"
+                                    )),
+                                ),
+                            },
+                            None => (status, reason),
+                        }
                     }
                     Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
                 };
@@ -1715,6 +1811,36 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     }
 
     Ok(if failures == 0 { 0 } else { 1 })
+}
+
+/// Whether a finished rollback of `id` may delete its registry entry (#39).
+/// Not for a no-rollback module, which undid nothing, nor for netcup, whose
+/// rollback succeeds without doing anything on a machine that lacks its
+/// attachment snapshot: both wait for the explicit acknowledgement.
+fn rollback_clears_entry(id: &str) -> bool {
+    id != "netcup" && crate::modules::class_of(id) != Some(crate::modules::Class::NoRollback)
+}
+
+/// Delete `id`'s registry entry if it still has `hash` and was recorded for
+/// the rollback `stored` (#39).
+fn forget(
+    host: &HostSpec,
+    id: &str,
+    hash: &str,
+    stored: &str,
+    timeout: Option<Duration>,
+) -> std::result::Result<(), String> {
+    match exec_script(
+        host,
+        &registry::render_delete(id, hash, stored),
+        false,
+        timeout,
+    ) {
+        Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(()),
+        Ok(out) if out.success() => Err("the delete step did not complete".into()),
+        Ok(out) => Err(remote_error(&out)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 // --- report -------------------------------------------------------
@@ -2160,6 +2286,16 @@ port = 6769                                # not 6768: Orca's SSH-target runtime
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_rollback_that_undoes_the_module_clears_its_entry() {
+        for id in ["sshd", "containers", "docker", "users"] {
+            assert!(super::rollback_clears_entry(id), "{id}");
+        }
+        for id in ["netcup", "packages", "lynis", "hetzner", "plugin::x"] {
+            assert!(!super::rollback_clears_entry(id), "{id}");
+        }
+    }
+
     use super::*;
     use clap::CommandFactory;
 

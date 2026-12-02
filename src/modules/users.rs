@@ -102,7 +102,7 @@ impl Module for UsersModule {
     fn declaration(&self) -> Declaration {
         let mut decl = Declaration::new("users");
         for acct in &self.cfg.create {
-            decl = decl.command(create_command(acct));
+            decl = decl.guard_account(&acct.name).command(create_command(acct));
             if let Some(keys) = acct.ssh_authorized_keys.as_ref().filter(|k| !k.is_empty()) {
                 // create → ~/.ssh (command) → authorized_keys (managed file),
                 // per account, in order. Commands run before files, so ~/.ssh
@@ -154,6 +154,12 @@ mod tests {
             create: accts,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn every_created_account_guards_the_stored_rollback() {
+        let decl = module(vec![account("alice"), account("bob")]).declaration();
+        assert_eq!(decl.guard_accounts, ["alice", "bob"]);
     }
 
     #[test]

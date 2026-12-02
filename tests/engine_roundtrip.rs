@@ -624,3 +624,237 @@ fn rollback_never_deletes_a_preexisting_file_anvil_only_chmodded() {
     assert!(ok && out.contains("left in place"), "{out}");
     assert!(std::path::Path::new(&path).exists());
 }
+
+// --- registry of applied modules (#39) ------------------------------------
+
+fn registry_run(state: &str, script: &str) -> (bool, String) {
+    run_script(
+        &format!("ANVIL_STATE_DIR='{state}'\n{script}"),
+        "/nonexistent",
+    )
+}
+
+#[test]
+fn registry_record_replaces_entries_and_delete_needs_the_same_hash() {
+    use fulcrum_anvil::registry::{
+        completed, parse_hashes, render_delete, render_hashes, render_record, Entry,
+    };
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    let state = format!("{}/state", scratch("registry"));
+    let decl = Declaration::new("demo").rollback_script("printf 'CHANGED: v1\\n'\n");
+    let v1 = Entry::new(&decl, "app");
+    let local = Entry::new(&Declaration::new("hetzner").local(), "no-rollback");
+    let (ok, out) = registry_run(&state, &render_record(&[&v1, &local], Path::new("h.toml")));
+    assert!(ok && completed(ok, &out), "{out}");
+    let applied = format!("{state}/applied");
+    assert_eq!(mode_of(&applied), "700");
+    assert_eq!(mode_of(&format!("{applied}/demo/rollback.sh")), "600");
+    assert_eq!(mode_of(&format!("{applied}/demo/meta")), "600");
+    assert_eq!(
+        fs::read_to_string(format!("{applied}/demo/rollback.sh")).unwrap(),
+        v1.script.clone().unwrap()
+    );
+    let meta = fs::read_to_string(format!("{applied}/demo/meta")).unwrap();
+    assert!(meta.starts_with(&format!(
+        "version={}\napplied_at=",
+        env!("CARGO_PKG_VERSION")
+    )));
+    let (head, sum) = meta
+        .rsplit_once("rollback_sha256=")
+        .expect("fingerprint line");
+    assert!(head.ends_with("Z\nclass=app\nconfig=h.toml\n"), "{meta}");
+    let sum = sum.strip_suffix('\n').unwrap();
+    assert!(
+        sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{meta}"
+    );
+    assert!(!Path::new(&format!("{applied}/hetzner/rollback.sh")).exists());
+
+    // An interrupted write (the rename fails) keeps the previous script whole.
+    let v2 = Entry::new(
+        &Declaration::new("demo").rollback_script("printf 'CHANGED: v2\\n'\n"),
+        "app",
+    );
+    let broken = render_record(&[&v2], Path::new("h.toml")).replace(
+        "# anvil registry: record\n",
+        "# anvil registry: record\nmv() { return 1; }\n",
+    );
+    let (ok, _) = registry_run(&state, &broken);
+    assert!(!ok);
+    assert_eq!(
+        fs::read_to_string(format!("{applied}/demo/rollback.sh")).unwrap(),
+        v1.script.clone().unwrap()
+    );
+
+    let (ok, out) = registry_run(&state, &render_hashes(&["demo", "hetzner", "none"]));
+    assert!(completed(ok, &out), "{out}");
+    let hashes = parse_hashes(&out, &["demo", "hetzner", "none"]);
+    assert_eq!(
+        hashes.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["demo", "hetzner"]
+    );
+    let old = hashes[0].1.clone();
+    // A meta-only entry keeps the fingerprint of the rollback it was
+    // recorded for: another rollback (a narrower config) does not clear it.
+    let (ok, out) = registry_run(&state, &render_delete("hetzner", &hashes[1].1, "other"));
+    assert!(completed(ok, &out), "{out}");
+    assert!(Path::new(&format!("{applied}/hetzner")).exists());
+    let (ok, out) = registry_run(
+        &state,
+        &render_delete("hetzner", &hashes[1].1, &local.rollback),
+    );
+    assert!(completed(ok, &out), "{out}");
+    assert!(!Path::new(&format!("{applied}/hetzner")).exists());
+
+    // Another run rewrote the entry since: the stale hash keeps it.
+    let (ok, _) = registry_run(&state, &render_record(&[&v2], Path::new("h.toml")));
+    assert!(ok);
+    let (ok, out) = registry_run(&state, &render_delete("demo", &old, &v2.rollback));
+    assert!(completed(ok, &out), "{out}");
+    assert!(Path::new(&format!("{applied}/demo")).exists());
+
+    let (_, out) = registry_run(&state, &render_hashes(&["demo"]));
+    let new = parse_hashes(&out, &["demo"])[0].1.clone();
+    // The rollback that ran was rendered from a narrower config: kept.
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, &v1.rollback));
+    assert!(completed(ok, &out), "{out}");
+    assert!(Path::new(&format!("{applied}/demo")).exists());
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, &v2.rollback));
+    assert!(completed(ok, &out), "{out}");
+    assert!(!Path::new(&format!("{applied}/demo")).exists());
+    // Deleting what is not there is a finished no-op.
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, &v2.rollback));
+    assert!(completed(ok, &out), "{out}");
+}
+
+#[test]
+fn wrapped_rollback_prints_done_only_after_the_script_returned_zero() {
+    use fulcrum_anvil::registry::{rollback_completed, wrap_rollback};
+    if !ready() {
+        return;
+    }
+    let state = scratch("wrap");
+    let ok_script = Declaration::new("demo")
+        .rollback_script("printf 'CHANGED: undone\\n'\n")
+        .render_rollback();
+    let (ok, out) = registry_run(&state, &wrap_rollback(&ok_script));
+    assert!(rollback_completed(ok, &out), "{out}");
+    for bad in [
+        "printf 'CHANGED: half\\n'\nfalse\nprintf 'CHANGED: never\\n'\n",
+        "printf 'FAILED: no\\n'\n",
+        "exit 4\n",
+    ] {
+        let script = Declaration::new("demo")
+            .rollback_script(bad)
+            .render_rollback();
+        let (ok, out) = registry_run(&state, &wrap_rollback(&script));
+        assert!(!rollback_completed(ok, &out), "{bad}: {out}");
+    }
+}
+
+#[test]
+fn a_retried_rollback_never_deletes_a_file_it_restored() {
+    // #39: an old manifest lists the path as Created (an earlier run created
+    // it, a rollback removed it). The operator's own file there was backed up
+    // by a later apply and restored by rollback, which dropped the backup. A
+    // retry (a stored script re-run) must not read the old Created line and
+    // delete the restored file.
+    if !ready() {
+        eprintln!("skipping: needs bash + GNU stat");
+        return;
+    }
+    let dir = scratch("retry");
+    let owner = current_owner_group();
+    let chown_dir = chown_stub_dir();
+    let state = format!("ANVIL_STATE_DIR='{dir}/state'\n");
+    let run = |script: String| run_script(&(state.clone() + &script), &chown_dir);
+    let path = format!("{dir}/app.conf");
+    fs::create_dir_all(format!("{dir}/state/runs")).unwrap();
+    fs::write(
+        format!("{dir}/state/runs/rt.20200101T000000"),
+        format!("Created\t{path}\t20200101T000000\n"),
+    )
+    .unwrap();
+    fs::write(&path, "operator's own\n").unwrap();
+    let decl = Declaration::new("rt").file(ManagedFile::new(&path, "anvil\n", "0644", &owner));
+    // The apply's manifest goes to the fixed host path: relocate it here.
+    let apply = decl
+        .render_apply()
+        .replace("'/var/lib/anvil/runs'", &format!("'{dir}/state/runs'"));
+    let (ok, out) = run(apply);
+    assert!(ok, "apply failed:\n{out}");
+    for attempt in ["rollback", "retried rollback"] {
+        let (ok, out) = run(decl.render_rollback());
+        assert!(ok, "{attempt} failed:\n{out}");
+        assert_eq!(
+            fs::read_to_string(&path).ok().as_deref(),
+            Some("operator's own\n"),
+            "{attempt}:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn a_retried_rollback_keeps_a_restore_whose_apply_left_no_manifest_line() {
+    // The apply took the backup but stopped before writing its Modified
+    // line, so the newest manifest line is still an old Created. Rollback
+    // records the restore and drops the backup only once a retry provably
+    // keeps the file; otherwise the backup stays and a retry restores again.
+    if !ready() {
+        eprintln!("skipping: needs bash + GNU stat");
+        return;
+    }
+    // (case, Created timestamp, path in the created list, state dir, backup kept)
+    for (name, ts, listed, state_dir, kept) in [
+        ("restored", "20200101T000000", false, None, false),
+        (
+            "unrecorded",
+            "20200101T000000",
+            false,
+            Some("/dev/null/x"),
+            true,
+        ),
+        // The host clock went back: the old Created line still sorts last.
+        ("clock-back", "29991231T000000", false, None, true),
+        // A stale created-list entry is forgotten before the backup goes.
+        ("listed", "20200101T000000", true, None, false),
+    ] {
+        let dir = scratch(name);
+        let owner = current_owner_group();
+        let chown_dir = chown_stub_dir();
+        let state = format!("{dir}/state");
+        let path = format!("{dir}/app.conf");
+        fs::create_dir_all(format!("{state}/runs")).unwrap();
+        fs::write(
+            format!("{state}/runs/rt.{ts}"),
+            format!("Created\t{path}\t{ts}\n"),
+        )
+        .unwrap();
+        if listed {
+            fs::write(format!("{state}/created"), format!("{path}\n")).unwrap();
+        }
+        fs::write(&path, "anvil\n").unwrap();
+        fs::write(format!("{path}.anvil.bak"), "operator's own\n").unwrap();
+        let rollback = Declaration::new("rt")
+            .file(ManagedFile::new(&path, "anvil\n", "0644", &owner))
+            .render_rollback();
+        let env = format!("ANVIL_STATE_DIR='{}'\n", state_dir.unwrap_or(&state));
+        for attempt in ["rollback", "retried rollback"] {
+            let (ok, out) = run_script(&(env.clone() + &rollback), &chown_dir);
+            assert!(ok, "{name} {attempt} failed:\n{out}");
+            assert_eq!(
+                fs::read_to_string(&path).ok().as_deref(),
+                Some("operator's own\n"),
+                "{name} {attempt}:\n{out}"
+            );
+        }
+        assert_eq!(
+            std::path::Path::new(&format!("{path}.anvil.bak")).exists(),
+            kept,
+            "{name}: backup kept"
+        );
+    }
+}

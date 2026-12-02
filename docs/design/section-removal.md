@@ -1,7 +1,7 @@
 # Removing a config section (#39)
 
-Status: **accepted by the owner on 2026-12-02. Nothing here is implemented
-yet;** the implementation plan below is the order of work.
+Status: **accepted by the owner on 2026-12-02. Step 1 (record) is
+implemented;** the implementation plan below is the order of work.
 
 Deleting a section from the config does not undo it: anvil acts only on the
 sections present, and `rollback` builds its module list from the same config.
@@ -240,7 +240,8 @@ probes are not recorded.
 ```text
 /var/lib/anvil/applied/            root:root 0700
   <module-id>/
-    meta          anvil version, UTC time, class, config file name (information only)
+    meta          anvil version, UTC time, class, config file name (information only),
+                  SHA-256 of the rendered rollback (stored or not)
     rollback.sh   root:root 0600; render_rollback() of that run, with the guard
                   inputs in its header
 ```
@@ -255,10 +256,13 @@ probes are not recorded.
   `/var/lib/anvil` is read-only or full can then no longer be changed by
   anvil until that is fixed. The price is accepted: a change anvil cannot
   record is a change it can never report or remove.
-- **Aligned modules** changed nothing in this run. They are recorded in one
-  remote write per host after the probe phase. If that write fails, the host
-  is reported with a failed `record` step and a non-zero exit, and the
-  modules that need converging are not started.
+- **Aligned modules** changed nothing in this run. `apply` probes and
+  converges module by module (a later probe must see an earlier change), so
+  there is no separate probe phase: aligned modules are written together
+  with the next module's record step, or in one final step per host. Once a
+  record step fails, no further module is converged and each is reported
+  `failed`; a failed final step is reported as a failed `record` step.
+  Either way the exit is non-zero.
 - **Replaced atomically.** The new `rollback.sh` is written to a temporary
   file in the same directory and renamed over the old one, so an entry
   always holds exactly one complete script.
@@ -284,7 +288,11 @@ probes are not recorded.
   Never from inside the stored script. The delete step removes the entry
   only if it still has the hash it had when the run started (`rollback.sh`,
   or `meta` for an entry without a script), so an entry another run rewrote
-  in the meantime is left in place.
+  in the meantime is left in place, and only if `meta` holds the SHA-256 of
+  the very rollback that ran: one recorded from a wider config (an account
+  since dropped from `[users]`, a runner from a meta-only `[github_runner]`)
+  covers more than that rollback, and stays. A no-rollback entry is never deleted this way; it waits for the
+  acknowledgement (step 3).
   An acknowledgement of a no-rollback entry runs no script, so it needs no
   closing line: the delete step is the whole action, and it succeeds when
   that step exits 0 with the `meta` hash unchanged.
@@ -293,8 +301,16 @@ probes are not recorded.
   later run would delete the same path if an old manifest still lists it as
   `Created` (`render_file_rollback` falls back to `runs/*`). A rollback that
   fails halfway and is retried can hit that. This is an engine defect that
-  exists today; it must be fixed before stored scripts run (step 3), so that
-  a path restored from a backup is never deleted by a later run.
+  exists today. It is fixed in step 1, before any script is recorded: a
+  script stored without the fix would keep the defect on the host. The
+  fallback now deletes only when the path's newest manifest line is
+  `Created`; a later `Modified` (the backup a restore came from) wins. A
+  rollback also writes a `Restored` line and forgets the path from the
+  created list, and drops the backup only if a retry would then provably
+  keep the file (not in the created list, newest line not `Created`, which
+  a host clock that went back can defeat). Otherwise the backup stays and a
+  retry restores again. So a path restored from a backup is never deleted
+  by a later run.
 - **Concurrent runs.** anvil has no host lock today, and two applies against
   one host at the same time are unsupported with or without this design.
   Registry steps take `flock` on `/var/lib/anvil/applied/.lock` so an entry
@@ -313,8 +329,24 @@ probes are not recorded.
   not removed. A gate test fills every secret field of the wide config with a
   unique sentinel and fails if a sentinel appears in an unmarked rollback
   script.
+- That gate found one more: rollback re-runs a module's guarded reload, and
+  forgejo's reload created the admin with `admin_password`. The owner chose
+  (2026-12-02) to keep forgejo removable: a declaration's
+  `apply_only_reload` runs inside the reload guard in apply only, and
+  forgejo's admin bootstrap moved there. A rollback never needs to create
+  an admin.
 - **Local modules** (`hetzner`, `netcup`): `meta` only. A script stored on a
   host must never run on the operator's machine.
+- **The fingerprint in `meta`** is the SHA-256 of the stored script as is
+  for a stored one (it reaches the host anyway; masking a secret that
+  equals a name in it would tie the fingerprint to that secret), and of the
+  rollback with every registered secret masked for a `meta`-only one, so
+  the secret that kept it off the host never travels there.
+- **netcup's entry is never deleted by a finished rollback** (owner,
+  2026-12-02). Its rollback re-attaches the snapshot kept on the operator's
+  machine and succeeds without doing anything where that snapshot is
+  missing, so success does not prove the policy is detached. Like a
+  no-rollback entry, it is cleared only by the acknowledgement below.
 
 ### Module classes
 
@@ -326,7 +358,7 @@ anything.
 | Class | Modules | When it is on the host but not in the plan |
 |---|---|---|
 | **Baseline: access** | users, sshd, ssh_crypto, pam, firewall, tailscale, headscale, netcup | Reported as still on the host. Never removed by `apply`, with no flag to override. |
-| **Baseline: hardening** | kernel, kernel_modules, process, dns, suid, filesystem, auditd, fail2ban, crowdsec, updates, tls | Same. |
+| **Baseline: hardening** | sudo, kernel, kernel_modules, process, dns, suid, cron, filesystem, auditd, journald, fail2ban, crowdsec, updates, tls | Same. `sudo`, `journald` and `cron` landed after this table and were classed here by the owner on 2026-12-02. |
 | **Engine**: shared by other modules | docker, podman, apps_resources, ci_resources | Same: other modules may still depend on it. |
 | **Apps**: services with data | containers, itsaplan, forgejo, greptimedb, caddy, vector, beszel, restic, github_runner, forgejo_runner, coding_agents | Removed by `apply` after confirmation. Data kept. |
 | **No rollback** | packages, lynis, hetzner, plugins (`plugin::<name>`) | Reported as "anvil cannot undo this; clean up by hand", with what to clean up. |
@@ -341,10 +373,10 @@ before or after the module leaves the config:
 
 | The module is | `rollback --only <module>` |
 |---|---|
-| in the plan (section or profile) | runs the script rendered from the config, as today |
+| in the plan (section or profile) | runs the script rendered from the config, as today. A finished rollback clears the entry, except a no-rollback module's or `netcup`'s, which stays for the acknowledgement once the module has left the plan |
 | not in the plan, stored script on the host | runs the stored script |
-| not in the plan, `meta` only (`netcup`, a marked rollback, a host applied by an older anvil) | runs nothing: the error says to put the section back first |
-| a no-rollback module or an unknown id | runs nothing on the host. It prints what anvil cannot undo and what to clean up by hand (packages to remove, the Hetzner firewall to detach in the console, what the plugin's `apply.sh` did), then clears the entry. This is an acknowledgement, and the output says so |
+| not in the plan, `meta` only, and not `netcup` (a marked rollback, a host applied by an older anvil) | runs nothing: the error says to put the section back first |
+| not in the plan: a no-rollback module, `netcup`, or an unknown id | runs nothing on the host. It prints what anvil cannot undo and what to clean up by hand (packages to remove, the Hetzner firewall to detach in the console, the netcup firewall policy to check, what the plugin's `apply.sh` did), then clears the entry. This is an acknowledgement, and the output says so |
 
 `rollback` without `--only` still means the modules in the plan; a module
 that left the config is only ever rolled back by name.
@@ -529,10 +561,11 @@ There is no way to delete data through anvil in v1.
 
 One PR each; none starts before this document is accepted.
 
-1. **Record.** Registry written by `apply` before each module, deleted after
-   a rollback whose markers show no failure; class table with its two tests;
-   the "do not store" mark and the sentinel test. No visible change except
-   the fail-closed rule.
+1. **Record.** The engine fix for retried rollbacks first, since every
+   script recorded from here on carries it; then the registry written by
+   `apply` before each module, deleted after a rollback whose markers show
+   no failure; class table with its two tests; the "do not store" mark and
+   the sentinel test. No visible change except the fail-closed rule.
 2. **Report.** Registry read in `apply`/`check`/`status`/`diff`, also with an
    empty plan; the left-config list, JSON field, exit codes. Nothing is
    removed yet, so a module with a rollback carries the manual way out (put
@@ -541,8 +574,7 @@ One PR each; none starts before this document is accepted.
    `hetzner`) carries the clean-up-by-hand text. Docs: commands, concepts, and the two
    journeys ("gone" versus "last good value").
 3. **Stored scripts run.** `rollback --only <module>` for a module that left
-   the config, including the engine fix for retried rollbacks, the `users` guard
-   from the script header and the
+   the config, the `users` guard from the script header and the
    acknowledgement for no-rollback entries; then removal of apps by `apply`
    with confirmation and `--remove-apps`. Runner trust checks. Acceptance
    step.

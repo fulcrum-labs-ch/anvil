@@ -687,6 +687,15 @@ impl Module for GithubRunnerModule {
         for r in self.cfg.runners.values() {
             decl = decl.secret(&r.token).secret(&r.remove_token);
         }
+        // Deregistration embeds the remove_token: never stored on the host.
+        if self
+            .cfg
+            .runners
+            .values()
+            .any(|r| !r.remove_token.is_empty())
+        {
+            decl = decl.rollback_not_stored();
+        }
         if self.cfg.docker == "group" {
             decl = decl
                 .installs(&["Docker"])
@@ -1416,6 +1425,13 @@ mod tests {
         assert!(GithubRunnerModule::docker_group()
             .converge
             .ends_with("__ghr_restart_all=1"));
+    }
+
+    #[test]
+    fn rollback_with_a_remove_token_is_not_stored_on_the_host() {
+        assert!(module(|_| {}).declaration().rollback_not_stored);
+        let without = module(|c| c.runners.get_mut("build-1").unwrap().remove_token.clear());
+        assert!(!without.declaration().rollback_not_stored);
     }
 
     #[test]

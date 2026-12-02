@@ -16,6 +16,7 @@ pub mod local;
 pub mod modules;
 pub mod order;
 pub mod plugin;
+pub mod registry;
 pub mod report;
 pub mod ssh;
 
