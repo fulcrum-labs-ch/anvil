@@ -227,6 +227,9 @@ pub fn render_list() -> String {
          \x20 exit 1\n\
          fi\n\
          if [ -d \"$__d\" ]; then\n\
+         \x20 # A glob that cannot read the directory expands to nothing:\n\
+         \x20 # make sure it can, so a failed read is never an empty registry.\n\
+         \x20 ls -A -- \"$__d\" > /dev/null || {{ echo \"anvil: cannot read $__d\" >&2; exit 1; }}\n\
          for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
          \x20 [ -d \"$__e\" ] || continue\n\
          \x20 __n=$(printf '%s' \"${{__e##*/}}\" | base64 -w0)\n\
@@ -256,8 +259,10 @@ pub struct Listed {
     pub has_script: bool,
 }
 
-/// The entries in [`render_list`]'s output. Malformed lines are skipped;
-/// whether the step completed is [`completed`]'s question.
+/// The entries in [`render_list`]'s output. A malformed `entry` line becomes
+/// an entry with an empty id, which is reported as unreadable rather than
+/// dropped; other lines are ignored. Whether the step completed is
+/// [`completed`]'s question.
 pub fn parse_list(stdout: &str) -> Vec<Listed> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
@@ -268,14 +273,17 @@ pub fn parse_list(stdout: &str) -> Vec<Listed> {
     };
     stdout
         .lines()
-        .filter_map(|l| {
-            let mut f = l.strip_prefix("entry ")?.split(' ');
-            let (name, meta, script) = (f.next()?, f.next()?, f.next()?);
-            if f.next().is_some() {
-                return None;
-            }
+        .filter_map(|l| l.strip_prefix("entry "))
+        .map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            let [name, meta, script] = f[..] else {
+                return Listed::default();
+            };
+            let Some(id) = decode(name) else {
+                return Listed::default();
+            };
             let mut e = Listed {
-                id: decode(name)?,
+                id,
                 has_script: script == "1",
                 ..Listed::default()
             };
@@ -292,7 +300,7 @@ pub fn parse_list(stdout: &str) -> Vec<Listed> {
                     _ => {}
                 }
             }
-            Some(e)
+            e
         })
         .collect()
 }
@@ -445,6 +453,9 @@ mod tests {
                     id: "bad\nid".into(),
                     ..Listed::default()
                 },
+                // Undecodable, and one field too many: unreadable, not lost.
+                Listed::default(),
+                Listed::default(),
             ]
         );
         assert!(render_list().ends_with("printf '%s\\n' 'anvil-registry: done'\n"));

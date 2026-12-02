@@ -114,7 +114,8 @@ anvil applied (`/var/lib/anvil/applied`, see
 every module recorded there that is no longer in the resolved plan (a module a
 `profile` enables stays in it after its section is deleted), also when the
 config has no modules left. The suggested `rollback` names the config and host
-that were inspected. Nothing is removed:
+that were inspected. `apply --dry-run` connects nowhere and lists nothing.
+Nothing is removed:
 
 ```text
 == host 10.0.0.9 ==

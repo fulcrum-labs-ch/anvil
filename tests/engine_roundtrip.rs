@@ -900,6 +900,16 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
         .is_some_and(|t| t.ends_with('Z')));
     assert_eq!(listed[3].class, None, "no meta");
 
+    // A registry directory that cannot be read is no empty registry. Root
+    // reads it anyway, so this needs an ordinary user.
+    let uid = Command::new("id").arg("-u").output().unwrap().stdout;
+    if String::from_utf8_lossy(&uid).trim() != "0" {
+        set_mode(&format!("{state}/applied"), 0o000);
+        let (ok, out) = registry_run(&state, &render_list());
+        set_mode(&format!("{state}/applied"), 0o700);
+        assert!(!completed(ok, &out), "unreadable: {out}");
+    }
+
     // A registry path that is not a plain directory is no fresh host.
     for (name, link) in [("file", false), ("link", true)] {
         let other = format!("{}/state", scratch(&format!("list-{name}")));
