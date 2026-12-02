@@ -227,9 +227,10 @@ probes are not recorded.
   different configs against one host are unsupported with or without this
   design. Registry steps (record, removal with its entry delete) take
   `flock` on `/var/lib/anvil/applied/.lock`, each within one remote script,
-  so an entry is never half-written. If two such runs still interleave and
-  an entry is lost, the next apply that has the module in its plan writes it
-  again.
+  so an entry is never half-written. A removal deletes the entry only if
+  `rollback.sh` is still byte-identical to the script it ran; an entry that
+  another run rewrote in the meantime is left in place. A host-wide lock
+  held across a whole apply is out of scope here.
 - **Secrets are never stored.** The config and the apply script are never
   written. `rollback.sh` is stored only if no secret registered on the
   declaration occurs in it; otherwise only `meta` is written and the module
@@ -288,9 +289,13 @@ Remove itsaplan from 203.0.113.7? [y/N]
 | `--only` given | No removal in that run: `--only` narrows, it never removes |
 | `--dry-run` | Offline, so it cannot know; it says that removals are decided on the host |
 | Stored script missing (secret in it, older host) | Reported; removal needs the section back and `rollback --only` |
-| The plan is empty (last app section deleted, no profile) | Today this stops with "execution order is empty; nothing to do". With this design the registry is still read and the removal decision still runs; with nothing left on the host either, the message and exit code stay as today |
+| The plan is empty (last app section deleted, no profile) | Today this stops with "execution order is empty; nothing to do". With this design the registry is still read and the removal decision still runs; exit codes below |
 | Removal fails | Reported as `failed`; the entry stays; `updates` is skipped as after any failure |
 
+- Exit code of `apply`, with or without an empty plan: a successful or
+  declined removal does not change it; a failed removal makes it non-zero
+  like any failed module. With an empty plan and nothing recorded on the
+  host, the message and exit code stay as today.
 - `check`, `status` and `diff` print the same list, with "will be removed by
   the next apply" for apps. `check` exits 1 (it is drift), `status` exits 0.
   JSON/NDJSON: a `left_config` array per host (`module`, `class`,
