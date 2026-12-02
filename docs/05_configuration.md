@@ -603,7 +603,9 @@ set up before it) it takes the installed package's version only while
 headscale runs that binary with this database open, and otherwise refuses:
 start headscale on its installed version once, then apply again. The record
 does not identify the database's contents: after restoring an older backup
-over `db_path`, delete `/var/lib/anvil/headscale-served`.
+over `db_path`, delete `/var/lib/anvil/headscale-served`, pin `version` to
+the release that made the backup, apply so headscale serves it, then step up
+again one minor at a time.
 
 ### `[tailscale]`
 

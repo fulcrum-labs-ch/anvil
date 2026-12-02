@@ -433,7 +433,8 @@ impl HeadscaleModule {
                 ("http", "")
             };
             format!(
-                "curl -fsS{k} -o /dev/null --max-time 2 {}",
+                // Local: never through a proxy from root's environment.
+                "curl -fsS{k} --noproxy '*' -o /dev/null --max-time 2 {}",
                 shell_escape(&format!("{scheme}://{url_host}:{port}/health"))
             )
         };
@@ -563,6 +564,9 @@ impl HeadscaleModule {
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
         // pipe early and trips `pipefail` via SIGPIPE on the producer.
         let detect = format!("headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1");
+        // The package's postinst restarts headscale, which migrates the
+        // database: record the minor as started before dpkg runs.
+        let record = self.record_fn();
         let converge = format!(
             "__hs_ver={ver}\n\
              __hs_arch=$(dpkg --print-architecture)\n\
@@ -580,6 +584,9 @@ impl HeadscaleModule {
              \x20 printf '{MARK_FAILED} headscale %s: SHA-256 mismatch, not installed\\n' \"$__hs_ver\"\n\
              \x20 exit 1\n\
              fi\n\
+             {record}\
+             __hs_m=$(printf '%s\\n' \"$__hs_ver\" | sed -n 's/^0\\.\\([0-9][0-9]*\\)\\..*$/\\1/p')\n\
+             if [ -n \"$__hs_m\" ]; then __hs_record '' \"$__hs_m\"; fi\n\
              dpkg -i \"$__hs_tmp\" || apt-get -f install -y\n\
              rm -f \"$__hs_tmp\""
         );
@@ -1083,7 +1090,12 @@ mod tests {
         );
         let out = std::process::Command::new("bash")
             .arg("-c")
-            .arg(format!("{stubs}{}", m.install_command().converge))
+            .arg(format!(
+                "{stubs}{}",
+                m.install_command()
+                    .converge
+                    .replace(SERVED_PATH, "/nonexistent/anvil-test/served")
+            ))
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -1374,7 +1386,10 @@ mod tests {
                             &format!("{}/", fd.to_string_lossy())
                         ),
                     converge = gate.converge,
-                    install = m.install_command().converge,
+                    install = m
+                        .install_command()
+                        .converge
+                        .replace(SERVED_PATH, &served.to_string_lossy()),
                 );
                 let out = std::process::Command::new("bash")
                     .args(["-c", &script])
@@ -1438,6 +1453,22 @@ mod tests {
             run("headscale version v0.28.0", "0.28.1", true),
             "INSTALLED\n"
         );
+        // The install records its minor as started before dpkg (whose
+        // postinst restarts headscale and so migrates): no way back after.
+        std::fs::write(&served, format!("28\t{dbs}\t28\n")).unwrap();
+        assert_eq!(
+            run("headscale version v0.28.0", "0.29.8", true),
+            "INSTALLED\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&served).unwrap(),
+            format!("28\t{dbs}\t29\n")
+        );
+        let out = run("headscale version v0.29.8", "0.28.0", true);
+        assert!(
+            out.contains("FAILED: headscale 0.29 -> 0.28.0 is a downgrade"),
+            "{out}"
+        );
         // Never served ('-'): the running daemon with this database open counts.
         std::fs::write(&served, format!("-\t{dbs}\t28\n")).unwrap();
         assert_eq!(
@@ -1484,6 +1515,7 @@ mod tests {
             ("v0.23.0", "0.29.8", false), // no database to migrate
             ("", "0.29.8", false),        // fresh install
         ] {
+            let _ = std::fs::remove_file(&served); // each install records
             let out = run(installed, version, db);
             assert_eq!(out, "INSTALLED\n", "{installed} -> {version}");
         }
@@ -1753,7 +1785,9 @@ mod tests {
         let check = |f: &dyn Fn(&mut HeadscaleSection)| module(|c| f(c)).serving_check();
         let plain = check(&|_| {});
         assert!(
-            plain.contains("curl -fsS -o /dev/null --max-time 2 'http://127.0.0.1:8080/health'"),
+            plain.contains(
+                "curl -fsS --noproxy '*' -o /dev/null --max-time 2 'http://127.0.0.1:8080/health'"
+            ),
             "{plain}"
         );
         let pair = check(&|c| {
@@ -1762,7 +1796,9 @@ mod tests {
             c.tls_key_path = Some("/k".into());
         });
         assert!(
-            pair.contains("curl -fsS -k -o /dev/null --max-time 2 'https://[::1]:443/health'"),
+            pair.contains(
+                "curl -fsS -k --noproxy '*' -o /dev/null --max-time 2 'https://[::1]:443/health'"
+            ),
             "{pair}"
         );
         let le = check(&|c| {

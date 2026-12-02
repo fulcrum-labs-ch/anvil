@@ -11,7 +11,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   migrates its database one minor release at a time, so an existing 0.23
   host must step through each minor in between (latest patch of each, with
   `version` and its `sha256_*` pins); the install refuses a jump that skips
-  one while a database exists. ACL policies must follow upstream's policy v2
+  one while a database exists. To stay on 0.23.0 meanwhile, pin
+  `version = "0.23.0"` with
+  `sha256_amd64 = "3a610d3941de367a57b63b277054e02dee90084d3a6f6112a57709ec5cdd7b75"` and
+  `sha256_arm64 = "d6f8e6562fa0efeba7c21df34148a7e7968cbcee0c3a3b247ef345db5a6e7b68"`
+  (no longer built in). ACL policies must follow upstream's policy v2
   (users written as `name@`, `*` means tailnet addresses only), and node
   MagicDNS names that had a random suffix change. `config.yaml` now sets
   `dns.override_local_dns: false` (0.26+ would otherwise need global
