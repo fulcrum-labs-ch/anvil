@@ -765,8 +765,9 @@ impl Config {
             if let Some(c) = &self.caddy {
                 taken.extend([c.http_port, c.https_port]);
             }
-            if self.tls.is_some() {
-                taken.extend([80, 443]); // nginx
+            // nginx; without domains [tls] does nothing and binds nothing.
+            if self.tls.as_ref().is_some_and(|t| !t.domains.is_empty()) {
+                taken.extend([80, 443]);
             }
             if let Some((_, hp)) = h
                 .headplane
@@ -784,6 +785,14 @@ impl Config {
                 return Err(AnvilError::Validation(format!(
                     "headscale.tls_key_path = {key:?} is inside /etc/headscale, which Headplane's \
                      container mounts: keep the private key elsewhere (e.g. /etc/ssl/private)"
+                )));
+            }
+            // Its metrics (9090) and gRPC (50443) listeners hold these on loopback.
+            if own_tls && [9090, 50443].contains(&port) {
+                return Err(AnvilError::Validation(format!(
+                    "headscale.listen_addr = {:?} serves TLS on port {port}, which headscale's own \
+                     metrics (9090) and gRPC (50443) listeners use on loopback: pick another port",
+                    h.listen_addr
                 )));
             }
             if own_tls && taken.contains(&port) {
@@ -4604,6 +4613,32 @@ mod tests {
         let err = both("0.0.0.0:443").expect_err("nginx owns 443").to_string();
         assert!(err.contains("headscale.listen_addr"), "{err}");
         both("0.0.0.0:9443").expect("free port");
+        // [tls] without domains runs no nginx: 80/443 stay free (#40).
+        let idle_tls = |extra: &str| {
+            host_plus(&format!(
+                "[headscale]\nserver_url = \"https://hs.example.com\"\nlisten_addr = \"0.0.0.0:443\"\n\
+                 {extra}[tls]\n"
+            ))
+            .validate()
+        };
+        idle_tls("tls_cert_path = \"/c\"\ntls_key_path = \"/k\"\n").expect("443 is free");
+        idle_tls("tls_letsencrypt_hostname = \"hs.example.com\"\n").expect("80 is free");
+        // headscale's own loopback listeners (metrics, gRPC) hold their ports.
+        for port in [9090, 50443] {
+            for tls in [
+                "tls_cert_path = \"/c\"\ntls_key_path = \"/k\"\n",
+                "tls_letsencrypt_hostname = \"hs.example.com\"\n",
+            ] {
+                let err = host_plus(&format!(
+                    "[headscale]\nserver_url = \"https://hs.example.com\"\n\
+                     listen_addr = \"0.0.0.0:{port}\"\n{tls}"
+                ))
+                .validate()
+                .expect_err("own loopback port")
+                .to_string();
+                assert!(err.contains(&format!("serves TLS on port {port}")), "{err}");
+            }
+        }
         // Headplane's published port counts; so does where the key lives.
         let hp = |extra: &str| {
             host_plus(&format!(
