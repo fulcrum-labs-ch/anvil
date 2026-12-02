@@ -165,19 +165,27 @@ probes are not recorded.
   <module-id>/
     meta          anvil version, UTC time of last apply, class
     rollback.sh   root:root 0600; exactly render_rollback() of that run
+    rollback.prev.sh   only while a converge is unfinished (see below)
 ```
 
 - **Recorded before the first change.** A module that needs converging
   writes its entry at the top of its apply script, ahead of the first
   command. If that write fails the script reports `FAILED:` and changes
   nothing. An interrupted or failed converge is therefore always on record.
+- **The previous script is kept until the converge succeeds.** That write
+  moves an existing `rollback.sh` to `rollback.prev.sh`; the end of a
+  successful apply script deletes it. While it exists the host may still
+  hold state of the previous config (a renamed compose project, say), so
+  removal runs the new script and then the previous one. Rollback scripts
+  are safe to re-run, and both act only on what they find on the host.
 - A module probed aligned changed nothing in this run; those are recorded in
   one remote write per host right after the probe phase. If the run is cut
   short before it, the next apply records them.
 - Probes never write, so `check`, `status` and `diff` stay strictly
   read-only.
-- Refreshed on every apply: the stored script always matches the last applied
-  config.
+- Refreshed on every apply: after a successful apply the stored script
+  matches the applied config. It does not cover items that a *completed*
+  apply dropped from a section that stays (open question 8).
 - `anvil rollback` of a module (configured or orphaned) deletes its entry on
   success. The next apply writes it again if the section is still there.
 - **Secrets are never stored.** The config and the apply script are never
@@ -218,6 +226,15 @@ For a protected or report-only module the last lines read instead:
 ```text
   sshd       applied 2026-11-30; still enforced on the host
              to undo it: put [sshd] back, run `anvil rollback --only sshd`, then delete it
+```
+
+A module without any rollback (plugins, `hetzner`) gets neither text. Putting
+the section back would undo nothing, so the output says that anvil cannot
+remove it and that it must be cleaned up by hand:
+
+```text
+  plugin::pg-tune   applied 2026-11-30; anvil has no rollback for plugins
+                    undo what its apply.sh did by hand
 ```
 
 - JSON/NDJSON: an `orphaned` array per host (`module`, `applied_at`,
@@ -280,7 +297,7 @@ is missing, so a new module must choose.
 | **Engine**: shared by other modules | docker, podman | Report only in v1. |
 | **Hardening**: drop-ins and settings | kernel, kernel_modules, process, dns, suid, filesystem, auditd, fail2ban, crowdsec, updates, apps_resources, ci_resources, tls, packages, lynis | Removable; the warning says hardening is weakened. Enabled in a later step. |
 | **Apps**: services with data | containers, itsaplan, forgejo, greptimedb, caddy, vector, beszel, restic, github_runner, forgejo_runner, coding_agents | Removable from stored state; data kept. First step. |
-| **Plugins** | `plugin::<name>` | Report only: plugins have no rollback. |
+| **Plugins** | `plugin::<name>` | Report only, as "clean up by hand": plugins have no rollback, so restoring the section would not help. |
 
 The protected list extends the issue's (sshd, ssh_crypto, firewall, users,
 pam) by tailscale, headscale and the two cloud firewalls, for the reasons in
@@ -306,8 +323,9 @@ the inventory. `restic` is removable but its warning says that backups stop.
 ## Tests
 
 - **Engine/unit:** the record step's content and modes; in the apply script
-  it precedes the first command and a failed write stops the script; entry
-  removed after rollback; secret-bearing and local declarations store `meta` only.
+  it precedes the first command and a failed write stops the script; the
+  previous script survives a failed converge and is gone after a successful
+  one; entry removed after rollback; secret-bearing and local declarations store `meta` only.
 - **Generated-bash gate** (`tests/generated_bash.rs`): record script and
   stored-script runner parse under `bash -n` for the wide config; the
   sentinel-secret test above.
@@ -337,8 +355,9 @@ One PR each; none starts before this document is accepted.
    visible change.
 2. **Detect.** Registry read in `apply`/`check`/`status`/`diff`; orphan
    output, JSON field, exit codes as decided. Docs: commands, concepts.
-   Every orphan gets the report-only text (put the section back, roll back,
-   delete) and `removable: false`: the output never names a command the
+   Every orphan with a rollback gets the report-only text (put the section
+   back, roll back, delete), one without gets the clean-up-by-hand text, and
+   all carry `removable: false`: the output never names a command the
    shipped version cannot run.
 3. **Remove, apps class.** `rollback --only <orphan>` from stored state,
    runner trust checks, ordering, dry-run. The apps class switches to the
