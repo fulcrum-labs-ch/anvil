@@ -2167,6 +2167,17 @@ jwt_secret = "j"
     }
 
     #[test]
+    fn cron_defaults_are_pinned() {
+        let c: CronSection = empty();
+        assert!(c.restrict_crontab && c.restrict_at && c.restrict_permissions);
+        let off: CronSection = toml::from_str(
+            "restrict_crontab = false\nrestrict_at = false\nrestrict_permissions = false",
+        )
+        .unwrap();
+        assert!(!off.restrict_crontab && !off.restrict_at && !off.restrict_permissions);
+    }
+
+    #[test]
     fn fail2ban_defaults_are_pinned() {
         let f: Fail2banSection = empty();
         assert_eq!(f.bantime, "10m");
