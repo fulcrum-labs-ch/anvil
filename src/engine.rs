@@ -292,25 +292,32 @@ impl Declaration {
     /// `script` with every registered secret masked, for display: escaped
     /// twice (a generator printing escaped lines), once, then raw — each also
     /// inside a larger escaped string, so the surrounding quotes are not needed.
-    /// Longest form first, so a secret that is part of another never leaves
-    /// the rest of the longer one visible (#58).
+    /// Every byte any form matches in `script` is hidden, and each hidden run
+    /// becomes one `<redacted>`: a secret that overlaps or contains another
+    /// never leaves part of either visible, whatever the order (#58).
     pub fn redact(&self, script: &str) -> String {
         let inner = |e: String| e[1..e.len() - 1].to_string();
-        let mut forms: Vec<String> = self
-            .secrets
-            .iter()
-            .flat_map(|v| {
-                [
-                    inner(shell_escape(&shell_escape(v))),
-                    inner(shell_escape(v)),
-                    v.clone(),
-                ]
-            })
-            .collect();
-        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        forms
-            .iter()
-            .fold(script.to_string(), |s, f| s.replace(f, "<redacted>"))
+        let mut hide = vec![false; script.len()];
+        for v in &self.secrets {
+            for f in [
+                inner(shell_escape(&shell_escape(v))),
+                inner(shell_escape(v)),
+                v.clone(),
+            ] {
+                for (i, _) in script.match_indices(f.as_str()) {
+                    hide[i..i + f.len()].fill(true);
+                }
+            }
+        }
+        let mut out = String::new();
+        for (i, c) in script.char_indices() {
+            if !hide[i] {
+                out.push(c);
+            } else if i == 0 || !hide[i - 1] {
+                out.push_str("<redacted>");
+            }
+        }
+        out
     }
 
     /// See [`Declaration::rollback_not_stored`].
@@ -1134,6 +1141,14 @@ mod tests {
             d.redact("x abcd-5678 'abcd-5678' abcd y"),
             "x <redacted> '<redacted>' <redacted> y"
         );
+        // Overlapping in the text, in either registration order: no byte of
+        // either shows.
+        for d in [
+            sample().secret("abcdXY").secret("XYZW"),
+            sample().secret("XYZW").secret("abcdXY"),
+        ] {
+            assert_eq!(d.redact("1 abcdXYZW 2"), "1 <redacted> 2");
+        }
     }
 
     #[test]
