@@ -364,8 +364,8 @@ No fields. Installs Lynis; the `score` command runs the audit.
 
 `[docker]` installs the engine if it is missing (`rollback` keeps it, like
 every engine install). `source` decides where it comes from, also for a
-module that needs Docker (`[containers]` compose, `[greptimedb]`, Headplane,
-a runner with `docker = "group"`); without `[docker]` it is `"vendor"`, and the `docker` module still
+module that needs Docker (`[containers]` compose, `[greptimedb]`, `[itsaplan]`,
+Headplane, a runner with `docker = "group"`); without `[docker]` it is `"vendor"`, and the `docker` module still
 runs to cap container logs: it creates `daemon.json` with only the log keys,
 or leaves an existing one as it is. Setting `source` means writing
 `[docker]`, which also writes the `daemon.json` keys above — set them to
@@ -611,7 +611,7 @@ needs `tailscale`). Recovery from a mistake is the SCP console.
 |---|---|
 | `version` | `"0.29.8"`. The `.deb` is SHA-256-verified before install; another version needs `sha256_amd64` and `sha256_arm64` (from the release's `checksums.txt`) |
 | `server_url` | `""` (validated URL) |
-| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP; use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits up to 90 s for headscale to answer there (`/health`, or the bind alone with Let's Encrypt) and fails the guarded reload otherwise |
+| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP unless `tls_cert_path` or `tls_letsencrypt_hostname` is set (headscale then serves TLS there); use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits up to 90 s for headscale to answer there (`/health`, or the bind alone with Let's Encrypt) and fails the guarded reload otherwise |
 | `db_path` | `"/var/lib/headscale/db.sqlite"` |
 | `base_domain` | `"headscale.internal"` — MagicDNS suffix (`<node>.<base_domain>`); must not contain the `server_url` host |
 | `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them as PEM (checked before the restart; a mismatched pair shows up as headscale not serving). With `headplane`, keep the key out of `/etc/headscale`, which Headplane's container mounts |
