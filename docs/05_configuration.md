@@ -719,10 +719,11 @@ package's install script then cannot restart it on the old config), remove the c
 `-wal`, `-shm` and `-journal` files next to `db_path` (SQLite would apply a
 leftover one to the restored database), then copy the backup over `db_path`
 together with any such files that belong to it (or use a self-contained
-copy, e.g. made with `sqlite3 <db> .backup`); then install the release that made the backup (`dpkg -i` its `.deb`), start
+copy, e.g. made with `sqlite3 <db> '.backup <copy>'`); then install the release that made the backup (`dpkg -i` its `.deb`), start
 headscale on the restored database (`systemctl enable --now headscale`, with
-its config naming `db_path`), delete
-`/var/lib/anvil/headscale-served`, pin `version` (and its `sha256` pins) to
+its config naming `db_path`), remove only this database's line from
+`/var/lib/anvil/headscale-served` (the one whose second tab-separated field
+is `db_path`; other databases keep theirs), pin `version` (and its `sha256` pins) to
 that release, and apply; the gate then takes the running daemon as its
 baseline. Step up again one minor at a time.
 
