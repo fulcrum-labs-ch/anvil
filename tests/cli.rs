@@ -3063,7 +3063,7 @@ fn every_connecting_command_lists_what_left_the_config() {
             (
                 "itsaplan",
                 "app",
-                "to remove it: put its section back exactly as it was applied, run `anvil rollback --only itsaplan -c ",
+                "to remove it: put its section back exactly as it was applied (with any section it needs, such as `[podman]`), run `anvil rollback --only itsaplan -c ",
             ),
             ("kernel", "hardening", "left in place; to undo it"),
             ("packages", "no-rollback", "anvil cannot undo this"),

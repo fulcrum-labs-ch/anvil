@@ -105,8 +105,11 @@ Two different wishes, two different ways:
   anvil from managing it; the service, its files and its secrets stay. `apply`,
   `check`, `status` and `diff` therefore list every module recorded on the host
   that is no longer in the config ("no longer in the config"), with its class
-  and the way out. Put the section back exactly as it was applied: then the
-  rollback is the one recorded, and the record goes with it. Do not `apply`
+  and the way out. Put the section back exactly as it was applied, together
+  with any section it needs that you also removed (for example `[podman]`, or
+  `[containers]` with `runtime = "podman"`, for a `[containers.quadlet.<name>]`
+  project): then the config validates, the rollback is the one recorded, and
+  the record goes with it. Do not `apply`
   a different section first: a narrower one (an account or runner left out)
   would replace the record, and what it left out would stay on the host with
   nothing tracking it. A rollback from a section that differs keeps the record,

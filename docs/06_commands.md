@@ -114,7 +114,8 @@ anvil applied (`/var/lib/anvil/applied`, see
 every module recorded there that is no longer in the resolved plan (a module a
 `profile` enables stays in it after its section is deleted), also when the
 config has no modules left. The suggested `rollback` names the config and host
-that were inspected. Put the section back exactly as it was applied: a
+that were inspected. Put the section back exactly as it was applied, with any
+section it needs that you also removed: a
 rollback from a different section keeps the record, so the module stays listed
 (see [02_concepts.md](02_concepts.md#removing-a-section-versus-going-back)).
 `apply --dry-run` connects nowhere and lists nothing.
@@ -124,9 +125,9 @@ Nothing is removed:
 == host 10.0.0.9 ==
   no longer in the config:
     itsaplan       app         applied 2026-11-30T10:00:00Z from harden.toml, anvil 0.1.0
-                               to remove it: put its section back exactly as it was applied, run `anvil rollback --only itsaplan -c 'harden.toml' --host '10.0.0.9'`, then delete the section
+                               to remove it: put its section back exactly as it was applied (with any section it needs, such as `[podman]`), run `anvil rollback --only itsaplan -c 'harden.toml' --host '10.0.0.9'`, then delete the section
     kernel         hardening   applied 2026-11-30T10:00:00Z from harden.toml, anvil 0.1.0
-                               left in place; to undo it: put its section back exactly as it was applied and run `anvil rollback --only kernel -c 'harden.toml' --host '10.0.0.9'`
+                               left in place; to undo it: put its section back exactly as it was applied (with any section it needs, such as `[podman]`) and run `anvil rollback --only kernel -c 'harden.toml' --host '10.0.0.9'`
 ```
 
 | Class | `action` | Exit code |
