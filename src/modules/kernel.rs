@@ -87,7 +87,10 @@ const SELF_PROTECTION: &[(&str, &str)] = &[
 
 /// The dotted spelling of a sysctl key. sysctl's own rule: when the first
 /// separator is `/`, `.` and `/` swap roles (`net/ipv4/conf/eth0.100/…`).
+/// A leading `-` only tells sysctl to ignore a failed write; it is not part
+/// of the key.
 fn dotted(key: &str) -> String {
+    let key = key.strip_prefix('-').unwrap_or(key);
     match key.find(['.', '/']) {
         Some(i) if key[i..].starts_with('/') => key
             .chars()
@@ -188,7 +191,9 @@ impl Module for KernelModule {
         let content = self.desired_content();
         let keys: Vec<&str> = content
             .lines()
-            .filter_map(|l| l.split_once(" = ").map(|(k, _)| k))
+            .filter_map(|l| l.split_once(" = "))
+            // `-key = value` is sysctl's "ignore errors" form of `key`.
+            .map(|(k, _)| k.strip_prefix('-').unwrap_or(k))
             .collect();
         let (snapshot, restore) = super::sysctl_snapshot("kernel", DROP_IN, &keys);
         Declaration::new("kernel")
@@ -319,6 +324,8 @@ mod tests {
         for key in [
             "kernel.unprivileged_bpf_disabled",
             "kernel/unprivileged_bpf_disabled",
+            "-kernel.unprivileged_bpf_disabled",
+            "-kernel/unprivileged_bpf_disabled",
         ] {
             for value in ["0", "2"] {
                 let content = module(|c| {
@@ -345,6 +352,7 @@ mod tests {
         assert_eq!(dotted("vm.swappiness"), "vm.swappiness");
         assert_eq!(dotted("vm/swappiness"), "vm.swappiness");
         assert_eq!(dotted("swappiness"), "swappiness");
+        assert_eq!(dotted("-vm/swappiness"), "vm.swappiness");
         // A slash-first key keeps a literal dot (a VLAN interface) apart.
         assert_eq!(
             dotted("net/ipv4/conf/eth0.100/rp_filter"),
@@ -362,6 +370,14 @@ mod tests {
         for key in ["'kernel.yama.ptrace_scope'", "'fs.protected_regular'"] {
             assert!(apply.contains(key), "{key} not in the sysctl snapshot");
         }
+        // The snapshot reads the key itself, without the ignore-errors prefix.
+        let apply = module(|c| {
+            c.extra_sysctl.insert("-vm.swappiness".into(), "10".into());
+        })
+        .declaration()
+        .render_apply();
+        assert!(apply.contains(" 'vm.swappiness'"), "{apply}");
+        assert!(!apply.contains("'-vm.swappiness'"));
     }
 
     #[test]
