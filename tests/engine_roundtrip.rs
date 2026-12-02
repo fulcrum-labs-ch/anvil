@@ -773,3 +773,48 @@ fn a_retried_rollback_never_deletes_a_file_it_restored() {
         );
     }
 }
+
+#[test]
+fn a_retried_rollback_keeps_a_restore_whose_apply_left_no_manifest_line() {
+    // The apply took the backup but stopped before writing its Modified
+    // line, so the newest manifest line is still an old Created. Rollback
+    // records the restore before it drops the backup; a retry keeps the file.
+    // If that record cannot be written, the backup stays instead.
+    if !ready() {
+        eprintln!("skipping: needs bash + GNU stat");
+        return;
+    }
+    for (name, state_dir) in [("restored", None), ("unrecorded", Some("/dev/null/x"))] {
+        let dir = scratch(name);
+        let owner = current_owner_group();
+        let chown_dir = chown_stub_dir();
+        let state = format!("{dir}/state");
+        let path = format!("{dir}/app.conf");
+        fs::create_dir_all(format!("{state}/runs")).unwrap();
+        fs::write(
+            format!("{state}/runs/rt.20200101T000000"),
+            format!("Created\t{path}\t20200101T000000\n"),
+        )
+        .unwrap();
+        fs::write(&path, "anvil\n").unwrap();
+        fs::write(format!("{path}.anvil.bak"), "operator's own\n").unwrap();
+        let rollback = Declaration::new("rt")
+            .file(ManagedFile::new(&path, "anvil\n", "0644", &owner))
+            .render_rollback();
+        let env = format!("ANVIL_STATE_DIR='{}'\n", state_dir.unwrap_or(&state));
+        for attempt in ["rollback", "retried rollback"] {
+            let (ok, out) = run_script(&(env.clone() + &rollback), &chown_dir);
+            assert!(ok, "{name} {attempt} failed:\n{out}");
+            assert_eq!(
+                fs::read_to_string(&path).ok().as_deref(),
+                Some("operator's own\n"),
+                "{name} {attempt}:\n{out}"
+            );
+        }
+        assert_eq!(
+            std::path::Path::new(&format!("{path}.anvil.bak")).exists(),
+            state_dir.is_some(),
+            "{name}: the backup stays only when the restore could not be recorded"
+        );
+    }
+}

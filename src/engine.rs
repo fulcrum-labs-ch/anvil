@@ -766,7 +766,8 @@ fn render_file_rollback(f: &ManagedFile) -> String {
          {path_line}\
          if [ -f \"$__path{bak}\" ]; then\n\
          \x20 cp -a \"$__path{bak}\" \"$__path\"\n\
-         \x20 rm -f \"$__path{bak}\"\n\
+         \x20 # Recorded first: a retry must not delete what it restored.\n\
+         \x20 if __anvil_restored \"$__path\"; then rm -f \"$__path{bak}\"; fi\n\
          \x20 printf '{changed} %s restored from backup\\n' \"$__path\"\n\
          elif [ -L \"$__path\" ]; then\n\
          \x20 printf '{ok} %s is a symlink anvil does not manage; left alone\\n' \"$__path\"\n\
@@ -793,15 +794,18 @@ fn render_file_rollback(f: &ManagedFile) -> String {
 /// membership, `__anvil_remember`/`__anvil_forget` add/remove a line.
 /// Whole-line fixed-string matching (`grep -xF`), so paths are never regexes.
 /// `__anvil_last_change <path>` prints the verb of the path's newest manifest
-/// line (`Created`/`Modified`, by timestamp; a tie reads as `Modified`): an
-/// old `Created` line must not delete a file a later run backed up and a
-/// rollback restored, also when that rollback is retried (#39).
+/// line (`Created`/`Modified`/`Restored`, by timestamp; a tie never reads as
+/// `Created`): an old `Created` line must not delete a file a later run backed
+/// up and a rollback restored, also when that rollback is retried (#39).
+/// `__anvil_restored <path>` writes the `Restored` line a rollback records
+/// before it drops the backup it restored from.
 fn created_list_fns() -> String {
     format!(
         "__created_list=${{ANVIL_STATE_DIR:-{state}}}/created\n\
          __anvil_created() {{ grep -qsxF -- \"$1\" \"$__created_list\"; }}\n\
          __anvil_remember() {{ __anvil_created \"$1\" || {{ mkdir -p \"$(dirname \"$__created_list\")\" && printf '%s\\n' \"$1\" >> \"$__created_list\"; }} || true; }}\n\
-         __anvil_last_change() {{ __p=\"$1\" awk -F '\\t' '($1 == \"Created\" || $1 == \"Modified\") && $2 == ENVIRON[\"__p\"] {{ print $3 \"\\t\" $1 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }}\n\
+         __anvil_last_change() {{ __p=\"$1\" awk -F '\\t' '($1 == \"Created\" || $1 == \"Modified\" || $1 == \"Restored\") && $2 == ENVIRON[\"__p\"] {{ print $3 \"\\t\" $1 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }}\n\
+         __anvil_restored() {{ {{ mkdir -p \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs\" && printf 'Restored\\t%s\\t%s\\n' \"$1\" \"$(date +%Y%m%dT%H%M%S)\" >> \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs/restored\"; }} 2>/dev/null; }}\n\
          __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n",
         state = shell_escape(CREATED_LIST.trim_end_matches("/created")),
     )

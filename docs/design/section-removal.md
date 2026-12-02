@@ -299,8 +299,11 @@ probes are not recorded.
   exists today. It is fixed in step 1, before any script is recorded: a
   script stored without the fix would keep the defect on the host. The
   fallback now deletes only when the path's newest manifest line is
-  `Created`; a later `Modified` (the backup a restore came from) wins, so a
-  path restored from a backup is never deleted by a later run.
+  `Created`; a later `Modified` (the backup a restore came from) wins. A
+  rollback also writes a `Restored` line before it drops the backup, and
+  keeps the backup if it cannot, which covers an apply that took the backup
+  but stopped before its `Modified` line. So a path restored from a backup
+  is never deleted by a later run.
 - **Concurrent runs.** anvil has no host lock today, and two applies against
   one host at the same time are unsupported with or without this design.
   Registry steps take `flock` on `/var/lib/anvil/applied/.lock` so an entry
