@@ -527,11 +527,11 @@ Until step 3 ships, the documented rule stays: run
 5. **Class of each module.** Confirm the table, in particular: `tls`,
    `fail2ban` and `crowdsec` as baseline; `caddy`, `restic` and
    `coding_agents` as apps; `docker`/`podman` never removed.
-6. **Package services.** After removing `[vector]` or `[caddy]`, the package
-   and its service stay, as in rollback today, so the service can keep
-   running on package defaults. Should removal stop and disable a service
-   that anvil enabled? That needs a marker at apply time and goes beyond
-   today's rollback rule. A reviewer argued yes.
+6. **Package services.** Rollback keeps packages. Most apps stop their own
+   service on rollback (vector runs `systemctl disable --now vector`), but
+   `caddy` keeps the packaged service running without anvil's Caddyfile.
+   Should removal stop and disable it? That is a change to caddy's rollback,
+   not to this design.
 7. **Data.** Keep-only in v1 (recommended), or a way to delete volumes and
    data directories through anvil?
 8. **Inside a section.** Compose projects, runners and accounts removed from
