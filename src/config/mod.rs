@@ -67,6 +67,8 @@ pub struct Config {
     #[serde(default)]
     pub auditd: Option<AuditdSection>,
     #[serde(default)]
+    pub journald: Option<JournaldSection>,
+    #[serde(default)]
     pub lynis: Option<LynisSection>,
     #[serde(default)]
     pub filesystem: Option<FilesystemSection>,
@@ -132,6 +134,7 @@ pub const MODULE_IDS: &[&str] = &[
     "packages",
     "crowdsec",
     "auditd",
+    "journald",
     "lynis",
     "filesystem",
     "docker",
@@ -224,6 +227,7 @@ impl Config {
         push!(self.packages, "packages");
         push!(self.crowdsec, "crowdsec");
         push!(self.auditd, "auditd");
+        push!(self.journald, "journald");
         push!(self.lynis, "lynis");
         push!(self.filesystem, "filesystem");
         push!(self.docker, "docker");
@@ -612,6 +616,23 @@ impl Config {
         }
         if let Some(mode) = self.crowdsec.as_ref().and_then(|c| c.bouncer_mode.as_ref()) {
             validate_enum("crowdsec.bouncer_mode", mode, &["iptables", "nftables"])?;
+        }
+        if let Some(j) = &self.journald {
+            // Lands on a `SystemMaxUse=` line: a byte count with an optional
+            // journald size suffix, nothing else.
+            let size = j.system_max_use.trim_end_matches(['K', 'M', 'G', 'T']);
+            let ok = j.system_max_use.is_empty()
+                || (j.system_max_use.len() - size.len() <= 1
+                    && !size.starts_with('0')
+                    && !size.is_empty()
+                    && size.chars().all(|c| c.is_ascii_digit()));
+            if !ok {
+                return Err(invalid(
+                    "journald.system_max_use",
+                    &j.system_max_use,
+                    "a size such as \"500M\" or \"1G\" (digits and one of K, M, G, T), or \"\" for journald's default",
+                ));
+            }
         }
         if let Some(a) = &self.auditd {
             // Only the rule sets the auditd module ships (single source of
@@ -4645,6 +4666,31 @@ mod tests {
             ));
             let err = c.validate().expect_err(&format!("{bad:?} must fail"));
             assert!(err.to_string().contains("headscale.version"), "{err}");
+        }
+    }
+
+    #[test]
+    fn journald_system_max_use_is_a_plain_size() {
+        for ok in ["", "1G", "500M", "4096K", "2T", "1073741824"] {
+            host_plus(&format!("[journald]\nsystem_max_use = \"{ok}\"\n"))
+                .validate()
+                .unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
+        for bad in [
+            "G",
+            "0",
+            "0G",
+            "1GG",
+            "1 G",
+            "1g",
+            "-1G",
+            "1G\\nStorage=none",
+            "10%",
+        ] {
+            let err = host_plus(&format!("[journald]\nsystem_max_use = \"{bad}\"\n"))
+                .validate()
+                .expect_err(bad);
+            assert!(err.to_string().contains("journald.system_max_use"), "{err}");
         }
     }
 

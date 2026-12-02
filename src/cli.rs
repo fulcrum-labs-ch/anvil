@@ -1918,6 +1918,9 @@ install = ["curl", "vim"]
 [auditd]
 rule_set = "cis-level1"
 
+# journald: logs kept across reboots, compressed, capped at 1G on disk.
+[journald]
+
 [lynis]
 
 [filesystem]

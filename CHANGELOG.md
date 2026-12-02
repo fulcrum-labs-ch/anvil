@@ -288,6 +288,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   that deregisters when `remove_token` is set. Design:
   `docs/design/github-actions-runner.md`.
 
+- `[journald]` module (#13, CIS 6.1): `Storage=persistent`,
+  `SystemMaxUse=` (default `1G`) and `Compress=yes` in
+  `/etc/systemd/journald.conf.d/99-anvil.conf`, applied by restarting
+  `systemd-journald`. journald deletes its oldest entries above the cap.
+  Opt-in like every section; no profile enables it.
+
 ### Changed
 
 - `[kernel]` also sets kernel self-protection sysctls (#13), each group with

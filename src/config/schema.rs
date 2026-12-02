@@ -501,6 +501,29 @@ impl CrowdsecSection {
     }
 }
 
+// --- [journald] (#13, CIS 6.1) ----------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournaldSection {
+    /// `Storage=persistent`: the journal survives a reboot.
+    #[serde(default = "t")]
+    pub persistent: bool,
+    /// `SystemMaxUse=`: disk cap for the journal (`"500M"`, `"1G"`); `""`
+    /// keeps journald's own limit. journald deletes the oldest entries above it.
+    #[serde(default = "default_journald_system_max_use")]
+    pub system_max_use: String,
+    /// `Compress=yes`.
+    #[serde(default = "t")]
+    pub compress: bool,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
+fn default_journald_system_max_use() -> String {
+    "1G".into()
+}
+
 // --- [auditd] (R37) ---------------------------------------------------------
 
 /// The rule sets the auditd module actually ships. Single source of truth:
