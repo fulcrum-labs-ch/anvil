@@ -858,3 +858,94 @@ fn a_retried_rollback_keeps_a_restore_whose_apply_left_no_manifest_line() {
         );
     }
 }
+
+#[test]
+fn registry_list_reports_every_entry_and_survives_hostile_names() {
+    use fulcrum_anvil::registry::{completed, parse_list, render_list, render_record, Entry};
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    let state = format!("{}/state", scratch("list"));
+    // No registry yet: a finished, empty listing.
+    let (ok, out) = registry_run(&state, &render_list());
+    assert!(completed(ok, &out), "{out}");
+    assert!(parse_list(&out).is_empty());
+
+    let app = Entry::new(&Declaration::new("demo").rollback_script(":\n"), "app");
+    let local = Entry::new(&Declaration::new("hetzner").local(), "no-rollback");
+    let (ok, _) = registry_run(&state, &render_record(&[&app, &local], Path::new("h.toml")));
+    assert!(ok);
+    fs::create_dir_all(format!("{state}/applied/evil\nentry x - 1")).unwrap();
+    fs::create_dir_all(format!("{state}/applied/.retired")).unwrap();
+    fs::create_dir_all(format!("{state}/applied/..x")).unwrap();
+    fs::write(format!("{state}/applied/not-a-dir"), "x").unwrap();
+    // Symlinks below the root are listed, never read through.
+    let outside = scratch("list-outside");
+    fs::write(format!("{outside}/meta"), "version=9.9.9\n").unwrap();
+    std::os::unix::fs::symlink(&outside, format!("{state}/applied/linked")).unwrap();
+    fs::create_dir_all(format!("{state}/applied/metalink")).unwrap();
+    std::os::unix::fs::symlink(
+        format!("{outside}/meta"),
+        format!("{state}/applied/metalink/meta"),
+    )
+    .unwrap();
+
+    let (ok, out) = registry_run(&state, &render_list());
+    assert!(completed(ok, &out), "{out}");
+    let mut listed = parse_list(&out);
+    listed.sort_by(|a, b| a.id.cmp(&b.id));
+    let ids: Vec<&str> = listed.iter().map(|e| e.id.as_str()).collect();
+    // Hidden entries too (reported as unreadable later); not `.`, `..`, `.lock`.
+    assert_eq!(
+        ids,
+        [
+            "..x",
+            ".retired",
+            "demo",
+            "evil\nentry x - 1",
+            "hetzner",
+            "linked",
+            "metalink"
+        ]
+    );
+    assert!(
+        listed[5..].iter().all(|e| e.version.is_none()),
+        "{listed:?}"
+    );
+    assert!(listed[2].has_script && !listed[4].has_script);
+    assert_eq!(listed[2].class.as_deref(), Some("app"));
+    assert_eq!(listed[2].config.as_deref(), Some("h.toml"));
+    assert!(listed[2]
+        .applied_at
+        .as_deref()
+        .is_some_and(|t| t.ends_with('Z')));
+    assert_eq!(listed[3].class, None, "no meta");
+
+    // A registry directory that cannot be read is no empty registry. Root
+    // reads it anyway, so this needs an ordinary user.
+    let uid = Command::new("id").arg("-u").output().unwrap().stdout;
+    if String::from_utf8_lossy(&uid).trim() != "0" {
+        // Not readable, and readable but not searchable.
+        for mode in [0o000, 0o400] {
+            set_mode(&format!("{state}/applied"), mode);
+            let (ok, out) = registry_run(&state, &render_list());
+            set_mode(&format!("{state}/applied"), 0o700);
+            assert!(!completed(ok, &out), "mode {mode:o}: {out}");
+        }
+    }
+
+    // A registry path that is not a plain directory is no fresh host.
+    for (name, link) in [("file", false), ("link", true)] {
+        let other = format!("{}/state", scratch(&format!("list-{name}")));
+        fs::create_dir_all(&other).unwrap();
+        if link {
+            std::os::unix::fs::symlink(format!("{state}/applied"), format!("{other}/applied"))
+                .unwrap();
+        } else {
+            fs::write(format!("{other}/applied"), "x").unwrap();
+        }
+        let (ok, out) = registry_run(&other, &render_list());
+        assert!(!completed(ok, &out), "{name}: {out}");
+    }
+}

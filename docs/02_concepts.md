@@ -86,12 +86,62 @@ created or modified and every command it ran, with a timestamp.
 
 `/var/lib/anvil/applied/<module>/` (root-only) records which modules `apply`
 reached on this host: `meta` (anvil version, time, class, config file name,
-a fingerprint of the module's rollback) and that rollback as `rollback.sh`. It is written before a
-module's first change; if it cannot be written, the module is reported
-`failed` and nothing is changed. A rollback that completed removes the
-module's entry. Secrets stay out: a rollback that would need one
+a fingerprint of the module's rollback) and that rollback as `rollback.sh`.
+It is written before a module's first change; if it cannot be written, the
+module is reported `failed` and nothing is changed. A rollback that completed
+normally removes the module's entry. It stays when the recorded rollback is
+not the one that ran (the record came from a wider config, for example an
+account since dropped from `[users]`), and for `netcup` and the modules
+without a rollback (`packages`, `lynis`, `hetzner`, plugins), which wait for
+an explicit acknowledgement. Secrets stay out: a rollback that would need one
 (`[github_runner]` with a `remove_token`) and the modules that run on your
 machine (`hetzner`, `netcup`) keep `meta` only.
+
+## Removing a section versus going back
+
+Two different wishes, two different ways:
+
+- **"Gone": I no longer want this module.** Deleting its section only stops
+  anvil from managing it; the service, its files and its secrets stay. `apply`,
+  `check`, `status` and `diff` therefore list every module recorded on the host
+  that is no longer in the resolved plan ("no longer in the config"), with its
+  class and the way out. A module a `profile` still enables stays in the plan
+  after its section is deleted, and leaves it only when the profile no longer
+  enables it.
+
+  Until anvil removes modules itself, the way out is:
+
+  1. Put the config back as it was when the module was applied: its section,
+     unchanged, plus every section it depends on or that selects its engine
+     (for example `[podman]`, or `[containers]` with `runtime = "podman"`),
+     even where the config would validate without it.
+  2. Run `anvil rollback --only <module>` with the same `-c` and `--host`.
+     For `users`, the lockout guard checks every host in the config, before
+     `--host` narrows them: if any host logs in as an account from
+     `[users] create`, the rollback is refused for all of them. To roll back
+     `users` on one host anyway, use a separate config holding only that host
+     and the `[users]` section as it was applied, logging in as an account
+     the rollback does not remove.
+  3. Delete those sections again, except any that a remaining module still
+     needs.
+
+  Do not `apply` a changed section in between: a narrower one (an account or
+  runner left out) would replace the record, and what it left out would stay
+  on the host with nothing tracking it. A rollback from a config that differs
+  keeps the record, so the module stays listed rather than lost.
+
+  `check` exits `1` while an app (a service with data) is in that list.
+  Access and hardening modules are listed as left in place: anvil never takes
+  those off a host because a section is missing. `packages`, `lynis`,
+  `hetzner` and plugins have nothing to roll back; clean them up by hand.
+- **"Last good value": a setting should be what it was.** Change the value in
+  the config and run `apply`. `rollback` is not the tool: it returns a module
+  to how the host was before anvil first touched it, not to an earlier anvil
+  config, and keeps no history of runs.
+
+Hosts applied before anvil kept this record have none yet: the first `apply`
+records what is in the config, and sections deleted before that are not
+listed.
 
 ## Next
 

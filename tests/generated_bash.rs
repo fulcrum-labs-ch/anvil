@@ -8,7 +8,9 @@ use fulcrum_anvil::config::{Account, Config, MODULE_IDS};
 use fulcrum_anvil::diff::read_files_script;
 use fulcrum_anvil::engine::MARK_CHANGED;
 use fulcrum_anvil::modules::{lynis, Plan};
-use fulcrum_anvil::registry::{render_delete, render_hashes, render_record, wrap_rollback, Entry};
+use fulcrum_anvil::registry::{
+    render_delete, render_hashes, render_list, render_record, wrap_rollback, Entry,
+};
 
 /// A config with EVERY implemented section enabled, built from the binary's
 /// own `init --full` template (kept valid by cli.rs tests) and sharpened with
@@ -789,6 +791,7 @@ fn registry_and_wrapped_rollback_scripts_parse_under_bash_n() {
         render_record(&refs, std::path::Path::new("h a'rden.toml")),
         render_hashes(&ids),
         render_hashes(&[]),
+        render_list(),
         render_delete("plugin::x", &"a".repeat(64), "#!/x\n'q'\n"),
     ];
     for m in &plan.modules {

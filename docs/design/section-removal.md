@@ -1,7 +1,8 @@
 # Removing a config section (#39)
 
-Status: **accepted by the owner on 2026-12-02. Step 1 (record) is
-implemented;** the implementation plan below is the order of work.
+Status: **accepted by the owner on 2026-12-02. Steps 1 (record) and 2
+(report) are implemented;** the implementation plan below is the order of
+work.
 
 Deleting a section from the config does not undo it: anvil acts only on the
 sections present, and `rollback` builds its module list from the same config.
@@ -374,8 +375,8 @@ before or after the module leaves the config:
 | The module is | `rollback --only <module>` |
 |---|---|
 | in the plan (section or profile) | runs the script rendered from the config, as today. A finished rollback clears the entry, except a no-rollback module's or `netcup`'s, which stays for the acknowledgement once the module has left the plan |
-| not in the plan, stored script on the host | runs the stored script |
-| not in the plan, `meta` only, and not `netcup` (a marked rollback, a host applied by an older anvil) | runs nothing: the error says to put the section back first |
+| not in the plan, stored script on the host, not a no-rollback module or an unknown id | runs the stored script |
+| not in the plan, `meta` only, and not `netcup`, a no-rollback module or an unknown id (a marked rollback, a host applied by an older anvil) | runs nothing: the error says to put the section back first |
 | not in the plan: a no-rollback module, `netcup`, or an unknown id | runs nothing on the host. It prints what anvil cannot undo and what to clean up by hand (packages to remove, the Hetzner firewall to detach in the console, the netcup firewall policy to check, what the plugin's `apply.sh` did), then clears the entry. This is an acknowledgement, and the output says so |
 
 `rollback` without `--only` still means the modules in the plan; a module
@@ -572,7 +573,11 @@ One PR each; none starts before this document is accepted.
    the section back, roll back, delete), which is the only one that works
    until step 3; a module without one (plugins, `packages`, `lynis`,
    `hetzner`) carries the clean-up-by-hand text. Docs: commands, concepts, and the two
-   journeys ("gone" versus "last good value").
+   journeys ("gone" versus "last good value"). `apply`'s exit code is held
+   back until step 3: in step 2 it prints the list and exits as before, since
+   nothing can remove an app yet; `check` already exits 1 for one, and
+   `status` and `diff` report without changing their exit codes (decided
+   2026-12-02). The non-zero `apply` exit ships with `--remove-apps`.
 3. **Stored scripts run.** `rollback --only <module>` for a module that left
    the config, the `users` guard from the script header and the
    acknowledgement for no-rollback entries; then removal of apps by `apply`

@@ -214,6 +214,101 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     s
 }
 
+/// Read-only: one `entry <name> <meta> <script>` line per entry directory,
+/// hidden ones included, name and `meta` base64-encoded (`-` when missing or
+/// empty) so no byte from the host can start a line of its own; `<script>`
+/// is 1 when `rollback.sh` exists. Ends with [`DONE`]. A registry path that
+/// is there but not a plain directory fails: it is not a fresh host.
+pub fn render_list() -> String {
+    let mut s = prologue("list");
+    s.push_str(&format!(
+        "if [ -L \"$__d\" ] || {{ [ -e \"$__d\" ] && [ ! -d \"$__d\" ]; }}; then\n\
+         \x20 echo \"anvil: $__d is not a directory\" >&2\n\
+         \x20 exit 1\n\
+         fi\n\
+         if [ -d \"$__d\" ]; then\n\
+         \x20 # A glob that cannot read the directory expands to nothing:\n\
+         \x20 # make sure it can, so a failed read is never an empty registry.\n\
+         \x20 # Names readable but not searchable (mode 0400) would skip every entry.\n\
+         \x20 {{ [ -x \"$__d\" ] && ls -A -- \"$__d\" > /dev/null; }} || {{ echo \"anvil: cannot read $__d\" >&2; exit 1; }}\n\
+         for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
+         \x20 # A symlinked entry is listed but never read through.\n\
+         \x20 [ -d \"$__e\" ] || [ -L \"$__e\" ] || continue\n\
+         \x20 __n=$(printf '%s' \"${{__e##*/}}\" | base64 -w0)\n\
+         \x20 __m=-\n\
+         \x20 __r=0\n\
+         \x20 if [ ! -L \"$__e\" ]; then\n\
+         \x20\x20 if [ -f \"$__e/meta\" ] && [ ! -L \"$__e/meta\" ] && [ -s \"$__e/meta\" ]; then __m=$(base64 -w0 < \"$__e/meta\"); fi\n\
+         \x20\x20 if [ -f \"$__e/rollback.sh\" ] && [ ! -L \"$__e/rollback.sh\" ]; then __r=1; fi\n\
+         \x20 fi\n\
+         \x20 printf 'entry %s %s %s\\n' \"$__n\" \"$__m\" \"$__r\"\n\
+         done\n\
+         fi\n\
+         printf '%s\\n' {done}\n",
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
+/// One entry as [`render_list`] reported it. Everything here came from the
+/// host: untrusted, for display and matching only.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Listed {
+    /// The directory name, decoded lossily; not yet validated.
+    pub id: String,
+    pub version: Option<String>,
+    pub applied_at: Option<String>,
+    pub class: Option<String>,
+    pub config: Option<String>,
+    pub has_script: bool,
+}
+
+/// The entries in [`render_list`]'s output. A malformed `entry` line becomes
+/// an entry with an empty id, which is reported as unreadable rather than
+/// dropped; other lines are ignored. Whether the step completed is
+/// [`completed`]'s question.
+pub fn parse_list(stdout: &str) -> Vec<Listed> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let decode = |f: &str| {
+        b64.decode(f)
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("entry "))
+        .map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            let [name, meta, script] = f[..] else {
+                return Listed::default();
+            };
+            let Some(id) = decode(name) else {
+                return Listed::default();
+            };
+            let mut e = Listed {
+                id,
+                has_script: script == "1",
+                ..Listed::default()
+            };
+            for line in decode(meta).unwrap_or_default().lines() {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                let v = Some(v.to_string());
+                match k {
+                    "version" => e.version = v,
+                    "applied_at" => e.applied_at = v,
+                    "class" => e.class = v,
+                    "config" => e.config = v,
+                    _ => {}
+                }
+            }
+            e
+        })
+        .collect()
+}
+
 /// Run a rollback script in a subshell and print [`DONE`] only after it
 /// returned 0, so a dropped connection or an early failure is never read as
 /// a finished rollback. Not `( … ) && printf`: bash ignores `set -e` inside
@@ -334,6 +429,40 @@ mod tests {
         assert!(
             render_hashes(&["sshd", "plugin::x"]).contains("for __id in 'sshd' 'plugin::x'; do")
         );
+    }
+
+    #[test]
+    fn list_lines_are_decoded_and_malformed_ones_skipped() {
+        use base64::Engine as _;
+        let e = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let out = format!(
+            "entry {} {} 1\nentry {} - 0\nentry !!! - 0\nentry {} - 0 extra\nnoise\n{DONE}\n",
+            e("sshd"),
+            e("version=0.1.0\napplied_at=2026-12-01T10:00:00Z\nclass=access\nconfig=h.toml\nother=x\nbroken\n"),
+            e("bad\nid"),
+            e("x"),
+        );
+        assert_eq!(
+            parse_list(&out),
+            [
+                Listed {
+                    id: "sshd".into(),
+                    version: Some("0.1.0".into()),
+                    applied_at: Some("2026-12-01T10:00:00Z".into()),
+                    class: Some("access".into()),
+                    config: Some("h.toml".into()),
+                    has_script: true,
+                },
+                Listed {
+                    id: "bad\nid".into(),
+                    ..Listed::default()
+                },
+                // Undecodable, and one field too many: unreadable, not lost.
+                Listed::default(),
+                Listed::default(),
+            ]
+        );
+        assert!(render_list().ends_with("printf '%s\\n' 'anvil-registry: done'\n"));
     }
 
     #[test]
