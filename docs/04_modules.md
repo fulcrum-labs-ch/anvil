@@ -123,6 +123,10 @@ These constraints are **hard edges** that no `order_override` or
   disabled), `kernel.sysrq=0`,
   password aging in `/etc/login.defs` (first-change backup), optional
   `hidepid=2` via `/etc/systemd/system/anvil-hidepid.service`.
+- **cron** — `/etc/cron.allow` and `/etc/at.allow` holding only `root` (mode
+  `0640`), and `root:root` without group/other access on `/etc/crontab` and
+  the `/etc/cron.*` directories; the original modes are recorded in
+  `/var/lib/anvil/cron-perms.orig` and restored on rollback.
 - **suid** — scans for setuid/setgid binaries, strips bits not on the stock
   allowlist + `extra_whitelist`; records prior modes in
   `/var/lib/anvil/suid.state` so drift and rollback stay exact.

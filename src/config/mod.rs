@@ -55,6 +55,8 @@ pub struct Config {
     #[serde(default)]
     pub suid: Option<SuidSection>,
     #[serde(default)]
+    pub cron: Option<CronSection>,
+    #[serde(default)]
     pub dns: Option<DnsSection>,
     #[serde(default)]
     pub process: Option<ProcessSection>,
@@ -128,6 +130,7 @@ pub const MODULE_IDS: &[&str] = &[
     "kernel_modules",
     "ssh_crypto",
     "suid",
+    "cron",
     "dns",
     "process",
     "pam",
@@ -221,6 +224,7 @@ impl Config {
         push!(self.kernel_modules, "kernel_modules");
         push!(self.ssh_crypto, "ssh_crypto");
         push!(self.suid, "suid");
+        push!(self.cron, "cron");
         push!(self.dns, "dns");
         push!(self.process, "process");
         push!(self.pam, "pam");

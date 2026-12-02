@@ -1899,6 +1899,12 @@ blacklist_usb_storage = true
 
 [suid]
 
+# cron/at: only root may schedule jobs; /etc/crontab and /etc/cron.* root-only.
+[cron]
+restrict_crontab = true
+restrict_at = true
+restrict_permissions = true
+
 [dns]
 dns_servers = ["9.9.9.9"]
 dnssec_strict = true

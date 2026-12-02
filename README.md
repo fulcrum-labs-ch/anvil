@@ -89,7 +89,7 @@ when you are ready.
 
 ## What it does
 
-39 opt-in modules: SSH, firewall, PAM, kernel, auditing and updates through a
+40 opt-in modules: SSH, firewall, PAM, kernel, auditing and updates through a
 **CIS Level 1 profile**, plus Docker or Podman, self-hosted **CI runners with
 optional throwaway sandboxes**, Forgejo, **coding agents** (Claude Code, OpenCode, Orca),
 monitoring and backups. [Full list →](docs/04_modules.md)

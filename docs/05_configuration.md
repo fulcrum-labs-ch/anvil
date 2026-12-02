@@ -242,6 +242,23 @@ No fields (beyond `order_override`). Writes a separate sshd drop-in with
 strong KEX/ciphers/MACs/host-key algorithms, **filtered on the host** to what
 its OpenSSH supports (post-quantum KEX kept where available).
 
+### `[cron]`
+
+| Field | Default |
+|---|---|
+| `restrict_crontab` | `true` — `/etc/cron.allow` holds only `root` |
+| `restrict_at` | `true` — `/etc/at.allow` holds only `root` |
+| `restrict_permissions` | `true` — `/etc/crontab` and `/etc/cron.d`, `cron.hourly`, `cron.daily`, `cron.weekly`, `cron.monthly`, `cron.yearly` are `root:root` without group/other access |
+
+With `restrict_crontab`, a non-root user (the coding-agent user included) can
+no longer run `crontab`, not even to list their jobs; with `restrict_at`, the
+same for `at` and `batch`. Jobs in `/etc/crontab` and `/etc/cron.*`, and
+systemd timers, are not affected. An existing `/etc/cron.allow` or
+`/etc/at.allow` is replaced (and restored by `rollback`): if a user must keep
+scheduling jobs, set that switch to `false` and maintain the file yourself.
+`false` only stops managing a part; it does not undo it. A cron path that is
+a symlink is left alone.
+
 ### `[suid]`
 
 | Field | Default |

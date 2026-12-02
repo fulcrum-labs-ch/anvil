@@ -319,6 +319,25 @@ pub struct SshCryptoSection {
     pub order_override: OrderOverride,
 }
 
+// --- [cron] (#13, CIS 5.1) --------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CronSection {
+    /// `/etc/cron.allow` = `root`: only root may run `crontab`.
+    #[serde(default = "t")]
+    pub restrict_crontab: bool,
+    /// `/etc/at.allow` = `root`: only root may run `at`.
+    #[serde(default = "t")]
+    pub restrict_at: bool,
+    /// `/etc/crontab` and the `/etc/cron.*` directories: `root:root`, no
+    /// group/other access.
+    #[serde(default = "t")]
+    pub restrict_permissions: bool,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
 // --- [suid] (R31) -----------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2145,6 +2164,17 @@ jwt_secret = "j"
         assert_eq!(s.login_grace_time, 30);
         assert_eq!(s.client_alive_interval, 300);
         assert_eq!(s.client_alive_count_max, 2);
+    }
+
+    #[test]
+    fn cron_defaults_are_pinned() {
+        let c: CronSection = empty();
+        assert!(c.restrict_crontab && c.restrict_at && c.restrict_permissions);
+        let off: CronSection = toml::from_str(
+            "restrict_crontab = false\nrestrict_at = false\nrestrict_permissions = false",
+        )
+        .unwrap();
+        assert!(!off.restrict_crontab && !off.restrict_at && !off.restrict_permissions);
     }
 
     #[test]

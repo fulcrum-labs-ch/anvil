@@ -96,6 +96,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   `tls_letsencrypt_challenge_type = "HTTP-01"` (default) or `"TLS-ALPN-01"`.
   Unset (the default), headscale serves plain HTTP as before.
 
+- `[cron]` module (#13, CIS 5.1): `/etc/cron.allow` and `/etc/at.allow`
+  holding only `root`, and `root:root` without group/other access on
+  `/etc/crontab` and the `/etc/cron.*` directories (original modes recorded
+  and restored by `rollback`). Non-root users can then no longer run
+  `crontab` or `at`. Opt-in like every section; no profile enables it.
 - `[itsaplan]`: [It's a Plan](https://itsaplan.dev) as the compose project
   `itsaplan` (pinned release images, web/api on 127.0.0.1 behind `[caddy]`,
   secrets in a 0600 `.env`). Docker hosts only. The first account to
