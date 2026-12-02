@@ -223,6 +223,13 @@ probes are not recorded.
 - Refreshed on every apply.
 - A successful rollback or removal of a module deletes its entry; the next
   apply writes it again if the module is still in the plan.
+- **Concurrent runs.** anvil has no host lock today, and two applies with
+  different configs against one host are unsupported with or without this
+  design. Registry steps (record, removal with its entry delete) take
+  `flock` on `/var/lib/anvil/applied/.lock`, each within one remote script,
+  so an entry is never half-written. If two such runs still interleave and
+  an entry is lost, the next apply that has the module in its plan writes it
+  again.
 - **Secrets are never stored.** The config and the apply script are never
   written. `rollback.sh` is stored only if no secret registered on the
   declaration occurs in it; otherwise only `meta` is written and the module
@@ -281,6 +288,7 @@ Remove itsaplan from 203.0.113.7? [y/N]
 | `--only` given | No removal in that run: `--only` narrows, it never removes |
 | `--dry-run` | Offline, so it cannot know; it says that removals are decided on the host |
 | Stored script missing (secret in it, older host) | Reported; removal needs the section back and `rollback --only` |
+| The plan is empty (last app section deleted, no profile) | Today this stops with "execution order is empty; nothing to do". With this design the registry is still read and the removal decision still runs; with nothing left on the host either, the message and exit code stay as today |
 | Removal fails | Reported as `failed`; the entry stays; `updates` is skipped as after any failure |
 
 - `check`, `status` and `diff` print the same list, with "will be removed by
@@ -355,8 +363,8 @@ There is no way to delete data through anvil in v1.
   sentinel-secret test above.
 - **CLI** (`tests/cli.rs`): the pure "resolved plan + registry listing →
   left-config list" function and its human/JSON rendering; the decision table
-  above (terminal yes/no, `--yes`, no terminal, `--only`, `--dry-run`) as a
-  pure function of its inputs.
+  above (terminal yes/no, `--yes`, no terminal, `--only`, `--dry-run`, empty
+  plan) as a pure function of its inputs.
 - **Adversarial** (`order.rs` and CLI): a baseline or engine id is never
   selected for removal whatever the flags or registry content; a profile
   switch from `cis-level1` to `minimal` removes nothing; hostile ids from the
