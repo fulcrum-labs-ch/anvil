@@ -690,14 +690,22 @@ succeeds, `configtest` migrates, and the write after it fails. The apply
 then fails with the database already migrated; the first write keeps that
 minor as the downgrade floor. The
 record also keeps the highest minor ever started on that database (it may
-have migrated it without serving), and no downgrade goes below it. Without a record (hosts
+have migrated it without serving), and no downgrade goes below it. That
+floor is conservative: the install raises it to its own minor before `dpkg`
+runs, so even an install that then fails refuses a later downgrade, while the
+served minor (the step baseline) stays where it was. A minor that has started
+on a database may start on it again, even when none is on record as serving
+it (the write after a new database's `configtest` failed). Without a record (hosts
 set up before it) it takes the installed package's version only while
 headscale runs that binary with this database open, and otherwise refuses:
 start headscale on its installed version once, then apply again.
 `anvil rollback` removes the record once the restored config passes
 `configtest`, just before its restart (which may migrate a database the
 restored config names with the installed binary), which puts the host in
-that same state; a rollback whose restored config fails keeps it. The record
+that same state; a rollback whose restored config fails keeps it, with every
+database's floor raised to the installed minor (its `configtest` may have
+migrated whichever database that config names). A rollback that removes the
+config keeps the record. The record
 does not identify the database's contents: after restoring an older backup
 over `db_path`, delete `/var/lib/anvil/headscale-served`, pin `version` to
 the release that made the backup, apply so headscale serves it, then step up

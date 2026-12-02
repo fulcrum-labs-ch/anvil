@@ -492,11 +492,33 @@ impl HeadscaleModule {
              \x20 if [ -n \"$1\" ]; then s=$1; fi\n\
              \x20 case \"$t\" in ''|*[!0-9]*) t=$2 ;; *) [ \"$t\" -ge \"$2\" ] || t=$2 ;; esac\n\
              \x20 {{ mkdir -p {dir} && printf '%s%s\\t%s\\t%s\\n' \"$keep\" \"$s\" {db} \"$t\" > {SERVED_PATH}.tmp \
-             && mv -f {SERVED_PATH}.tmp {SERVED_PATH}; }} \
+             && mv -fT {SERVED_PATH}.tmp {SERVED_PATH}; }} \
              || {{ printf '{MARK_FAILED} headscale: cannot write {SERVED_PATH}\\n'; return 1; }}\n\
              }}\n",
             db = shell_escape(&self.cfg.db_path),
             dir = SERVED_PATH.rsplit_once('/').map_or("/", |(d, _)| d),
+        )
+    }
+
+    /// `__hs_raise`: raise every database's floor in SERVED_PATH to the
+    /// installed minor. Rollback's `configtest` runs it on whatever database
+    /// the restored config names, which the record cannot tell; if that
+    /// fails, the record stays (see `reload_script`), so its floors must
+    /// already cover that run. Non-zero when the write fails.
+    fn raise_fn() -> String {
+        format!(
+            "__hs_raise() {{\n\
+             \x20 local m a b c out=\n\
+             \x20 m=$({INSTALLED_MINOR})\n\
+             \x20 {{ [ -n \"$m\" ] && [ -f {SERVED_PATH} ]; }} || return 0\n\
+             \x20 while IFS=$'\\t' read -r a b c; do\n\
+             \x20\x20 [ -n \"$b\" ] || continue\n\
+             \x20\x20 case \"$c\" in ''|*[!0-9]*) c=$m ;; *) [ \"$c\" -ge \"$m\" ] || c=$m ;; esac\n\
+             \x20\x20 out+=\"$a\"$'\\t'\"$b\"$'\\t'\"$c\"$'\\n'\n\
+             \x20 done < {SERVED_PATH}\n\
+             \x20 {{ printf '%s' \"$out\" > {SERVED_PATH}.tmp && mv -fT {SERVED_PATH}.tmp {SERVED_PATH}; }} \
+             || {{ printf '{MARK_FAILED} headscale: cannot write {SERVED_PATH}\\n'; return 1; }}\n\
+             }}\n"
         )
     }
 
@@ -551,6 +573,9 @@ impl HeadscaleModule {
              \x20 for __f in \"/proc/${{__hs_pid:-0}}/fd/\"*; do if [ \"$__f\" -ef {db} ]; then __hs_open=1; fi; done\n\
              \x20 if [ \"$__hs_open\" = 1 ] && {RUNS_INSTALLED}; then __hs_old=$(printf '%s\\n' \"$__hs_cur\" | {minor}); fi\n\
              fi\n\
+             # Only a minor the gate admitted has started on a recorded\n\
+             # database: that same minor may start on it again.\n\
+             if [ -z \"$__hs_old\" ] && [ -n \"$__hs_top\" ] && [ \"$__hs_top\" = \"$__hs_new\" ]; then __hs_old=$__hs_top; fi\n\
              # Never below a minor that has started on this database.\n\
              __hs_floor=$__hs_old\n\
              if [ -n \"$__hs_top\" ] && {{ [ -z \"$__hs_floor\" ] || [ \"$__hs_top\" -gt \"$__hs_floor\" ]; }}; then __hs_floor=$__hs_top; fi\n\
@@ -686,13 +711,6 @@ impl HeadscaleModule {
     /// Headplane if enabled.
     fn reload_script(&self) -> String {
         let mut r = String::new();
-        // Rollback's restart may migrate a database its restored config
-        // names and the record has a stale line for: drop the record, so the
-        // gate takes the running installed binary as its baseline again. Only
-        // here, once the restored config validated: a failed rollback keeps it.
-        let drop_record = format!(
-            "if [ \"${{__hs_rollback:-0}}\" = 1 ]; then rm -f {SERVED_PATH} || __hs_fail=1; fi\n"
-        );
         // Rollback removed the config this module created: nothing to serve.
         let units = if self.cfg.headplane {
             "headscale headplane"
@@ -704,7 +722,6 @@ impl HeadscaleModule {
              \x20 systemctl disable headscale >/dev/null 2>&1 || true\n\
              \x20 systemctl daemon-reload\n\
              \x20 __hs_fail=0\n\
-             \x20 {drop_record}\
              \x20 for __u in {units}; do if systemctl is-active --quiet \"$__u\"; then systemctl stop \"$__u\" || __hs_fail=1; fi; done\n\
              \x20 [ \"$__hs_fail\" = 0 ]\n\
              else\n"
@@ -712,7 +729,15 @@ impl HeadscaleModule {
         // Changed flags: scan the paths this apply created or modified so a
         // service is restarted only when a file it consumes changed.
         r.push_str("__hs_changed=0\n__hp_changed=0\n__hs_fail=0\n");
-        r.push_str(&drop_record);
+        // Rollback's restart may migrate a database its restored config
+        // names and the record has a stale line for: drop the record, so the
+        // gate takes the running installed binary as its baseline again. Only
+        // here, once the restored config validated (a failed rollback keeps
+        // it, floors raised), and only before a restart: with the config gone
+        // nothing opens a database, so the record stays.
+        r.push_str(&format!(
+            "if [ \"${{__hs_rollback:-0}}\" = 1 ]; then rm -f {SERVED_PATH} || __hs_fail=1; fi\n"
+        ));
         r.push_str(&format!(
             "for __p in \"${{__creates[@]:-}}\" \"${{__reverts[@]:-}}\"; do\n\
              \x20 case \"$__p\" in\n\
@@ -965,13 +990,14 @@ impl Module for HeadscaleModule {
         // if validation fails, headscale stays down rather than on a
         // schema its binary does not know.
         let mut validate = format!(
-            "{record}{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ \
-             {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || {{ \
+            "{record}{raise}{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ \
+             {{ if [ \"${{__hs_rollback:-0}}\" = 1 ]; then __hs_raise; else \
              {{ __hs_m=$({INSTALLED_MINOR}); [ -z \"$__hs_m\" ] || __hs_record '' \"$__hs_m\"; }} \
-             && {{ ! systemctl is-active --quiet headscale || {RUNS_INSTALLED} || systemctl stop headscale; }}; }}; }} \
+             && {{ ! systemctl is-active --quiet headscale || {RUNS_INSTALLED} || systemctl stop headscale; }}; fi; }} \
              && {HS} configtest -c {CONFIG_PATH} \
              && {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || [ -z \"$__hs_m\" ] || __hs_record \"$__hs_m\" \"$__hs_m\"; }}",
             record = self.record_fn(),
+            raise = Self::raise_fn(),
         );
         // configtest does not open the TLS pair: check before the restart
         // that headscale can read both as PEM (whether they match, it finds
@@ -1718,6 +1744,18 @@ mod tests {
             std::fs::read_to_string(&served).unwrap(),
             format!("28\t{dbs}\t29\n")
         );
+        // A database the record knows only by its floor (served '-': the
+        // write after a fresh one's configtest failed) takes that same minor
+        // again, and nothing else.
+        std::fs::write(&served, format!("-\t{dbs}\t29\n")).unwrap();
+        assert_eq!(
+            run_as("headscale version v0.29.8", "0.29.9", true, false),
+            "INSTALLED\n"
+        );
+        std::fs::write(&served, format!("-\t{dbs}\t29\n")).unwrap();
+        let out = run_as("headscale version v0.29.8", "0.30.0", true, false);
+        assert!(out.contains("FAILED: headscale: cannot tell"), "{out}");
+        std::fs::write(&served, format!("28\t{dbs}\t29\n")).unwrap();
         // A corrected apply, with headscale down on 0.29, still passes.
         assert_eq!(
             run_as("headscale version v0.29.8", "0.29.8", true, false),
@@ -1839,8 +1877,9 @@ mod tests {
         )));
         let g = d.reload.as_ref().unwrap();
         assert!(g.validate.starts_with(&format!(
-            "{}{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ ",
-            module(|_| {}).record_fn()
+            "{}{}{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ ",
+            module(|_| {}).record_fn(),
+            HeadscaleModule::raise_fn()
         )));
         assert!(g.validate.ends_with("; }"));
         assert!(reload.contains(
@@ -1878,6 +1917,9 @@ mod tests {
             "{reload}"
         );
         assert!(!rb.contains(&format!("__hs_rollback=1\nrm -f {SERVED_PATH}")));
+        // With the config gone nothing opens a database: the record stays.
+        let gone = &reload[..reload.find("\nelse\n").unwrap()];
+        assert!(!gone.contains(SERVED_PATH), "{gone}");
     }
 
     #[test]
@@ -1885,7 +1927,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("anvil-hs-rbr-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let rec = dir.join("headscale-served");
-        let line = "28\t/var/lib/headscale/db.sqlite\t29\n";
+        let line = "28\t/var/lib/headscale/db.sqlite\t29\n27\t/elsewhere\t27\n26\t/legacy\n";
         let g = module(|_| {}).declaration().reload.unwrap();
         // As the engine's rollback runs the guard: validate, then reload.
         let both = format!("{{ {}\n}} && {{ {}\n}}", g.validate, g.reload);
@@ -1894,9 +1936,25 @@ mod tests {
             run_guard_part(&both, &dir, configtest, "/usr/bin/headscale", true)
         };
         // A restored config that fails validation keeps the record, so a
-        // corrected apply still passes the gate.
-        assert_eq!(run("false"), "CONFIGTEST\nREFUSED\n");
-        assert_eq!(std::fs::read_to_string(&rec).unwrap(), line);
+        // corrected apply still passes the gate; its configtest (installed
+        // 0.29, on whichever database it names) raised every floor first.
+        let raised = format!(
+            "[ \"$(cat {})\" = \"$(printf '28\\t/var/lib/headscale/db.sqlite\\t29\\n27\\t/elsewhere\\t29\\n26\\t/legacy\\t29')\" ] && false",
+            rec.display()
+        );
+        assert_eq!(run(&raised), "CONFIGTEST\nREFUSED\n");
+        assert_eq!(
+            std::fs::read_to_string(&rec).unwrap(),
+            "28\t/var/lib/headscale/db.sqlite\t29\n27\t/elsewhere\t29\n26\t/legacy\t29\n"
+        );
+        // Floors that cannot be raised: no configtest.
+        std::fs::create_dir_all(dir.join("headscale-served.tmp")).unwrap();
+        let out = run("true");
+        assert!(
+            out.contains("FAILED: headscale: cannot write") && !out.contains("CONFIGTEST"),
+            "{out}"
+        );
+        std::fs::remove_dir_all(dir.join("headscale-served.tmp")).unwrap();
         // Once it validates, the record is gone before the restart.
         let out = run("true");
         assert!(out.contains("systemctl restart headscale"), "{out}");
@@ -2037,6 +2095,15 @@ mod tests {
             format!("27\t/elsewhere\t\n26\t/third\t27\n29\t{db}\t29\n")
         );
         assert_eq!(call(None, "'' 28"), format!("-\t{db}\t28\n"));
+        // A directory in its place is a failed write, not a file moved into it.
+        std::fs::remove_file(&rec).unwrap();
+        std::fs::create_dir_all(&rec).unwrap();
+        let ok = std::process::Command::new("bash")
+            .args(["-c", &format!("{f}__hs_record '' 28")])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!ok && std::fs::read_dir(&rec).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
