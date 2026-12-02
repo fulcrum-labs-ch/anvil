@@ -106,8 +106,9 @@ Two different wishes, two different ways:
   `check`, `status` and `diff` therefore list every module recorded on the host
   that is no longer in the config ("no longer in the config"), with its class
   and the way out. If the section you put back differs from the one that was
-  applied, run `apply` before `rollback`, so the record matches the rollback
-  that runs; otherwise the record stays. "In the config" means the resolved plan: a module a
+  applied, run `apply --only <module>` (with the same `-c` and `--host`) before
+  `rollback`, so the record matches the rollback that runs; otherwise the
+  record stays. "In the config" means the resolved plan: a module a
   `profile` still enables stays managed after its section is deleted, and
   leaves the plan only when the profile no longer enables it. For now that way out is: put the section back, run
   `anvil rollback --only <module>`, then delete the section. `check` exits `1`

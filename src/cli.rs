@@ -1207,7 +1207,7 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                 Some(c) => (
                     c.as_str(),
                     "keep",
-                    format!("left in place; to undo it: put its section back (run `anvil apply` first if it differs from the one applied), then run `anvil rollback --only {id}{target}`"),
+                    format!("left in place; to undo it: put its section back (if it differs from the one applied, run `anvil apply --only {id}{target}` first), then run `anvil rollback --only {id}{target}`"),
                 ),
             };
             Some(Left {
@@ -2673,7 +2673,7 @@ mod tests {
         let todo = |id: &str| super::left_config(&[], &[listed(id)], "")[0].todo.clone();
         assert_eq!(
             todo("sshd"),
-            "left in place; to undo it: put its section back (run `anvil apply` first if it differs from the one applied), then run `anvil rollback --only sshd`"
+            "left in place; to undo it: put its section back (if it differs from the one applied, run `anvil apply --only sshd` first), then run `anvil rollback --only sshd`"
         );
         assert!(todo("hetzner").ends_with("detach it in the Hetzner console)"));
         assert!(todo("packages").ends_with("clean up by hand: the packages it installed or purged"));

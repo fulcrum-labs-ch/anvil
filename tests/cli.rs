@@ -3082,7 +3082,7 @@ fn every_connecting_command_lists_what_left_the_config() {
         );
         // The suggested rollback acts on the config and host inspected.
         let target = format!(" -c '{}' --host '10.0.0.9'`", cfg.display());
-        assert_eq!(block.matches(&target).count(), 3, "{cmd}:\n{out}");
+        assert_eq!(block.matches(&target).count(), 4, "{cmd}:\n{out}");
 
         let (_, out, _) = run_left(
             &format!("left-{cmd}-json"),
