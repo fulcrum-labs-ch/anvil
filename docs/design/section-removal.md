@@ -187,8 +187,9 @@ probes are not recorded.
 - Probes never write, so `check`, `status` and `diff` stay strictly
   read-only.
 - Refreshed on every apply.
-- `anvil rollback` of a module (configured or orphaned) deletes its entry on
-  success. The next apply writes it again if the section is still there.
+- `anvil rollback` or `anvil remove` of a configured module deletes its
+  entry on success; the next apply writes it again if the section is still
+  there. `anvil remove` of an orphan deletes its entry on success.
 - **Secrets are never stored.** The config and the apply script are never
   written. `rollback.sh` is stored only if no secret registered on the
   declaration occurs in it; otherwise only `meta` is written and the module
@@ -283,7 +284,8 @@ is `anvil remove <module>[,<module>]`:
 
 ### What "remove" means
 
-Removal of an orphan is today's rollback of that module, unchanged:
+`anvil remove` does to a module what `rollback --only` does to it today,
+unchanged, whether the script is rendered from the config or stored:
 
 | Kind of state | On removal |
 |---|---|
@@ -339,7 +341,7 @@ the inventory. `restic` is removable but its warning says that backups stop.
 - **Engine/unit:** the record step's content and modes; in the apply script
   it precedes the first command and a failed write stops the script; the
   script is replaced by rename and an interrupted write leaves the old one
-  intact; entry removed after rollback; secret-bearing and local declarations store `meta` only.
+  intact; entry removed after rollback or remove; secret-bearing and local declarations store `meta` only.
 - **Generated-bash gate** (`tests/generated_bash.rs`): record script and
   stored-script runner parse under `bash -n` for the wide config; the
   sentinel-secret test above.
@@ -364,7 +366,7 @@ the inventory. `restic` is removable but its warning says that backups stop.
 One PR each; none starts before this document is accepted.
 
 1. **Record.** Registry written by `apply` (before the first change),
-   cleared by `rollback`; class
+   cleared by `rollback` (and later `remove`); class
    table with its "every module has a class" test; secret and local rules. No
    visible change.
 2. **Detect.** Registry read in `apply`/`check`/`status`/`diff`; orphan
