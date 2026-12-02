@@ -249,6 +249,21 @@ impl Module for ItsaplanModule {
             .in_apps_slice(self.in_apps_slice)
             .declaration();
         decl.module_id = NAME.into();
+        // The access key id is an identifier, not a secret: masking it can
+        // blank out ordinary words like `itsaplan` (#50). Kept if a real
+        // secret shares the value.
+        let c = &self.cfg;
+        let id = &c.s3_access_key_id;
+        if ![
+            &c.postgres_password,
+            &c.better_auth_secret,
+            &c.app_encryption_key,
+            &c.s3_secret_access_key,
+        ]
+        .contains(&id)
+        {
+            decl.secrets.retain(|s| s != id);
+        }
         if let Some(g) = decl.reload.as_mut() {
             g.describe = "itsaplan compose project".into();
         }
@@ -275,6 +290,20 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn the_access_key_id_is_not_masked_unless_a_secret_shares_it() {
+        let d = module().declaration();
+        assert_eq!(
+            d.redact("/etc/anvil/compose/itsaplan"),
+            "/etc/anvil/compose/itsaplan"
+        );
+        assert_eq!(d.redact("s3secret auth"), "<redacted> <redacted>");
+
+        let mut m = module();
+        m.cfg.s3_access_key_id = "s3secret".into();
+        assert_eq!(m.declaration().redact("s3secret"), "<redacted>");
     }
 
     #[test]

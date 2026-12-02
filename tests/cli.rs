@@ -2425,6 +2425,39 @@ fn dry_run_redacts_config_secrets() {
 }
 
 #[test]
+fn rollback_dry_run_of_the_reference_config_names_every_module() {
+    // #50: masking must not blank out a module's own name.
+    let cfg = tmpdir().join("full-rollback.toml");
+    let init = Command::new(bin())
+        .args(["init", "--full", "-o"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let out = Command::new(bin())
+        .args(["rollback", "--dry-run", "--output", "json", "-c"])
+        .arg(&cfg)
+        .env("RESTIC_PASSWORD", "test-only")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let docs: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(docs.len() > 30, "{}", docs.len());
+    for d in &docs {
+        let id = d["module"].as_str().unwrap();
+        let script = d["script"].as_str().unwrap();
+        assert!(
+            script.contains(&format!("# anvil module: {id}\n")),
+            "{id} rollback script lost its name:\n{script}"
+        );
+    }
+}
+
+#[test]
 fn check_names_what_the_v2_runner_installs_on_the_host() {
     // Docker + sysbox must never be a surprise; plain modules list nothing.
     let cfg = tmpdir().join("v2-installs.toml");
