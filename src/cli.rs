@@ -1922,7 +1922,9 @@ rule_set = "cis-level1"
 # deletes its oldest entries above the cap: raise it before the first apply on
 # a host whose journal is larger and still needed.
 [journald]
+persistent = true
 system_max_use = "1G"
+compress = true
 
 [lynis]
 

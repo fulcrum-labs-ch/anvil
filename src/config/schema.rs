@@ -2164,6 +2164,16 @@ jwt_secret = "j"
     }
 
     #[test]
+    fn journald_defaults_are_pinned() {
+        let j: JournaldSection = empty();
+        assert!(j.persistent && j.compress);
+        assert_eq!(j.system_max_use, "1G");
+        let set: JournaldSection =
+            toml::from_str("persistent = false\nsystem_max_use = \"\"\ncompress = false").unwrap();
+        assert!(!set.persistent && !set.compress && set.system_max_use.is_empty());
+    }
+
+    #[test]
     fn auditd_crowdsec_tls_hetzner_defaults_are_pinned() {
         let a: AuditdSection = empty();
         assert_eq!(a.rule_set, "cis-level1");
