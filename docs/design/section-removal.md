@@ -157,8 +157,8 @@ for itself.
 ### State written at apply
 
 `anvil apply` (not `--dry-run`) records, per host, every selected module that
-was probed aligned or was converged (also when the converge failed: it may
-have left state). Skipped modules and failed probes are not recorded.
+was probed aligned or is about to be converged. Skipped modules and failed
+probes are not recorded.
 
 ```text
 /var/lib/anvil/applied/            root:root 0700
@@ -167,8 +167,15 @@ have left state). Skipped modules and failed probes are not recorded.
     rollback.sh   root:root 0600; exactly render_rollback() of that run
 ```
 
-- Written by one extra remote step at the end of a host's run, so `check`,
-  `status` and `diff` stay strictly read-only.
+- **Recorded before the first change.** A module that needs converging
+  writes its entry at the top of its apply script, ahead of the first
+  command. If that write fails the script reports `FAILED:` and changes
+  nothing. An interrupted or failed converge is therefore always on record.
+- A module probed aligned changed nothing in this run; those are recorded in
+  one remote write per host right after the probe phase. If the run is cut
+  short before it, the next apply records them.
+- Probes never write, so `check`, `status` and `diff` stay strictly
+  read-only.
 - Refreshed on every apply: the stored script always matches the last applied
   config.
 - `anvil rollback` of a module (configured or orphaned) deletes its entry on
@@ -298,8 +305,9 @@ the inventory. `restic` is removable but its warning says that backups stop.
 
 ## Tests
 
-- **Engine/unit:** the record step's content and modes; entry removed after
-  rollback; secret-bearing and local declarations store `meta` only.
+- **Engine/unit:** the record step's content and modes; in the apply script
+  it precedes the first command and a failed write stops the script; entry
+  removed after rollback; secret-bearing and local declarations store `meta` only.
 - **Generated-bash gate** (`tests/generated_bash.rs`): record script and
   stored-script runner parse under `bash -n` for the wide config; the
   sentinel-secret test above.
@@ -323,15 +331,20 @@ the inventory. `restic` is removable but its warning says that backups stop.
 
 One PR each; none starts before this document is accepted.
 
-1. **Record.** Registry written by `apply`, cleared by `rollback`; class
+1. **Record.** Registry written by `apply` (before the first change),
+   cleared by `rollback`; class
    table with its "every module has a class" test; secret and local rules. No
    visible change.
 2. **Detect.** Registry read in `apply`/`check`/`status`/`diff`; orphan
    output, JSON field, exit codes as decided. Docs: commands, concepts.
+   Every orphan gets the report-only text (put the section back, roll back,
+   delete) and `removable: false`: the output never names a command the
+   shipped version cannot run.
 3. **Remove, apps class.** `rollback --only <orphan>` from stored state,
-   runner trust checks, ordering, dry-run. Acceptance step.
-4. **Remove, hardening class.** Enable the class after an audit of each
-   module's rollback on a disposable host.
+   runner trust checks, ordering, dry-run. The apps class switches to the
+   direct command in the same PR. Acceptance step.
+4. **Remove, hardening class.** Enable the class, and its direct command,
+   after an audit of each module's rollback on a disposable host.
 5. **Legacy detection** from manifests for sections removed before step 1
    (drop if the owner does not want it).
 6. **Follow-ups by module:** token-less stored rollback for `github_runner`;
