@@ -147,6 +147,8 @@ anvil rollback -c harden.toml --only sshd # or just one module
 and rollback only knows the modules still in the config. Run
 `anvil rollback --only <module>` first, then delete the section. Otherwise its
 service keeps running and its files (including secrets) stay on the host.
+`[packages]`, `[lynis]`, `[hetzner]` and plugins have no rollback: undo those by
+hand (packages, the Hetzner firewall in the console, what the plugin did).
 
 Before you run it on a live host:
 
