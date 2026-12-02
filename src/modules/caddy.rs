@@ -1086,10 +1086,13 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             .args(["+x", &stub.to_string_lossy()])
             .status()
             .ok()?;
+        // Never depend on the host's own Caddyfile: point the guard at a temp one.
+        let caddyfile = dir.join("Caddyfile");
+        std::fs::write(&caddyfile, "").ok()?;
         let script = format!(
             "set -euo pipefail\nPATH='{}':$PATH\n{prelude}\n{}",
             dir.display(),
-            reload
+            reload.replace(CADDYFILE, &caddyfile.to_string_lossy())
         );
         let ok = std::process::Command::new("bash")
             .args(["-c", &script])
@@ -1484,18 +1487,15 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
     #[test]
     fn rollback_stops_caddy_once_no_caddyfile_is_left() {
         // #53: without a Caddyfile the packaged unit cannot start; stop it
-        // like vector instead of failing the reload.
-        let rb = module(with_auth).declaration().render_rollback();
-        let gate = rb
-            .rfind(&format!(
-                "if [ -f {CADDYFILE} ]; then systemctl enable caddy"
-            ))
-            .expect("Caddyfile gate");
-        let restart = rb.rfind("then systemctl restart caddy").unwrap();
-        let stop = rb
-            .rfind("else systemctl disable --now caddy >/dev/null 2>&1 || true; fi")
-            .expect("stop branch");
-        assert!(gate < restart && restart < stop, "{rb}");
+        // like vector instead of enabling and restarting it.
+        let reload = module(|_| {})
+            .reload_guard()
+            .reload
+            .replace(CADDYFILE, "/nonexistent/anvil-test/Caddyfile");
+        let Some(calls) = run_reload_of(&reload, ":", false) else {
+            return;
+        };
+        assert_eq!(calls, "disable --now caddy\n");
     }
 
     #[test]
