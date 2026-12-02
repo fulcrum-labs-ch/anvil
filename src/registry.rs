@@ -215,14 +215,19 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
 }
 
 /// Read-only: one `entry <name> <meta> <script>` line per entry directory,
-/// name and `meta` base64-encoded (`-` when missing or empty) so no byte
-/// from the host can start a line of its own; `<script>` is 1 when
-/// `rollback.sh` exists. Ends with [`DONE`].
+/// hidden ones included, name and `meta` base64-encoded (`-` when missing or
+/// empty) so no byte from the host can start a line of its own; `<script>`
+/// is 1 when `rollback.sh` exists. Ends with [`DONE`]. A registry path that
+/// is there but not a plain directory fails: it is not a fresh host.
 pub fn render_list() -> String {
     let mut s = prologue("list");
     s.push_str(&format!(
-        "if [ -d \"$__d\" ]; then\n\
-         for __e in \"$__d\"/*; do\n\
+        "if [ -L \"$__d\" ] || {{ [ -e \"$__d\" ] && [ ! -d \"$__d\" ]; }}; then\n\
+         \x20 echo \"anvil: $__d is not a directory\" >&2\n\
+         \x20 exit 1\n\
+         fi\n\
+         if [ -d \"$__d\" ]; then\n\
+         for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
          \x20 [ -d \"$__e\" ] || continue\n\
          \x20 __n=$(printf '%s' \"${{__e##*/}}\" | base64 -w0)\n\
          \x20 __m=-\n\

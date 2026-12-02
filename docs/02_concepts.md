@@ -89,7 +89,11 @@ reached on this host: `meta` (anvil version, time, class, config file name,
 a fingerprint of the module's rollback) and that rollback as `rollback.sh`.
 It is written before a module's first change; if it cannot be written, the
 module is reported `failed` and nothing is changed. A rollback that completed
-removes the module's entry. Secrets stay out: a rollback that would need one
+normally removes the module's entry. It stays when the recorded rollback is
+not the one that ran (the record came from a wider config, for example an
+account since dropped from `[users]`), and for `netcup` and the modules
+without a rollback (`packages`, `lynis`, `hetzner`, plugins), which wait for
+an explicit acknowledgement. Secrets stay out: a rollback that would need one
 (`[github_runner]` with a `remove_token`) and the modules that run on your
 machine (`hetzner`, `netcup`) keep `meta` only.
 
@@ -101,7 +105,9 @@ Two different wishes, two different ways:
   anvil from managing it; the service, its files and its secrets stay. `apply`,
   `check`, `status` and `diff` therefore list every module recorded on the host
   that is no longer in the config ("no longer in the config"), with its class
-  and the way out. For now that way out is: put the section back, run
+  and the way out. "In the config" means the resolved plan: a module a
+  `profile` still enables stays managed after its section is deleted, and
+  leaves the plan only when the profile no longer enables it. For now that way out is: put the section back, run
   `anvil rollback --only <module>`, then delete the section. `check` exits `1`
   while an app (a service with data) is in that list. Access and hardening
   modules are listed as left in place: anvil never takes those off a host

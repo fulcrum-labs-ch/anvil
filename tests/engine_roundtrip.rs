@@ -877,6 +877,8 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
     let (ok, _) = registry_run(&state, &render_record(&[&app, &local], Path::new("h.toml")));
     assert!(ok);
     fs::create_dir_all(format!("{state}/applied/evil\nentry x - 1")).unwrap();
+    fs::create_dir_all(format!("{state}/applied/.retired")).unwrap();
+    fs::create_dir_all(format!("{state}/applied/..x")).unwrap();
     fs::write(format!("{state}/applied/not-a-dir"), "x").unwrap();
 
     let (ok, out) = registry_run(&state, &render_list());
@@ -884,13 +886,31 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
     let mut listed = parse_list(&out);
     listed.sort_by(|a, b| a.id.cmp(&b.id));
     let ids: Vec<&str> = listed.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, ["demo", "evil\nentry x - 1", "hetzner"]);
-    assert!(listed[0].has_script && !listed[2].has_script);
-    assert_eq!(listed[0].class.as_deref(), Some("app"));
-    assert_eq!(listed[0].config.as_deref(), Some("h.toml"));
-    assert!(listed[0]
+    // Hidden entries too (reported as unreadable later); not `.`, `..`, `.lock`.
+    assert_eq!(
+        ids,
+        ["..x", ".retired", "demo", "evil\nentry x - 1", "hetzner"]
+    );
+    assert!(listed[2].has_script && !listed[4].has_script);
+    assert_eq!(listed[2].class.as_deref(), Some("app"));
+    assert_eq!(listed[2].config.as_deref(), Some("h.toml"));
+    assert!(listed[2]
         .applied_at
         .as_deref()
         .is_some_and(|t| t.ends_with('Z')));
-    assert_eq!(listed[1].class, None, "no meta");
+    assert_eq!(listed[3].class, None, "no meta");
+
+    // A registry path that is not a plain directory is no fresh host.
+    for (name, link) in [("file", false), ("link", true)] {
+        let other = format!("{}/state", scratch(&format!("list-{name}")));
+        fs::create_dir_all(&other).unwrap();
+        if link {
+            std::os::unix::fs::symlink(format!("{state}/applied"), format!("{other}/applied"))
+                .unwrap();
+        } else {
+            fs::write(format!("{other}/applied"), "x").unwrap();
+        }
+        let (ok, out) = registry_run(&other, &render_list());
+        assert!(!completed(ok, &out), "{name}: {out}");
+    }
 }

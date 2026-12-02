@@ -3063,7 +3063,7 @@ fn every_connecting_command_lists_what_left_the_config() {
             (
                 "itsaplan",
                 "app",
-                "to remove it: put its section back, run `anvil rollback --only itsaplan`",
+                "to remove it: put its section back, run `anvil rollback --only itsaplan -c ",
             ),
             ("kernel", "hardening", "left in place; to undo it"),
             ("packages", "no-rollback", "anvil cannot undo this"),
@@ -3080,6 +3080,9 @@ fn every_connecting_command_lists_what_left_the_config() {
             !block.contains("    sshd "),
             "{cmd}: sshd is in the plan\n{out}"
         );
+        // The suggested rollback acts on the config and host inspected.
+        let target = format!(" -c '{}' --host '10.0.0.9'`", cfg.display());
+        assert_eq!(block.matches(&target).count(), 2, "{cmd}:\n{out}");
 
         let (_, out, _) = run_left(
             &format!("left-{cmd}-json"),
@@ -3213,6 +3216,18 @@ fn registry_listing_edge_cases() {
     assert_eq!(code, Some(1));
     assert!(
         out.contains("could not read the registry: the registry listing did not complete"),
+        "{out}"
+    );
+    // The reason comes from the host: shown inert.
+    let (code, out) = run(
+        "edge-ctl",
+        "printf 'bad\\033[2Jx\\n' >&2; exit 1",
+        "echo 'OK: x'",
+        &["check"],
+    );
+    assert_eq!(code, Some(1));
+    assert!(
+        out.contains("could not read the registry: bad?[2Jx") && !out.contains('\u{1b}'),
         "{out}"
     );
     // diff: a host whose files cannot be read fails, the registry read fine.

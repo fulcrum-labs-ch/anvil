@@ -111,16 +111,18 @@ An unreadable host yields `{ "host": …, "error": … }` and exit `1`.
 `apply`, `check`, `status` and `diff` first read the host's record of what
 anvil applied (`/var/lib/anvil/applied`, see
 [02_concepts.md](02_concepts.md#removing-a-section-versus-going-back)) and list
-every module recorded there that is no longer in the config, also when the
-config has no modules left. Nothing is removed:
+every module recorded there that is no longer in the resolved plan (a module a
+`profile` enables stays in it after its section is deleted), also when the
+config has no modules left. The suggested `rollback` names the config and host
+that were inspected. Nothing is removed:
 
 ```text
 == host 10.0.0.9 ==
   no longer in the config:
     itsaplan       app         applied 2026-11-30T10:00:00Z from harden.toml, anvil 0.1.0
-                               to remove it: put its section back, run `anvil rollback --only itsaplan`, then delete the section
+                               to remove it: put its section back, run `anvil rollback --only itsaplan -c 'harden.toml' --host '10.0.0.9'`, then delete the section
     kernel         hardening   applied 2026-11-30T10:00:00Z from harden.toml, anvil 0.1.0
-                               left in place; to undo it: put its section back and run `anvil rollback --only kernel`
+                               left in place; to undo it: put its section back and run `anvil rollback --only kernel -c 'harden.toml' --host '10.0.0.9'`
 ```
 
 | Class | `action` | Exit code |

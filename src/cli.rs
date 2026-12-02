@@ -836,7 +836,7 @@ fn apply_host(
     plan: &[String],
 ) -> HostApplyReport {
     // The registry is read in a step of its own, before any probe (#39).
-    let left = read_left(host, plan, timeout);
+    let left = read_left(host, plan, config, timeout);
     let mut failed: Vec<&'static str> = Vec::new();
     let mut outcomes: Vec<ApplyOutcome> = Vec::new();
     let mut unrecorded: Vec<&registry::Entry> = Vec::new();
@@ -1121,7 +1121,9 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
 /// resolved plan. Everything but `class` and `action` came from the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Left {
-    /// The entry's id, made inert for display.
+    /// The entry's id as the host named it, for machine output.
+    id: String,
+    /// The same id, made inert and cut for a terminal.
     module: String,
     /// A [`crate::modules::Class`] string, `unknown` or `unreadable`.
     class: &'static str,
@@ -1135,10 +1137,10 @@ struct Left {
 }
 
 /// Host text made inert for a terminal: control characters become `?`,
-/// and it is cut to 64 characters.
-fn inert(s: &str) -> String {
+/// and it is cut to `max` characters.
+fn inert(s: &str, max: usize) -> String {
     s.chars()
-        .take(64)
+        .take(max)
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
 }
@@ -1158,8 +1160,9 @@ fn by_hand(id: &str) -> &'static str {
 /// order, `--only` ignored), sorted by id. Ids from the host are untrusted:
 /// one outside `^[A-Za-z0-9_:-]+$` is reported as unreadable, one this anvil
 /// has no module for as unknown. Step 2 of #39 removes nothing, so the
-/// way out for an app is the manual one.
-fn left_config(plan: &[String], listed: &[registry::Listed]) -> Vec<Left> {
+/// way out for an app is the manual one; `target` (` -c <config> --host
+/// <host>`, escaped) makes the suggested rollback act on what was inspected.
+fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Vec<Left> {
     use crate::modules::Class;
     let mut left: Vec<Left> = listed
         .iter()
@@ -1172,7 +1175,7 @@ fn left_config(plan: &[String], listed: &[registry::Listed]) -> Vec<Left> {
             if valid && plan.iter().any(|p| p == id) {
                 return None;
             }
-            let show = |v: &Option<String>| v.as_deref().map_or("?".into(), inert);
+            let show = |v: &Option<String>| v.as_deref().map_or("?".into(), |v| inert(v, 64));
             let version = show(&e.version);
             let origin = format!(
                 "applied {} from {}, anvil {version}",
@@ -1194,7 +1197,7 @@ fn left_config(plan: &[String], listed: &[registry::Listed]) -> Vec<Left> {
                 Some(Class::App) => (
                     "app",
                     "remove",
-                    format!("to remove it: put its section back, run `anvil rollback --only {id}`, then delete the section"),
+                    format!("to remove it: put its section back, run `anvil rollback --only {id}{target}`, then delete the section"),
                 ),
                 Some(Class::NoRollback) => (
                     "no-rollback",
@@ -1204,34 +1207,43 @@ fn left_config(plan: &[String], listed: &[registry::Listed]) -> Vec<Left> {
                 Some(c) => (
                     c.as_str(),
                     "keep",
-                    format!("left in place; to undo it: put its section back and run `anvil rollback --only {id}`"),
+                    format!("left in place; to undo it: put its section back and run `anvil rollback --only {id}{target}`"),
                 ),
             };
             Some(Left {
-                module: inert(id),
+                id: id.to_string(),
+                module: inert(id, 64),
                 class,
-                applied_at: e.applied_at.as_deref().map(inert),
+                applied_at: e.applied_at.as_deref().map(|v| inert(v, 64)),
                 action,
                 origin,
                 todo,
             })
         })
         .collect();
-    left.sort_by(|a, b| a.module.cmp(&b.module));
+    left.sort_by(|a, b| a.id.cmp(&b.id));
     left
 }
 
 /// Read the host's registry in a step of its own: the modules recorded there
-/// that left `plan`. `Err` is the reason the listing failed.
+/// that left `plan` of `config`. `Err` is the reason the listing failed.
 fn read_left(
     host: &HostSpec,
     plan: &[String],
+    config: &Path,
     timeout: Option<Duration>,
 ) -> std::result::Result<Vec<Left>, String> {
+    let target = format!(
+        " -c {} --host {}",
+        crate::escape::shell_escape(&config.to_string_lossy()),
+        crate::escape::shell_escape(&host.address)
+    );
     match exec_script(host, &registry::render_list(), false, timeout) {
-        Ok(out) if registry::completed(out.success(), &out.stdout) => {
-            Ok(left_config(plan, &registry::parse_list(&out.stdout)))
-        }
+        Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(left_config(
+            plan,
+            &registry::parse_list(&out.stdout),
+            &target,
+        )),
         Ok(out) if out.success() => Err("the registry listing did not complete".into()),
         Ok(out) => Err(remote_error(&out)),
         Err(e) => Err(e.to_string()),
@@ -1250,8 +1262,9 @@ fn print_left(left: &std::result::Result<Vec<Left>, String>) {
             }
         }
         Err(e) => println!(
-            "  {:<14} failed: could not read the registry: {e}",
-            "registry"
+            "  {:<14} failed: could not read the registry: {}",
+            "registry",
+            inert(e, 200)
         ),
     }
 }
@@ -1262,7 +1275,7 @@ fn left_json(left: &std::result::Result<Vec<Left>, String>) -> Option<serde_json
         l.iter()
             .map(|e| {
                 json!({
-                    "module": e.module,
+                    "module": e.id,
                     "class": e.class,
                     "applied_at": e.applied_at,
                     "action": e.action,
@@ -1346,7 +1359,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         &modules,
         args.parallel,
         args.timeout,
-        Some(&plan.order),
+        Some((&plan.order, &args.config)),
     );
     nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
@@ -1552,13 +1565,14 @@ struct HostStatus {
 /// Probe every module on every host (shared by check, status and
 /// `report --check`). Probes are rendered once (pure); the fan-out only ships
 /// strings.
-/// With `plan`, the host's registry is read first, in a step of its own.
+/// With `plan` (its order and config path), the host's registry is read
+/// first, in a step of its own.
 fn probe_fleet(
     hosts: &[&HostSpec],
     mods: &[&dyn Module],
     parallel: u32,
     timeout: Option<u64>,
-    plan: Option<&[String]>,
+    plan: Option<(&[String], &Path)>,
 ) -> Vec<HostStatus> {
     let probes: Vec<(&'static str, String, bool)> = mods
         .iter()
@@ -1569,7 +1583,7 @@ fn probe_fleet(
         .collect();
     fanout(hosts, parallel, |host| HostStatus {
         host: host.address.clone(),
-        left: plan.map(|p| read_left(host, p, timeout.map(Duration::from_secs))),
+        left: plan.map(|(p, c)| read_left(host, p, c, timeout.map(Duration::from_secs))),
         modules: probes
             .iter()
             .map(|(id, script, local)| {
@@ -1590,7 +1604,7 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
         &selected(&plan, &[]),
         args.parallel,
         args.timeout,
-        Some(&plan.order),
+        Some((&plan.order, &args.config)),
     );
     nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
@@ -1730,7 +1744,7 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
     // Every host's registry first: an empty plan needs all of them (#39).
     let lefts: Vec<_> = hosts
         .iter()
-        .map(|h| read_left(h, &plan.order, timeout))
+        .map(|h| read_left(h, &plan.order, &args.config, timeout))
         .collect();
     nothing_to_do(&plan, lefts.iter())?;
     // A module that left the config does not change diff's exit code; a
@@ -2616,7 +2630,7 @@ mod tests {
             "",
         ];
         let entries: Vec<_> = ids.iter().map(|i| listed(i)).collect();
-        let got: Vec<(String, &str, &str)> = super::left_config(&plan, &entries)
+        let got: Vec<(String, &str, &str)> = super::left_config(&plan, &entries, "")
             .into_iter()
             .map(|l| (l.module, l.class, l.action))
             .collect();
@@ -2644,17 +2658,17 @@ mod tests {
         let mut e = listed("itsaplan");
         e.config = Some("h\u{1b}[2J.toml".into());
         e.version = None;
-        let l = &super::left_config(&[], &[e])[0];
+        let l = &super::left_config(&[], &[e], " -c 'h.toml' --host 'h'")[0];
         assert_eq!(
             l.origin,
             "applied 2026-11-30T10:00:00Z from h?[2J.toml, anvil ?"
         );
         assert_eq!(
             l.todo,
-            "to remove it: put its section back, run `anvil rollback --only itsaplan`, then delete the section"
+            "to remove it: put its section back, run `anvil rollback --only itsaplan -c 'h.toml' --host 'h'`, then delete the section"
         );
         assert_eq!(l.applied_at.as_deref(), Some("2026-11-30T10:00:00Z"));
-        let todo = |id: &str| super::left_config(&[], &[listed(id)])[0].todo.clone();
+        let todo = |id: &str| super::left_config(&[], &[listed(id)], "")[0].todo.clone();
         assert_eq!(
             todo("sshd"),
             "left in place; to undo it: put its section back and run `anvil rollback --only sshd`"
@@ -2664,7 +2678,11 @@ mod tests {
         assert!(todo("lynis").ends_with(": the lynis package"));
         assert!(todo("plugin::p").ends_with(": whatever the plugin's apply.sh changed"));
         assert!(todo("retired").starts_with("recorded by anvil 0.1.0, which has a module"));
-        assert_eq!(super::inert(&"x".repeat(80)).len(), 64);
+        assert_eq!(super::inert(&"x".repeat(80), 64).len(), 64);
+        // Machine output keeps the id whole; only the display is cut.
+        let long = format!("plugin::{}", "p".repeat(80));
+        let l = &super::left_config(&[], &[listed(&long)], "")[0];
+        assert_eq!((l.id.as_str(), l.module.len()), (long.as_str(), 64));
     }
     #[test]
     fn only_a_rollback_that_undoes_the_module_clears_its_entry() {
