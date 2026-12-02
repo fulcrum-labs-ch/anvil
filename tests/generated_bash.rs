@@ -707,6 +707,8 @@ fn dry_run_scripts_never_show_a_config_secret() {
                 shown.push_str(&format!("\n# {}\n{}", m.id(), d.redact(&s)));
                 raw.push_str(&s);
             }
+            // Sent with the real rollback, never shown (#49).
+            raw.push_str(&d.rollback_prelude());
         }
     }
     for s in SENTINELS {
@@ -719,6 +721,23 @@ fn dry_run_scripts_never_show_a_config_secret() {
         let ctx = &shown[i.saturating_sub(300)..(i + 80).min(shown.len())];
         panic!("a secret survives redaction:\n{ctx}");
     }
+}
+
+/// #49: a rendered rollback is shown, fingerprinted and stored; no config
+/// secret may be in one. A secret it needs goes in `rollback_prelude`, which
+/// only the real run sends.
+#[test]
+fn rendered_rollbacks_never_carry_a_config_secret() {
+    let mut leaks = Vec::new();
+    for c in &sentinel_configs() {
+        for m in &Plan::build(c).expect("plan").modules {
+            let rb = m.declaration().render_rollback();
+            for s in SENTINELS.iter().filter(|s| rb.contains(*s)) {
+                leaks.push(format!("{} renders {s}", m.id()));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "secrets in rendered rollbacks: {leaks:?}");
 }
 
 /// #39: a stored rollback lives on the host, root-only, for as long as the

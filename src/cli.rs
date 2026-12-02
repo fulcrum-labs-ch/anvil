@@ -1694,7 +1694,9 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                 let script = decl.render_rollback();
                 let shown = decl.redact(&script);
                 let stored = registry::fingerprinted(&decl);
-                (m.id(), script, decl.runs_locally, shown, stored)
+                // The prelude (#49) only travels with the real run, never shown.
+                let sent = decl.rollback_prelude() + &script;
+                (m.id(), sent, decl.runs_locally, shown, stored)
             })
             .collect();
 
