@@ -105,10 +105,12 @@ Two different wishes, two different ways:
   anvil from managing it; the service, its files and its secrets stay. `apply`,
   `check`, `status` and `diff` therefore list every module recorded on the host
   that is no longer in the config ("no longer in the config"), with its class
-  and the way out. If the section you put back differs from the one that was
-  applied, run `apply --only <module>` (with the same `-c` and `--host`) before
-  `rollback`, so the record matches the rollback that runs; otherwise the
-  record stays. "In the config" means the resolved plan: a module a
+  and the way out. Put the section back exactly as it was applied: then the
+  rollback is the one recorded, and the record goes with it. Do not `apply`
+  a different section first: a narrower one (an account or runner left out)
+  would replace the record, and what it left out would stay on the host with
+  nothing tracking it. A rollback from a section that differs keeps the record,
+  so the module stays listed. "In the config" means the resolved plan: a module a
   `profile` still enables stays managed after its section is deleted, and
   leaves the plan only when the profile no longer enables it. For now that way out is: put the section back, run
   `anvil rollback --only <module>`, then delete the section. `check` exits `1`
