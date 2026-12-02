@@ -538,12 +538,15 @@ needs `tailscale`). Recovery from a mistake is the SCP console.
 
 | Field | Default |
 |---|---|
-| `version` | `"0.23.0"`. The `.deb` is SHA-256-verified before install; another version needs `sha256_amd64` and `sha256_arm64` (from the release's `checksums.txt`) |
+| `version` | `"0.29.8"`. The `.deb` is SHA-256-verified before install; another version needs `sha256_amd64` and `sha256_arm64` (from the release's `checksums.txt`) |
 | `server_url` | `""` (validated URL) |
-| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP; use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise) |
+| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP; use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits up to 90 s for headscale to answer there (`/health`, or the bind alone with Let's Encrypt) and fails the guarded reload otherwise |
 | `db_path` | `"/var/lib/headscale/db.sqlite"` |
 | `base_domain` | `"headscale.internal"` — MagicDNS suffix (`<node>.<base_domain>`); must not contain the `server_url` host |
-| `acl_policy` / `acl_policy_path` | – (inline HuJSON, or a file to install) |
+| `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them as PEM (checked before the restart; a mismatched pair shows up as headscale not serving). With `headplane`, keep the key out of `/etc/headscale`, which Headplane's container mounts |
+| `tls_letsencrypt_hostname` | – : headscale gets a Let's Encrypt certificate for this name itself; must be the `server_url` host; not with `tls_cert_path` |
+| `tls_letsencrypt_challenge_type` | `"HTTP-01"` (headscale binds port 80; refused next to `[tls]` or a `[caddy]` on 80) or `"TLS-ALPN-01"` (on `listen_addr`, which must then use port 443) |
+| `acl_policy` / `acl_policy_path` | – (inline HuJSON anvil installs, or the path of a policy file already on the host); headscale's policy v2 syntax: users as `name@`, `*` means tailnet addresses |
 | `auth_keys` | `[]` — `{ name, reusable = false, expiration = "24h", tags = [], ephemeral = false }`; see below |
 | `headplane` | `false` (web UI) |
 | `headplane_version` | – |
@@ -561,11 +564,11 @@ yourself, e.g.
 `TAILSCALE_AUTH_KEY=$(ssh admin@headscale-host sudo cat /var/lib/headscale/preauth-servers.key)`,
 then `anvil apply` there with `[tailscale] auth_key = "${TAILSCALE_AUTH_KEY}"`.
 
-anvil configures no TLS in headscale itself, and Tailscale clients need
-`https://` on `server_url` (`validate` warns about `http://`). Front it with
-`[caddy]`, keep headscale on loopback, and open only 80/tcp and 443/tcp
-(`[caddy]` does that in ufw; add them in the provider firewall too). 8080 and
-the loopback-only gRPC (50443) and metrics (9090) ports stay closed:
+Tailscale clients need `https://` on `server_url` (`validate` warns about
+`http://`). Either front headscale with `[caddy]`, keep it on loopback, and
+open only 80/tcp and 443/tcp (`[caddy]` does that in ufw; add them in the
+provider firewall too). 8080 and the loopback-only gRPC (50443) and metrics
+(9090) ports stay closed:
 
 ```toml
 [headscale]
@@ -578,6 +581,31 @@ base_domain = "tailnet.example.com"
 domain = "headscale.example.com"
 upstream = "127.0.0.1:8080"
 ```
+
+Or let headscale serve TLS itself on `listen_addr = "0.0.0.0:443"`, with
+your own certificate (`tls_cert_path`/`tls_key_path`) or a Let's Encrypt one
+(`tls_letsencrypt_hostname`), on a port `[caddy]`/`[tls]` do not use. Open 443/tcp, and 80/tcp for the default
+`HTTP-01` challenge, in `[firewall]` and the provider firewall yourself.
+
+Upgrading `version`: headscale migrates its database one minor release at a
+time (0.27 → 0.28 → 0.29) and never back, so apply the latest patch of each
+minor in between. Every probe and apply first checks, read-only and before
+writing anything, that `version` can open the database at `db_path` (also
+when only `db_path` changed), and refuses a skipped minor, a downgrade, or a
+target it cannot parse. It steps from the minor that last served that
+`db_path` (recorded in the root-owned `/var/lib/anvil/headscale-served`
+once headscale answers after a clean restart, i.e. after its migrations
+ran), so a package that was installed but never served does not count; a
+daemon still running a replaced binary shows as drift and is restarted. The
+record also keeps the highest minor ever started on that database (it may
+have migrated it without serving), and no downgrade goes below it. Without a record (hosts
+set up before it) it takes the installed package's version only while
+headscale runs that binary with this database open, and otherwise refuses:
+start headscale on its installed version once, then apply again. The record
+does not identify the database's contents: after restoring an older backup
+over `db_path`, delete `/var/lib/anvil/headscale-served`, pin `version` to
+the release that made the backup, apply so headscale serves it, then step up
+again one minor at a time.
 
 ### `[tailscale]`
 
