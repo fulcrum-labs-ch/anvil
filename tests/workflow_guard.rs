@@ -194,43 +194,15 @@ impl Job<'_> {
         // Job properties share one indentation; anything deeper (e.g. `env:`
         // children) is not the job's own `runs-on`.
         let prop_indent = self.props.first()?.0;
-        let (pos, rest) = self
-            .props
-            .iter()
-            .enumerate()
-            .find_map(|(i, (indent, text))| {
-                if *indent != prop_indent {
-                    return None;
-                }
-                split_key(text).and_then(|(key, rest)| (key == "runs-on").then_some((i, rest)))
-            })?;
-
-        // Every line under `runs-on:` so block maps, block lists and folded
-        // scalars are judged (and reported) whole.
-        let mut target_lines = vec![rest];
-        for (indent, text) in &self.props[pos + 1..] {
-            if *indent <= prop_indent {
-                break;
-            }
-            target_lines.push(text.trim());
-        }
-        let target = target_lines.join(" ").trim().to_string();
+        let target = self.prop_value(prop_indent, "runs-on")?;
 
         if github_hosted(&target) || fork_routed(&target) {
             return None;
         }
-        // shortcut: substring match on the job `if:`; an adversarial condition
-        // (`!fork` inside a string literal, `== false`) still passes. Upgrade
-        // to an expression parser if that ever matters.
-        let excluded = self.props.iter().any(|(indent, text)| {
-            *indent == prop_indent
-                && split_key(text).is_some_and(|(key, cond)| {
-                    key == "if"
-                        && cond.contains("!github.event.pull_request.head.repo.fork")
-                        && !cond.contains("||")
-                })
-        });
-        if excluded {
+        if self
+            .prop_value(prop_indent, "if")
+            .is_some_and(|cond| fork_excluded(&cond))
+        {
             return None;
         }
 
@@ -240,6 +212,54 @@ impl Job<'_> {
             self.name
         ))
     }
+
+    /// The whole value of the job's own `key:` — its line plus every deeper
+    /// line under it, so block maps, block lists, folded and multi-line plain
+    /// scalars are judged (and reported) whole.
+    fn prop_value(&self, prop_indent: usize, key: &str) -> Option<String> {
+        let (pos, rest) = self
+            .props
+            .iter()
+            .enumerate()
+            .find_map(|(i, (indent, text))| {
+                if *indent != prop_indent {
+                    return None;
+                }
+                split_key(text).and_then(|(k, rest)| (k == key).then_some((i, rest)))
+            })?;
+        let mut lines = vec![rest];
+        for (indent, text) in &self.props[pos + 1..] {
+            if *indent <= prop_indent {
+                break;
+            }
+            lines.push(text.trim());
+        }
+        Some(lines.join(" ").trim().to_string())
+    }
+}
+
+const NOT_FORK: &str = "!github.event.pull_request.head.repo.fork";
+
+/// Operands a fork-excluding `if:` may combine with `&&`. Anything else is
+/// rejected, even where it could not hurt.
+const IF_OPERANDS: [&str; 2] = [NOT_FORK, "github.event_name == 'pull_request'"];
+
+/// A job-level `if:` that is false for every fork PR: a `&&` chain of known
+/// operands, one of them the fork check, optionally quoted or in `${{ }}`.
+// shortcut: allow-list of exact operand spellings, not an expression parser; add a spelling to IF_OPERANDS when a workflow needs one.
+fn fork_excluded(cond: &str) -> bool {
+    let cond = ['"', '\'']
+        .iter()
+        .find_map(|q| cond.strip_prefix(*q)?.strip_suffix(*q))
+        .unwrap_or(cond);
+    // Not trimmed before this: text around `${{ }}`, even a space inside the
+    // quotes, turns the condition into a non-empty and so truthy string.
+    let cond = cond
+        .strip_prefix("${{")
+        .and_then(|c| c.strip_suffix("}}"))
+        .unwrap_or(cond);
+    let mut operands = cond.split("&&").map(str::trim);
+    operands.clone().any(|o| o == NOT_FORK) && operands.all(|o| IF_OPERANDS.contains(&o))
 }
 
 /// GitHub-hosted runner labels. A new hosted image needs adding here.
@@ -575,6 +595,67 @@ fn rejects_or_in_fork_exclusion() {
     let violations = check_workflow(&yaml);
     assert_eq!(violations.len(), 1, "{violations:?}");
     assert!(violations[0].starts_with("G-03"), "{violations:?}");
+}
+
+#[test]
+fn accepts_only_known_fork_exclusion_forms() {
+    const FORK: &str = "github.event.pull_request.head.repo.fork";
+    let accepted = [
+        format!("\"!{FORK}\""),
+        format!("'!{FORK}'"),
+        format!("${{{{ !{FORK} }}}}"),
+        format!("github.event_name == 'pull_request' && !{FORK}"),
+        format!("\"!{FORK} && github.event_name == 'pull_request'\""),
+        // A plain scalar may continue on the next line.
+        format!("github.event_name == 'pull_request' &&\n      !{FORK}"),
+    ];
+    for cond in accepted {
+        let yaml = pr_job(&format!(
+            "    runs-on: [self-hosted, netcup]\n    if: {cond}\n"
+        ));
+        let violations = check_workflow(&yaml);
+        assert!(violations.is_empty(), "{cond:?} -> {violations:?}");
+    }
+
+    // Each of these contains the fork check as a substring yet still runs
+    // fork code, or is a form the guard does not know: all fail closed.
+    let rejected = [
+        format!("github.event_name == '!{FORK}'"),
+        format!("\"!{FORK} == false\""),
+        format!("\"!{FORK}s_count\""),
+        format!("\"!(!{FORK})\""),
+        format!("\"!!{FORK}\""),
+        format!("github.event_name != 'pull_request' && !{FORK}.x"),
+        format!("contains('!{FORK}', 'fork')"),
+        // Text around `${{{{ }}}}` makes the condition a non-empty, truthy string.
+        format!("\"${{{{ !{FORK} }}}} \""),
+        format!("${{{{ !{FORK} }}}} && true"),
+        format!("${{{{ !{FORK} }}}}${{{{ '' }}}}"),
+        // A continuation line is part of the condition.
+        format!("github.event_name == 'pull_request' && !{FORK}\n      || always()"),
+        format!(">\n      !{FORK}"),
+        // Unknown operands are rejected, even where they could not hurt.
+        format!("always() && !{FORK}"),
+        "github.event_name == 'pull_request'".to_string(),
+        "always()".to_string(),
+        String::new(),
+    ];
+    for cond in rejected {
+        let yaml = pr_job(&format!(
+            "    runs-on: [self-hosted, netcup]\n    if: {cond}\n"
+        ));
+        let violations = check_workflow(&yaml);
+        assert_eq!(violations.len(), 1, "{cond:?} -> {violations:?}");
+        assert!(violations[0].starts_with("G-03"), "{cond:?}");
+    }
+}
+
+#[test]
+fn accepts_any_condition_on_a_hosted_job() {
+    // ci.yml's `mutants` form: the `if:` only matters off GitHub-hosted runners.
+    let yaml = pr_job("    runs-on: ubuntu-latest\n    if: github.event_name == 'pull_request'\n");
+    let violations = check_workflow(&yaml);
+    assert!(violations.is_empty(), "{violations:?}");
 }
 
 #[test]
