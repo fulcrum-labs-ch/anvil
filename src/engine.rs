@@ -304,8 +304,11 @@ impl Declaration {
                 inner(shell_escape(v)),
                 v.clone(),
             ] {
-                for (i, _) in script.match_indices(f.as_str()) {
-                    hide[i..i + f.len()].fill(true);
+                // Every start, not `match_indices`: it skips overlapping matches.
+                for (i, _) in script.char_indices() {
+                    if script[i..].starts_with(f.as_str()) {
+                        hide[i..i + f.len()].fill(true);
+                    }
                 }
             }
         }
@@ -1149,6 +1152,9 @@ mod tests {
         ] {
             assert_eq!(d.redact("1 abcdXYZW 2"), "1 <redacted> 2");
         }
+        // Overlapping occurrences of one secret (#58 review).
+        let d = sample().secret("abcdabcd");
+        assert_eq!(d.redact("x abcdabcdabcd y"), "x <redacted> y");
     }
 
     #[test]
