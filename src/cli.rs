@@ -1883,6 +1883,9 @@ create = [
   { name = "agent", ssh_authorized_keys = ["ssh-ed25519 AAAA... orca@mac"] },   # [coding_agents]
 ]
 
+# sudo: commands in their own pty, logged to a file, password cached 15 min.
+[sudo]
+
 [kernel]
 harden_network = true
 

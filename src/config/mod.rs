@@ -45,6 +45,8 @@ pub struct Config {
     #[serde(default)]
     pub users: Option<UsersSection>,
     #[serde(default)]
+    pub sudo: Option<SudoSection>,
+    #[serde(default)]
     pub kernel: Option<KernelSection>,
     #[serde(default)]
     pub kernel_modules: Option<KernelModulesSection>,
@@ -119,6 +121,7 @@ pub const MODULE_IDS: &[&str] = &[
     "fail2ban",
     "updates",
     "users",
+    "sudo",
     "kernel",
     "kernel_modules",
     "ssh_crypto",
@@ -210,6 +213,7 @@ impl Config {
         push!(self.fail2ban, "fail2ban");
         push!(self.updates, "updates");
         push!(self.users, "users");
+        push!(self.sudo, "sudo");
         push!(self.kernel, "kernel");
         push!(self.kernel_modules, "kernel_modules");
         push!(self.ssh_crypto, "ssh_crypto");
@@ -1135,6 +1139,22 @@ impl Config {
             }
             for s in &d.fallback_servers {
                 validate_ip("dns.fallback_servers", s)?;
+            }
+        }
+        if let Some(s) = &self.sudo {
+            // Lands inside a quoted sudoers value and a logrotate rule.
+            let ok = s.logfile.is_empty()
+                || (s.logfile.starts_with('/')
+                    && !s.logfile.ends_with('/')
+                    && s.logfile
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)));
+            if !ok {
+                return Err(invalid(
+                    "sudo.logfile",
+                    &s.logfile,
+                    "an absolute file path of letters, digits, '/', '.', '_' and '-' (or \"\" for none)",
+                ));
             }
         }
         if let Some(k) = &self.kernel {
@@ -3899,6 +3919,19 @@ mod tests {
         )
         .is_err());
 
+        // sudo.logfile lands in sudoers and a logrotate rule: plain absolute path.
+        validate_body("[sudo]").unwrap();
+        validate_body("[sudo]\nlogfile = \"\"").unwrap();
+        validate_body("[sudo]\nlogfile = \"/var/log/sudo/cmd-1.log\"").unwrap();
+        for bad in [
+            "sudo.log",
+            "/var/log/",
+            "/var/log/a b",
+            "/x\\\"\\nALL ALL=(ALL) ALL",
+        ] {
+            let body = format!("[sudo]\nlogfile = \"{bad}\"");
+            assert!(validate_body(&body).is_err(), "{bad:?}");
+        }
         // kernel.extra_sysctl key charset.
         validate_body("[kernel]\nextra_sysctl = { \"net.ipv4.tcp_syncookies\" = \"1\" }").unwrap();
         assert!(validate_body("[kernel]\nextra_sysctl = { \"bad key!\" = \"1\" }").is_err());

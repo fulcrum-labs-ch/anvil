@@ -17,7 +17,7 @@ and rollback key on them.
 Modules run in a topologically sorted order seeded by per-module waves:
 
 ```
-users → packages → sshd → ssh_crypto → kernel → kernel_modules → pam →
+users → sudo → packages → sshd → ssh_crypto → kernel → kernel_modules → pam →
 process → dns → suid → filesystem → auditd → crowdsec →
 firewall → docker / podman → apps_resources → tls → caddy → ci_resources → containers → forgejo → fail2ban → github_runner →
 forgejo_runner → headscale → tailscale → greptimedb → itsaplan → vector → beszel → restic → hetzner →
@@ -60,6 +60,10 @@ These constraints are **hard edges** that no `order_override` or
   `/etc/pam.d/`; root is never locked.
 - **users** — `useradd` missing accounts, `/etc/sudoers.d/<name>` drop-ins
   (mode `0440`), synced `~/.ssh/authorized_keys` (dir `0700`, file `0600`).
+- **sudo** — `Defaults use_pty`, `logfile=` and `timestamp_timeout=` in
+  `/etc/sudoers.d/99-anvil-defaults` (mode `0440`), checked with `visudo -cf`
+  and removed again if it does not parse; a logrotate rule for the log
+  file in `/etc/logrotate.d/anvil-sudo`.
 
 ## Network
 

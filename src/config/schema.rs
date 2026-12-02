@@ -231,6 +231,33 @@ pub struct UsersSection {
     pub order_override: OrderOverride,
 }
 
+// --- [sudo] (#13, CIS 5.3) --------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SudoSection {
+    /// `Defaults use_pty`: a command run through sudo gets its own pty.
+    #[serde(default = "t")]
+    pub use_pty: bool,
+    /// `Defaults logfile=`: absolute path; `""` leaves sudo's logging as is.
+    #[serde(default = "default_sudo_logfile")]
+    pub logfile: String,
+    /// `Defaults timestamp_timeout=`: minutes a password stays cached
+    /// (`0` asks every time).
+    #[serde(default = "default_sudo_timestamp_timeout")]
+    pub timestamp_timeout: u16,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
+fn default_sudo_logfile() -> String {
+    "/var/log/sudo.log".into()
+}
+
+fn default_sudo_timestamp_timeout() -> u16 {
+    15
+}
+
 // --- [kernel] (R28) ---------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

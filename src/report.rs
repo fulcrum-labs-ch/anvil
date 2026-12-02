@@ -51,6 +51,7 @@ const CIS_CATEGORIES: &[(&str, &str)] = &[
     ("ssh_crypto", "5 Access, Authentication and Authorization"),
     ("pam", "5 Access, Authentication and Authorization"),
     ("users", "5 Access, Authentication and Authorization"),
+    ("sudo", "5 Access, Authentication and Authorization"),
     ("suid", "6 System Maintenance"),
     ("restic", "6 System Maintenance"),
 ];
