@@ -85,6 +85,22 @@ const SELF_PROTECTION: &[(&str, &str)] = &[
     ("dev.tty.ldisc_autoload", "0"),
 ];
 
+/// The dotted spelling of a sysctl key. sysctl's own rule: when the first
+/// separator is `/`, `.` and `/` swap roles (`net/ipv4/conf/eth0.100/…`).
+fn dotted(key: &str) -> String {
+    match key.find(['.', '/']) {
+        Some(i) if key[i..].starts_with('/') => key
+            .chars()
+            .map(|c| match c {
+                '/' => '.',
+                '.' => '/',
+                c => c,
+            })
+            .collect(),
+        _ => key.to_string(),
+    }
+}
+
 pub struct KernelModule {
     cfg: KernelSection,
 }
@@ -103,10 +119,12 @@ impl KernelModule {
         // An `extra_sysctl` key replaces the built-in line instead of
         // following it: sysctl applies both in order, and a one-way key
         // (`unprivileged_bpf_disabled = 1`) would refuse the operator's value.
+        // The operator may spell it `kernel/unprivileged_bpf_disabled`.
+        let overridden: Vec<String> = c.extra_sysctl.keys().map(|k| dotted(k)).collect();
         let mut group = |comment: &str, pairs: &[(&str, &str)]| {
             lines.push(format!("# {comment}"));
             for &(k, v) in pairs {
-                if !c.extra_sysctl.contains_key(k) {
+                if !overridden.iter().any(|o| o == k) {
                     lines.push(format!("{k} = {v}"));
                 }
             }
@@ -297,27 +315,45 @@ mod tests {
     fn extra_sysctl_replaces_a_built_in_key() {
         // The built-in line must go, not just come first: sysctl applies both
         // in order and `unprivileged_bpf_disabled = 1` cannot be lowered again.
-        for value in ["0", "2"] {
-            let content = module(|c| {
-                c.extra_sysctl
-                    .insert("kernel.unprivileged_bpf_disabled".into(), value.into());
-            })
-            .desired_content();
-            let assigned: Vec<&str> = content
-                .lines()
-                .filter(|l| l.starts_with("kernel.unprivileged_bpf_disabled"))
-                .collect();
-            assert_eq!(
-                assigned,
-                [format!("kernel.unprivileged_bpf_disabled = {value}")]
-            );
-            // The rest of the group is untouched.
-            assert!(content.contains("net.core.bpf_jit_harden = 2"));
+        // sysctl also accepts the slash spelling of the same key.
+        for key in [
+            "kernel.unprivileged_bpf_disabled",
+            "kernel/unprivileged_bpf_disabled",
+        ] {
+            for value in ["0", "2"] {
+                let content = module(|c| {
+                    c.extra_sysctl.insert(key.into(), value.into());
+                })
+                .desired_content();
+                let assigned: Vec<&str> = content
+                    .lines()
+                    .filter(|l| l.contains("unprivileged_bpf_disabled"))
+                    .collect();
+                assert_eq!(assigned, [format!("{key} = {value}")]);
+                // The rest of the group is untouched.
+                assert!(content.contains("net.core.bpf_jit_harden = 2"));
+            }
         }
         // Without an override the built-in value stays.
         assert!(module(|_| {})
             .desired_content()
             .contains("kernel.unprivileged_bpf_disabled = 1"));
+    }
+
+    #[test]
+    fn dotted_follows_sysctls_separator_rule() {
+        assert_eq!(dotted("vm.swappiness"), "vm.swappiness");
+        assert_eq!(dotted("vm/swappiness"), "vm.swappiness");
+        assert_eq!(dotted("swappiness"), "swappiness");
+        // A slash-first key keeps a literal dot (a VLAN interface) apart.
+        assert_eq!(
+            dotted("net/ipv4/conf/eth0.100/rp_filter"),
+            "net.ipv4.conf.eth0/100.rp_filter"
+        );
+        assert_eq!(
+            dotted("net.ipv4.conf.eth0/100.rp_filter"),
+            "net.ipv4.conf.eth0/100.rp_filter"
+        );
     }
 
     #[test]

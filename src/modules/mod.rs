@@ -125,19 +125,21 @@ pub(crate) fn sysctl_snapshot(
     let state = crate::escape::shell_escape(&format!("/var/lib/anvil/sysctl-{module}.orig"));
     let dropin = crate::escape::shell_escape(dropin);
     let keys = crate::escape::shell_escape_join(keys);
-    // shortcut: the key is used as a regex, so its dots match any character;
-    // sysctl names that differ only there do not exist.
-    let recorded = format!("grep -qE \"^(# )?$__k( = |\\$)\" {state} 2>/dev/null");
+    // sysctl reads `a.b` and `a/b` as the same key, so a key recorded under
+    // one spelling must be found under the other: match either separator.
+    let re = "__re=${__k//[.\\/]/[.\\/]}";
+    let recorded = format!("grep -qE \"^(# )?$__re( = |\\$)\" {state} 2>/dev/null");
     let cmd = ManagedCommand::new(
         format!("snapshot pre-anvil sysctl values ({module})"),
         format!(
-            "{{ __miss=0; for __k in {keys}; do {recorded} || __miss=1; done; [ \"$__miss\" = 0 ]; }}"
+            "{{ __miss=0; for __k in {keys}; do {re}; {recorded} || __miss=1; done; [ \"$__miss\" = 0 ]; }}"
         ),
         format!(
             "mkdir -p /var/lib/anvil\n\
              for __k in {keys}; do\n\
+             \x20 {re}\n\
              \x20 if {recorded}; then continue; fi\n\
-             \x20 if grep -qE \"^$__k( |=)\" {dropin} 2>/dev/null || ! __v=$(sysctl -n \"$__k\" 2>/dev/null); then\n\
+             \x20 if grep -qE \"^$__re( |=)\" {dropin} 2>/dev/null || ! __v=$(sysctl -n \"$__k\" 2>/dev/null); then\n\
              \x20\x20 printf '# %s\\n' \"$__k\"\n\
              \x20 else\n\
              \x20\x20 printf '%s = %s\\n' \"$__k\" \"$__v\"\n\
@@ -739,6 +741,20 @@ mod tests {
         converge();
         assert_eq!(snapshot(), "# old.key\nnew.key = 0\n# gone.key\n");
         assert!(converged());
+
+        // The operator respells a key (`old.key` → `old/key`): sysctl reads
+        // both as one setting, so neither the recorded original nor the
+        // drop-in entry may be missed and the live value recaptured.
+        let (respelled, _) = sysctl_snapshot("kernel", dropin.to_str().unwrap(), &["old/key"]);
+        for (before, after) in [("old.key = 0\n", "old.key = 0\n"), ("", "# old/key\n")] {
+            std::fs::write(&state, before).unwrap();
+            assert!(bash(relocate(&respelled.converge)));
+            assert_eq!(snapshot(), after);
+            assert!(bash(format!(
+                "if {}; then exit 0; fi; exit 1",
+                relocate(&respelled.detect)
+            )));
+        }
         let _ = std::fs::remove_dir_all(&dir);
 
         let restore = rb
