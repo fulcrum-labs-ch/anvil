@@ -151,7 +151,7 @@ Nothing is removed:
 |---|---|---|
 | `app` (a service with data) | `remove` | `check` exits `1`; `apply` removes it (see above) |
 | `access`, `hardening`, `engine` | `keep` | unchanged; undo with `rollback --only` |
-| `no-rollback` (`packages`, `lynis`, `hetzner`, plugins), `netcup`, `unknown` | `clean-up` (`keep` for `netcup`) | unchanged; clean up, then acknowledge with `rollback --only` |
+| `no-rollback` (`packages`, `lynis`, `hetzner`, plugins), `netcup` (class `access`), `unknown` | `clean-up` | unchanged; clean up, then acknowledge with `rollback --only` |
 | `unreadable` | `clean-up` | unchanged |
 
 JSON and NDJSON documents carry a `left_config` array per host
@@ -180,8 +180,9 @@ can remove service users. Details: [02_concepts.md](02_concepts.md).
   symlink, unchanged since listed). For a module anvil cannot undo
   (`packages`, `lynis`, `hetzner`, plugins, `netcup`, an unknown id) nothing
   runs: the record is cleared as an acknowledgement, and the reason names what
-  to clean up by hand. A module recorded with `meta` only is refused: put its
-  section back first. Such modules join the order by their default wave.
+  to clean up by hand, with or without a stored script. Any other module
+  recorded with `meta` only is refused: put its section back first. Such
+  modules join the order by their default wave.
 - Refused (exit 1) when it would remove `users` the host logs in as; for a
   `users` that left the config, per host, from the accounts stored with its
   rollback.

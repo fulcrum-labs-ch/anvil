@@ -285,10 +285,13 @@ anvil apply/check/diff -c $WORK/containers.toml
 ssh ops@<host> curl -fsS http://127.0.0.1:18080             # must answer
 curl --max-time 5 http://<host>:18081                       # from YOUR machine: must fail (ufw filters it)
 ssh ops@<host> 'sudo -n docker run --rm alpine wget -T 5 http://deb.debian.org'   # informational only
-anvil apply -c $WORK/containers-gone.toml                  # exit 1: removal pending, nobody decided
+anvil apply -c $WORK/containers-gone.toml < /dev/null      # exit 1: removal pending, nobody decided
 anvil apply -c $WORK/containers-gone.toml --remove-apps    # removes the accept project
-ssh ops@<host> 'test ! -e anvil-compose-accept.service, compose.yaml, /var/lib/anvil/applied/containers;
-               docker volume ls: accept_data still there'
+ssh ops@<host> 'sudo -n test ! -e /etc/systemd/system/anvil-compose-accept.service'
+ssh ops@<host> 'sudo -n test ! -e /etc/anvil/compose/accept/compose.yaml'
+ssh ops@<host> 'sudo -n test ! -e /var/lib/anvil/applied/containers'
+ssh ops@<host> 'sudo -n docker volume ls -q' | grep -x accept_data              # the volume stays
+ssh ops@<host> 'sudo -n docker ps -aq --filter label=com.docker.compose.project=accept'   # must print nothing
 anvil apply -c $WORK/containers-gone.toml                  # exit 0, no app listed (baseline modules stay listed)
 anvil apply -c $WORK/containers.toml                       # the project back, for the rollback
 anvil rollback -c $WORK/containers.toml --only containers,docker

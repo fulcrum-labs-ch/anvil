@@ -937,37 +937,26 @@ fn apply_host(
     // Apps that left the config go first, from their stored rollbacks (#39).
     let mut removals = Vec::new();
     if !remove.is_empty() {
-        let ids: Vec<&str> = remove.iter().map(String::as_str).collect();
-        let hashes = match exec_script(host, &registry::render_hashes(&ids), false, timeout) {
-            Ok(out) if registry::completed(out.success(), &out.stdout) => {
-                Ok(registry::parse_hashes(&out.stdout, &ids))
-            }
-            Ok(out) => Err(inert(&remote_error(&out), 200)),
-            Err(e) => Err(inert(&e.to_string(), 200)),
-        };
         for id in removal_order(&remove) {
-            let skew = left
+            let listed = left
                 .as_ref()
                 .ok()
-                .and_then(|l| l.iter().find(|e| e.id == id))
+                .and_then(|l| l.iter().find(|e| e.id == id));
+            let skew = listed
                 .and_then(|e| e.version.as_deref())
                 .filter(|v| *v != env!("CARGO_PKG_VERSION"))
                 .map(|v| format!("; its stored rollback is from anvil {}", inert(v, 32)))
                 .unwrap_or_default();
-            let (status, reason) = match &hashes {
-                Err(e) => (
+            // The entry as listed before the decision: the runner refuses it
+            // if it changed since.
+            let (status, reason) = match listed.and_then(|e| e.hash.as_deref()) {
+                None => (
                     ApplyStatus::Failed,
-                    Some(format!("could not read its record: {e}")),
+                    Some("its record could not be read".into()),
                 ),
-                Ok(h) => match h.iter().find(|(e, _)| *e == id) {
-                    None => (
-                        ApplyStatus::Failed,
-                        Some("no longer recorded on this host".into()),
-                    ),
-                    Some((_, hash)) => match run_stored(host, &id, hash, timeout, &skew) {
-                        (ApplyStatus::Failed, r) => (ApplyStatus::Failed, r),
-                        (st, _) => (st, Some(format!("removed; kept: {}{skew}", kept_data(&id)))),
-                    },
+                Some(hash) => match run_stored(host, &id, hash, timeout, &skew) {
+                    (ApplyStatus::Failed, r) => (ApplyStatus::Failed, r),
+                    (st, _) => (st, Some(format!("removed; kept: {}{skew}", kept_data(&id)))),
                 },
             };
             if status == ApplyStatus::Failed {
@@ -1105,6 +1094,15 @@ fn apply_host(
         }
     }
 
+    // An app removed in this run is no longer waiting for removal.
+    let mut left = left;
+    if let Ok(l) = &mut left {
+        l.retain(|e| {
+            !removals
+                .iter()
+                .any(|(id, st, _)| *id == e.id && *st != ApplyStatus::Failed)
+        });
+    }
     HostApplyReport {
         host: host.address.clone(),
         left,
@@ -1198,11 +1196,29 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
         read_left(host, &plan.order, &args.config, timeout)
     });
     nothing_to_do(&plan, lefts.iter())?;
+    // For the question: each app, named with the anvil version of its stored
+    // rollback when that is not this one (it lacks later fixes).
     let pending: Vec<(String, Vec<String>)> = hosts
         .iter()
         .zip(&lefts)
-        .map(|(h, l)| (h.address.clone(), removable(l)))
-        .filter(|(_, a)| !a.is_empty())
+        .map(|(h, l)| {
+            let named = removable(l)
+                .into_iter()
+                .map(|id| {
+                    let v = l
+                        .as_ref()
+                        .ok()
+                        .and_then(|l| l.iter().find(|e| e.id == id))
+                        .and_then(|e| e.version.clone());
+                    match v.filter(|v| v != env!("CARGO_PKG_VERSION")) {
+                        Some(v) => format!("{id} (stored by anvil {})", inert(&v, 32)),
+                        None => id,
+                    }
+                })
+                .collect();
+            (h.address.clone(), named)
+        })
+        .filter(|(_, a): &(String, Vec<String>)| !a.is_empty())
         .collect();
     let unremovable: usize = lefts
         .iter()
@@ -1337,6 +1353,8 @@ struct Left {
     has_script: bool,
     /// The anvil version that recorded it, as the host said (untrusted).
     version: Option<String>,
+    /// The entry's hash when it was listed: a removal acts on exactly that.
+    hash: Option<String>,
 }
 
 /// The data an app keeps when it is removed (#39: data is always kept), for
@@ -1473,6 +1491,7 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                 todo,
                 has_script: e.has_script,
                 version: e.version.clone(),
+                hash: e.hash.clone(),
             })
         })
         .collect();
@@ -2234,6 +2253,9 @@ fn split_only(
                 "--only contains an empty entry (check for stray commas)".into(),
             ));
         }
+        if in_plan.contains(entry) || left.contains(entry) {
+            continue;
+        }
         if plan.order.iter().any(|id| id == entry) {
             in_plan.push(entry.clone());
         } else if entry
@@ -2438,6 +2460,12 @@ fn forget_hash(
     timeout: Option<Duration>,
 ) -> std::result::Result<(), String> {
     match exec_script(host, &registry::render_forget(id, hash), false, timeout) {
+        Ok(out)
+            if registry::completed(out.success(), &out.stdout)
+                && out.stdout.contains(registry::KEPT) =>
+        {
+            Err("its record changed since it was read, so it was kept".into())
+        }
         Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(()),
         Ok(out) if out.success() => Err("the delete step did not complete".into()),
         Ok(out) => Err(remote_error(&out)),
@@ -2673,11 +2701,17 @@ fn rollback_dry_run(
             RollbackStep::Left(id) => {
                 for host in hosts {
                     let shown = if acknowledges(id) {
-                        format!(
-                            "# acknowledgement: no script runs; the record is cleared.\n\
-                             # Clean up by hand: {}\n",
-                            ack_text(id)
-                        )
+                        match read_listed(host, timeout) {
+                            Ok(l) if l.iter().any(|e| e.id == *id) => format!(
+                                "# acknowledgement: no script runs; the record is cleared.\n\
+                                 # Clean up by hand: {}\n",
+                                ack_text(id)
+                            ),
+                            Ok(_) => {
+                                "# not recorded on this host: nothing to acknowledge\n".to_string()
+                            }
+                            Err(e) => format!("# could not read the host: {e}\n"),
+                        }
                     } else {
                         match exec_script(host, &registry::render_show(id), false, timeout) {
                             Ok(out) if registry::completed(out.success(), &out.stdout) => {
@@ -3198,6 +3232,7 @@ mod tests {
             class: Some("ignored: the class comes from this anvil".into()),
             config: Some("harden.toml".into()),
             has_script: true,
+            hash: Some("ab".repeat(32)),
         }
     }
 

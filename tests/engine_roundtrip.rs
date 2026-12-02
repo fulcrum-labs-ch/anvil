@@ -954,7 +954,7 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
 fn stored_rollbacks_run_only_when_trusted_and_unchanged() {
     use fulcrum_anvil::registry::{
         completed, parse_hashes, parse_show, render_forget, render_hashes, render_record,
-        render_run, render_show, rollback_completed, Entry,
+        render_run, render_show, rollback_completed, Entry, KEPT,
     };
     use std::path::Path;
     if !ready() {
@@ -1021,11 +1021,17 @@ fn stored_rollbacks_run_only_when_trusted_and_unchanged() {
     let (ok, out) = registry_run(&state, &render_run("bad", &bad_hash));
     assert!(!rollback_completed(ok, &out), "{out}");
 
-    // forget needs the same hash; the entry goes only then.
+    // forget needs the same hash; the entry goes only then, and a kept
+    // entry says so.
     let (ok, out) = registry_run(&state, &render_forget("demo", &"0".repeat(64)));
-    assert!(completed(ok, &out));
+    assert!(completed(ok, &out) && out.contains(KEPT), "{out}");
     assert!(Path::new(&format!("{state}/applied/demo")).exists());
     let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
-    assert!(completed(ok, &out));
+    assert!(completed(ok, &out) && !out.contains(KEPT), "{out}");
     assert!(!Path::new(&format!("{state}/applied/demo")).exists());
+    let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
+    assert!(
+        completed(ok, &out) && !out.contains(KEPT),
+        "absent: a no-op: {out}"
+    );
 }

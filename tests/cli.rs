@@ -3017,7 +3017,7 @@ fn listing(ids: &[&str]) -> String {
     let meta = "version=0.1.0\napplied_at=2026-11-30T10:00:00Z\nclass=x\nconfig=old.toml\n";
     let mut s: String = ids
         .iter()
-        .map(|id| format!("echo 'entry {} {} 1'; ", b(id), b(meta)))
+        .map(|id| format!("echo 'entry {} {} 1 {}'; ", b(id), b(meta), "ab".repeat(32)))
         .collect();
     s.push_str("echo 'anvil-registry: done'");
     s
@@ -3293,7 +3293,7 @@ fn left_rollback_shim_v(
     let hash = "ab".repeat(32);
     let list: String = entries
         .iter()
-        .map(|(id, s)| format!("echo 'entry {} {meta} {}'; ", b(id), u8::from(*s)))
+        .map(|(id, s)| format!("echo 'entry {} {meta} {} {hash}'; ", b(id), u8::from(*s)))
         .collect();
     let hashes: String = entries
         .iter()
@@ -3599,7 +3599,8 @@ fn apply_remove_apps_removes_only_apps_and_first() {
     let (code, v, log, _) = apply_left("rm-yes", &cfg, &entries, DONE_RUN, &["--remove-apps"]);
     assert_eq!(code, Some(0), "{v}\n{log}");
     // The list, then the removal, then the normal apply.
-    assert!(log.starts_with("list\nhashes\nrun\nforget\n"), "{log}");
+    // The record as listed before the decision: no second read.
+    assert!(log.starts_with("list\nrun\nforget\n"), "{log}");
     assert_eq!(log.matches("run\n").count(), 1, "only the app: {log}");
     let m = &v[0]["modules"][0];
     assert_eq!(
@@ -3845,26 +3846,21 @@ fn every_registry_step_must_finish_before_rollback_acts_on_it() {
 
 #[test]
 fn removal_by_apply_needs_its_record_and_names_an_older_script() {
-    let hash = "ab".repeat(32);
-    let cut = format!("printf 'itsaplan\\t%s\\n' '{hash}'");
+    use base64::Engine as _;
+    // A listed entry whose hash could not be read is not removed.
+    let entry = format!(
+        "echo 'entry {} - 1 -'; echo 'anvil-registry: done'",
+        base64::engine::general_purpose::STANDARD.encode("itsaplan")
+    );
     let (code, _, reason) = left_with(
-        "rm-hash-cut",
+        "rm-no-hash",
         "apply",
         "itsaplan",
-        &[("FAKE_HASHES", cut.as_str())],
+        &[("FAKE_LIST", entry.as_str())],
         env!("CARGO_PKG_VERSION"),
     );
     assert_eq!(code, Some(1));
-    assert!(reason.starts_with("could not read its record"), "{reason}");
-    let (code, _, reason) = left_with(
-        "rm-hash-none",
-        "apply",
-        "itsaplan",
-        &[("FAKE_HASHES", "echo 'anvil-registry: done'")],
-        env!("CARGO_PKG_VERSION"),
-    );
-    assert_eq!(code, Some(1));
-    assert_eq!(reason, "no longer recorded on this host");
+    assert_eq!(reason, "its record could not be read");
     // A stored script from another anvil is named, not refused.
     let (code, _, reason) = left_with("rm-skew", "apply", "itsaplan", &[], "0.0.9");
     assert_eq!(code, Some(0));
@@ -3929,12 +3925,25 @@ fn apply_asks_once_at_a_terminal() {
         return;
     }
     let cfg = one_host_cfg(&tmpdir(), "rm-tty.toml");
-    for (answer, removed, code) in [("y", true, 0), ("n", false, 0)] {
+    // The second app's stored rollback is from an older anvil: the question
+    // says so before anything runs.
+    for (answer, removed, code, version) in [
+        ("y", true, 0, "0.0.9"),
+        ("n", false, 0, env!("CARGO_PKG_VERSION")),
+    ] {
         let t = format!("rm-tty-{answer}");
-        let path = left_rollback_shim(&t, &[("itsaplan", true)], SCRIPT, DONE_RUN);
-        let cmd = format!("{} apply -c {}", bin(), cfg.display());
+        let path = left_rollback_shim_v(&t, &[("itsaplan", true)], SCRIPT, DONE_RUN, version);
+        // Paths travel in the environment: `script -c` runs a shell.
         let mut child = Command::new("script")
-            .args(["-q", "-e", "-c", &cmd, "/dev/null"])
+            .args([
+                "-q",
+                "-e",
+                "-c",
+                "\"$ANVIL_BIN\" apply -c \"$ANVIL_CFG\"",
+                "/dev/null",
+            ])
+            .env("ANVIL_BIN", bin())
+            .env("ANVIL_CFG", &cfg)
             .env("PATH", &path)
             .env("FAKE_REGISTRY", "body")
             .stdin(std::process::Stdio::piped())
@@ -3952,9 +3961,118 @@ fn apply_asks_once_at_a_terminal() {
             .unwrap();
         let out = child.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("Remove apps that left the config (itsaplan from 10.0.0.9)? Their data is kept. [y/N]"), "{answer}:\n{text}");
+        let named = if version == env!("CARGO_PKG_VERSION") {
+            "itsaplan".to_string()
+        } else {
+            format!("itsaplan (stored by anvil {version})")
+        };
+        assert!(
+            text.contains(&format!(
+                "Remove apps that left the config ({named} from 10.0.0.9)? Their data is kept. [y/N]"
+            )),
+            "{answer}:\n{text}"
+        );
         let log = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("log")).unwrap();
         assert_eq!(log.contains("run\n"), removed, "{answer}: {log}");
         assert_eq!(out.status.code(), Some(code), "{answer}:\n{text}");
+    }
+}
+
+#[test]
+fn round_one_fixes_of_the_removal_protocol() {
+    let v = env!("CARGO_PKG_VERSION");
+    let kept =
+        "echo 'anvil-registry: kept, changed since it was read'; echo 'anvil-registry: done'";
+    // A record that changed since it was read is kept, and said so.
+    let (code, _, reason) = left_with(
+        "fx-ack-kept",
+        "rollback",
+        "packages",
+        &[("FAKE_FORGET", kept)],
+        v,
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        reason,
+        "could not clear its record: its record changed since it was read, so it was kept"
+    );
+    let (code, _, reason) = left_with(
+        "fx-run-kept",
+        "rollback",
+        "itsaplan",
+        &[("FAKE_FORGET", kept)],
+        v,
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        reason,
+        "rolled back, but its record on the host was kept: its record changed since it was read, so it was kept"
+    );
+
+    // --only names a module twice: it runs once.
+    let cfg = one_host_cfg(&tmpdir(), "fx-dup.toml");
+    let (code, v_, log) = rollback_left_run(
+        "fx-dup",
+        &cfg,
+        &["--only", "itsaplan,itsaplan,sshd,sshd"],
+        left_rollback_shim("fx-dup", &[("itsaplan", true)], SCRIPT, DONE_RUN),
+    );
+    assert_eq!(code, Some(0), "{v_}");
+    assert_eq!(log.matches("run\n").count(), 1, "{log}");
+    assert_eq!(v_[0]["modules"].as_array().unwrap().len(), 2, "{v_}");
+
+    // An app removed in this run no longer waits for removal in the report.
+    let (code, v_, _, _) = apply_left(
+        "fx-report",
+        &cfg,
+        &[("itsaplan", true), ("kernel", true)],
+        DONE_RUN,
+        &["--remove-apps"],
+    );
+    assert_eq!(code, Some(0));
+    let left: Vec<&str> = v_[0]["left_config"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["module"].as_str().unwrap())
+        .collect();
+    assert_eq!(left, ["kernel"], "{v_}");
+    // ...but a failed removal still does.
+    let (_, v_, _, _) = apply_left(
+        "fx-report-fail",
+        &cfg,
+        &[("itsaplan", true)],
+        "echo 'FAILED: x'; exit 1",
+        &["--remove-apps"],
+    );
+    assert_eq!(v_[0]["left_config"][0]["module"], "itsaplan", "{v_}");
+}
+
+#[test]
+fn dry_run_previews_an_acknowledgement_only_for_a_recorded_entry() {
+    let cfg = one_host_cfg(&tmpdir(), "fx-dry-ack.toml");
+    for (t, entries, want) in [
+        (
+            "fx-dry-ack-yes",
+            &[("packages", true)][..],
+            "# acknowledgement: no script runs; the record is cleared.",
+        ),
+        (
+            "fx-dry-ack-no",
+            &[][..],
+            "# not recorded on this host: nothing to acknowledge",
+        ),
+    ] {
+        let out = Command::new(bin())
+            .env("PATH", left_rollback_shim(t, entries, SCRIPT, DONE_RUN))
+            .env("FAKE_REGISTRY", "body")
+            .args(["rollback", "--dry-run", "--only", "packages", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(want), "{t}:\n{stdout}");
+        let log = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("log")).unwrap();
+        assert_eq!(log, "list\n", "{t}: read only");
     }
 }

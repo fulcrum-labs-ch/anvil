@@ -315,6 +315,18 @@ impl Module for ContainersModule {
                  \x20 else\n\
                  \x20\x20 printf 'OK: compose project %s has no containers\\n' {project}\n\
                  \x20 fi\n\
+                 \x20 # Postcondition: the stops above are best effort; a project whose\n\
+                 \x20 # containers survive, or that docker cannot be asked about, is no\n\
+                 \x20 # finished rollback, so its record (#39) stays for a retry.\n\
+                 \x20 if command -v docker >/dev/null 2>&1; then\n\
+                 \x20\x20 if ! __cp=$(docker ps -aq --filter label=com.docker.compose.project={project}); then\n\
+                 \x20\x20\x20 printf 'FAILED: compose project %s: docker cannot say whether its containers are gone\\n' {project}\n\
+                 \x20\x20\x20 exit 1\n\
+                 \x20\x20 elif [ -n \"$__cp\" ]; then\n\
+                 \x20\x20\x20 printf 'FAILED: compose project %s still has containers\\n' {project}\n\
+                 \x20\x20\x20 exit 1\n\
+                 \x20\x20 fi\n\
+                 \x20 fi\n\
                  \x20 systemctl reset-failed {unit} >/dev/null 2>&1 || true\n\
                  \x20 rmdir {dir} {root} /etc/anvil 2>/dev/null || true\n\
                  fi\n"
@@ -631,6 +643,21 @@ mod tests {
         // Only a project rollback deletes: never one restored from backup.
         assert!(rb.contains(
             "if [ ! -f '/etc/anvil/compose/web/compose.yaml.anvil.bak' ] && __anvil_created '/etc/anvil/compose/web/compose.yaml' && "
+        ));
+        // #39: a removal that leaves containers, or cannot check, fails, so
+        // the project's record stays for a retry.
+        let check = rb
+            .find(
+                "if ! __cp=$(docker ps -aq --filter label=com.docker.compose.project='web'); then",
+            )
+            .unwrap();
+        assert!(down < check && check < reload);
+        let tail = &rb[check..reload];
+        assert!(tail.contains(
+            "printf 'FAILED: compose project %s: docker cannot say whether its containers are gone\\n' 'web'\n    exit 1"
+        ));
+        assert!(tail.contains(
+            "elif [ -n \"$__cp\" ]; then\n    printf 'FAILED: compose project %s still has containers\\n' 'web'\n    exit 1"
         ));
     }
 

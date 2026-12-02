@@ -1122,7 +1122,8 @@ if [[ $CONTAINERS == 1 ]]; then
   # only when told to, and keeps its named volume.
   containers_removed() {
     local rc=0
-    ff apply -c "$WORK/containers-gone.toml" --output json --timeout "$TIMEOUT" > "$WORK/rm-pending.json" || rc=$?
+    # No terminal on stdin, or apply would ask instead of deciding nothing.
+    ff apply -c "$WORK/containers-gone.toml" --output json --timeout "$TIMEOUT" > "$WORK/rm-pending.json" < /dev/null || rc=$?
     want_rc 1 "$rc" || { note "apply without --remove-apps and a terminal must not be green"; return 1; }
     ff apply -c "$WORK/containers-gone.toml" --remove-apps --output json --timeout "$TIMEOUT" > "$WORK/rm-apps.json" || true
     show_modules "$WORK/rm-apps.json"; assert_no_failures "$WORK/rm-apps.json" || return 1
@@ -1134,6 +1135,11 @@ if [[ $CONTAINERS == 1 ]]; then
       && sudo -n test ! -e /var/lib/anvil/applied/containers \
       && sudo -n docker volume ls -q | grep -x accept_data >/dev/null' \
       || { note "unit, compose file or record still there, or the named volume is gone"; return 1; }
+    # The workload itself is gone, not just its files; a failed query fails.
+    local left
+    left=$(rssh "$OPS" 22 sudo -n docker ps -aq --filter label=com.docker.compose.project=accept) \
+      || { note "docker could not be asked for the accept containers"; return 1; }
+    [[ -z $left ]] || { note "accept containers still there: $left"; return 1; }
   }
   step "containers: section deleted -> apply --remove-apps removes it, keeps the volume" containers_removed
   nothing_left() {
