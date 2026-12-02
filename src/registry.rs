@@ -31,12 +31,10 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(decl: &Declaration, class: &'static str) -> Entry {
-        // A script stored on a host must never run on the operator's machine.
-        let keep = !decl.runs_locally && !decl.rollback_not_stored;
         Entry {
             id: decl.module_id.clone(),
             class,
-            script: keep.then(|| stored_rollback(decl)),
+            script: storable(decl).then(|| stored_rollback(decl)),
             rollback: fingerprinted(decl),
         }
     }
@@ -62,13 +60,27 @@ fn fingerprint(rollback: &str) -> String {
     )
 }
 
-/// The text a registry fingerprint is taken of: the stored rollback with
-/// every registered secret masked. The host computes the hash, so this text
-/// travels to it on every record step, also for a module whose rollback is
-/// not stored because it holds a secret; the names it keeps (accounts,
-/// runners) still bind the fingerprint to the declaration.
+/// Whether the host keeps the module's rollback script. A script stored on a
+/// host must never run on the operator's machine, and a marked one holds a
+/// secret.
+fn storable(decl: &Declaration) -> bool {
+    !decl.runs_locally && !decl.rollback_not_stored
+}
+
+/// The text a registry fingerprint is taken of. The host computes the hash,
+/// so this text travels to it on every record step. A stored script is
+/// taken as is: it reaches the host anyway, and masking a secret that equals
+/// a name in it (`s3_access_key_id = "itsaplan"`) would tie the fingerprint
+/// to that secret. A script that is not stored is taken with every registered
+/// secret masked, so the secret that kept it off the host never travels; the
+/// names it keeps (accounts, runners) still bind it to the declaration.
 pub fn fingerprinted(decl: &Declaration) -> String {
-    decl.redact(&stored_rollback(decl))
+    let script = stored_rollback(decl);
+    if storable(decl) {
+        script
+    } else {
+        decl.redact(&script)
+    }
 }
 
 /// Opening lines of a registry step: strict mode, a name for logs, `__d`.
@@ -245,6 +257,24 @@ mod tests {
         );
         let e = Entry::new(&decl(), "app");
         assert_eq!((e.id.as_str(), e.class), ("demo", "app"));
+    }
+
+    #[test]
+    fn fingerprint_masks_secrets_only_of_a_script_the_host_does_not_keep() {
+        let d = Declaration::new("demo")
+            .rollback_script("docker compose -p 'itsaplan' down\n")
+            .secret("itsaplan");
+        // Stored: the script itself, whatever its secrets.
+        assert_eq!(fingerprinted(&d), stored_rollback(&d));
+        assert_eq!(Entry::new(&d, "app").rollback, stored_rollback(&d));
+        // Not stored: the secret never travels.
+        for meta_only in [d.clone().local(), d.rollback_not_stored()] {
+            let f = fingerprinted(&meta_only);
+            assert!(
+                f.contains("-p '<redacted>' down") && !f.contains("itsaplan"),
+                "{f}"
+            );
+        }
     }
 
     #[test]

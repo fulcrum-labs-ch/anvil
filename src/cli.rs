@@ -1745,8 +1745,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                         // A no-rollback entry undid nothing: it waits for the
                         // explicit acknowledgement (#39 step 3).
                         let done = registry::rollback_completed(out.success(), &out.stdout)
-                            && crate::modules::class_of(id)
-                                != Some(crate::modules::Class::NoRollback);
+                            && rollback_clears_entry(id);
                         match hashes.iter().find(|(e, _)| e == id).filter(|_| done) {
                             Some((_, hash)) => match forget(host, id, hash, stored, timeout) {
                                 Ok(()) => (status, reason),
@@ -1812,6 +1811,14 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     }
 
     Ok(if failures == 0 { 0 } else { 1 })
+}
+
+/// Whether a finished rollback of `id` may delete its registry entry (#39).
+/// Not for a no-rollback module, which undid nothing, nor for netcup, whose
+/// rollback succeeds without doing anything on a machine that lacks its
+/// attachment snapshot: both wait for the explicit acknowledgement.
+fn rollback_clears_entry(id: &str) -> bool {
+    id != "netcup" && crate::modules::class_of(id) != Some(crate::modules::Class::NoRollback)
 }
 
 /// Delete `id`'s registry entry if it still has `hash` and was recorded for
@@ -2279,6 +2286,16 @@ port = 6769                                # not 6768: Orca's SSH-target runtime
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_rollback_that_undoes_the_module_clears_its_entry() {
+        for id in ["sshd", "containers", "docker", "users"] {
+            assert!(super::rollback_clears_entry(id), "{id}");
+        }
+        for id in ["netcup", "packages", "lynis", "hetzner", "plugin::x"] {
+            assert!(!super::rollback_clears_entry(id), "{id}");
+        }
+    }
+
     use super::*;
     use clap::CommandFactory;
 

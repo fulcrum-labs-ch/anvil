@@ -337,6 +337,16 @@ probes are not recorded.
   an admin.
 - **Local modules** (`hetzner`, `netcup`): `meta` only. A script stored on a
   host must never run on the operator's machine.
+- **The fingerprint in `meta`** is the SHA-256 of the stored script as is
+  for a stored one (it reaches the host anyway; masking a secret that
+  equals a name in it would tie the fingerprint to that secret), and of the
+  rollback with every registered secret masked for a `meta`-only one, so
+  the secret that kept it off the host never travels there.
+- **netcup's entry is never deleted by a finished rollback** (owner,
+  2026-12-02). Its rollback re-attaches the snapshot kept on the operator's
+  machine and succeeds without doing anything where that snapshot is
+  missing, so success does not prove the policy is detached. Like a
+  no-rollback entry, it is cleared only by the acknowledgement below.
 
 ### Module classes
 
@@ -365,8 +375,8 @@ before or after the module leaves the config:
 |---|---|
 | in the plan (section or profile) | runs the script rendered from the config, as today |
 | not in the plan, stored script on the host | runs the stored script |
-| not in the plan, `meta` only (`netcup`, a marked rollback, a host applied by an older anvil) | runs nothing: the error says to put the section back first |
-| a no-rollback module or an unknown id | runs nothing on the host. It prints what anvil cannot undo and what to clean up by hand (packages to remove, the Hetzner firewall to detach in the console, what the plugin's `apply.sh` did), then clears the entry. This is an acknowledgement, and the output says so |
+| not in the plan, `meta` only (a marked rollback, a host applied by an older anvil) | runs nothing: the error says to put the section back first |
+| a no-rollback module, `netcup`, or an unknown id | runs nothing on the host. It prints what anvil cannot undo and what to clean up by hand (packages to remove, the Hetzner firewall to detach in the console, the netcup firewall policy to check, what the plugin's `apply.sh` did), then clears the entry. This is an acknowledgement, and the output says so |
 
 `rollback` without `--only` still means the modules in the plan; a module
 that left the config is only ever rolled back by name.
