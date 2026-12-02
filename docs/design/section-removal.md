@@ -16,16 +16,17 @@ The config is the truth, in two tiers:
 
 1. **Baseline modules stay.** Access and hardening (sshd, firewall, users,
    kernel, pam, …) are never removed because a section is missing. A missing
-   one is reported as still enforced. Undoing one stays an explicit
-   `anvil rollback --only <module>` with its section present, as today.
+   one is reported as still enforced. Only an explicit
+   `anvil rollback --only <module>` takes one off a host, and that command
+   works whether its section is still in the config or not.
 2. **App modules follow the config.** Delete the section of an app (itsaplan,
    forgejo, vector, a compose project set, …) and the next `anvil apply`
    lists it, asks for confirmation, and removes it. Data is kept.
 3. To make that possible, `apply` **records** on the host which modules are
    applied and each one's rendered rollback script
    (`/var/lib/anvil/applied/<module>/`).
-4. No new command. `rollback` keeps its meaning: undo anvil's changes for the
-   modules in the config.
+4. No new command. `rollback` keeps its meaning (undo anvil's changes) and
+   no longer needs the section of a module it is asked for by name.
 
 This revision follows the owner's feedback of 2026-12-02 on the first
 proposal (warn only, plus a separate `anvil remove` command): two commands
@@ -83,7 +84,11 @@ needs neither: it is exactly what `rollback --only <module>` would have run.
 Two guards outside the scripts do need the config and are lost with the
 section: the `users` refusal in `cmd_rollback` (compares `[users] create`
 with the login account) and the cross-module inputs the registry threads in
-(`effective_ssh_port`, `tailnet_only_ssh`).
+(`effective_ssh_port`, `tailnet_only_ssh`). The second is harmless for
+rollback: those inputs are baked into the script at render time, and the
+firewall and tailscale rollbacks read the live `sshd -T` ports and ufw rules
+anyway. The first needs the account names kept on the host (see Module
+classes).
 
 ### 3. Inventory per module
 
@@ -197,7 +202,7 @@ probes are not recorded.
 ```text
 /var/lib/anvil/applied/            root:root 0700
   <module-id>/
-    meta          anvil version, UTC time of last apply, class
+    meta          anvil version, UTC time of last apply, class, guard inputs
     rollback.sh   root:root 0600; exactly render_rollback() of that run
 ```
 
@@ -257,9 +262,24 @@ enabled by a built-in profile is in a baseline class.
 | **Apps**: services with data | containers, itsaplan, forgejo, greptimedb, caddy, vector, beszel, restic, github_runner, forgejo_runner, coding_agents | Removed by `apply` after confirmation. Data kept. |
 | **Plugins** | `plugin::<name>` | Reported as "clean up by hand": plugins have no rollback. |
 
-Undoing a baseline or engine module is unchanged from today: with its section
-(or profile) in place, `anvil rollback --only <module>`, then take it out of
-the config. The report says so.
+Undoing a baseline or engine module is always the explicit
+`anvil rollback --only <module>`. It does not matter whether that happens
+before or after the module leaves the config:
+
+| The module is | `rollback --only <module>` runs |
+|---|---|
+| in the plan (section or profile) | the script rendered from the config, as today |
+| not in the plan, stored script on the host | the stored script |
+| not in the plan, no stored script (`hetzner`, `netcup`, a script that would embed a secret, a host applied by an older anvil) | nothing: the error says to put the section back first |
+| a plugin | nothing: plugins have no rollback |
+
+`rollback` without `--only` still means the modules in the plan; a module
+that left the config is only ever rolled back by name.
+
+The `users` refusal (rollback would delete the key of the account anvil logs
+in as) must keep working without the section. The account names from
+`[users] create` are therefore stored in `meta` at apply time; they are not
+secrets. The check compares them with the login account exactly as today.
 
 `tls` sits in the baseline because the `web-server` profile enables it;
 `restic` is an app, and its removal line says that backups stop.
@@ -274,8 +294,8 @@ config.
 == host 203.0.113.7 ==
 no longer in the config:
   itsaplan   app, applied 2026-11-30   will be removed (keeps its data volumes)
-  sshd       baseline                  stays enforced; to undo: put [sshd] back,
-                                       anvil rollback --only sshd, then delete it
+  sshd       baseline                  stays enforced; to undo:
+                                       anvil rollback --only sshd
 
 Remove itsaplan from 203.0.113.7? [y/N]
 ```
@@ -288,7 +308,7 @@ Remove itsaplan from 203.0.113.7? [y/N]
 | No terminal, no `--yes` | Nothing is removed; warning on stderr; the normal apply runs |
 | `--only` given | No removal in that run: `--only` narrows, it never removes |
 | `--dry-run` | Offline, so it cannot know; it says that removals are decided on the host |
-| Stored script missing (secret in it, older host) | Reported; removal needs the section back and `rollback --only` |
+| App without a stored script (secret in it, older host) | Reported, not removed; put the section back and run `rollback --only` |
 | The plan is empty (last app section deleted, no profile) | Today this stops with "execution order is empty; nothing to do". With this design the registry is still read and the removal decision still runs; exit codes below |
 | Removal fails | Reported as `failed`; the entry stays; `updates` is skipped as after any failure |
 
@@ -338,10 +358,16 @@ There is no way to delete data through anvil in v1.
   file, root-owned, not group- or world-writable and not a symlink (the
   plugin trust checks). The script is never sent to or run on the operator's
   machine.
-- Order: removals run first, before the apply loop, in reverse default wave
-  (`order::default_order`), which is today's rollback order for apps. Only
-  apps are removed, so no removal can reach firewall-after-sshd, the sshd
-  `ReloadGuard` or the `users` refusal.
+- Order in `apply`: removals run first, before the apply loop, in reverse
+  default wave (`order::default_order`), which is today's rollback order for
+  apps. Only apps are removed there, so no removal by `apply` can reach
+  firewall-after-sshd, the sshd `ReloadGuard` or the `users` refusal.
+- Order in `rollback --only`: modules run from stored scripts join the
+  selection at their default wave, then `rollback_order` applies as today
+  (sshd and ssh_crypto before firewall). The stored sshd script carries its
+  own `ReloadGuard` re-run.
+- `rollback --dry-run` for a module that left the config must connect to
+  show the stored script. It says so, and stays offline otherwise.
 - Version skew: the script is the one rendered by the anvil that last applied
   the module. A later rollback fix does not reach it; `meta` records the
   version so the output can say which one wrote it.
@@ -371,7 +397,11 @@ There is no way to delete data through anvil in v1.
   above (terminal yes/no, `--yes`, no terminal, `--only`, `--dry-run`, empty
   plan) as a pure function of its inputs.
 - **Adversarial** (`order.rs` and CLI): a baseline or engine id is never
-  selected for removal whatever the flags or registry content; a profile
+  selected for removal by `apply` whatever the flags or registry content;
+  `rollback --only users` from a stored script is refused when `meta` names
+  the login account, and when `meta` is missing or unreadable; a mixed
+  `rollback --only` of stored and configured modules keeps
+  sshd-before-firewall; a profile
   switch from `cis-level1` to `minimal` removes nothing; hostile ids from the
   host (`../x`, `sshd;…`, control characters) are rejected; a registry entry
   for a module in the plan never replaces the rendered script; every module
@@ -382,7 +412,8 @@ There is no way to delete data through anvil in v1.
   with a small `[containers]` project, delete the section, `apply --yes`
   removes unit and `.env`, the named volume is still there, the registry
   entry is gone, a second `apply` is quiet. Then delete `[sshd]`: reported as
-  still enforced, drop-in still in place.
+  still enforced, drop-in still in place; `rollback --only sshd` then removes
+  it from the stored script.
 
 ## Implementation plan
 
@@ -393,11 +424,14 @@ One PR each; none starts before this document is accepted.
    visible change.
 2. **Report.** Registry read in `apply`/`check`/`status`/`diff`; the
    left-config list, JSON field, exit codes. Nothing is removed yet, so every
-   line carries the manual way out (put the section back, roll back, delete).
+   line carries the manual way out (put the section back, roll back, delete),
+   which is the only one that works until step 3.
    Docs: commands, concepts, and the two journeys ("gone" versus "last good
    value").
-3. **Remove apps.** Confirmation, `--yes`, removal from the stored script
-   before the apply loop, runner trust checks. Acceptance step.
+3. **Stored scripts run.** `rollback --only <module>` for a module that left
+   the config, including the `users` guard from `meta`; then removal of apps
+   by `apply` with confirmation and `--yes`. Runner trust checks. Acceptance
+   step.
 4. **Legacy report** from manifests for sections removed before step 1 (drop
    if the owner does not want it).
 5. **Follow-ups by module:** a stored rollback for `github_runner` that needs
@@ -410,7 +444,8 @@ Until step 3 ships, the documented rule stays: run
 ## Open questions for the owner
 
 1. **Confirm the model**: apps are removed by `apply` after confirmation, the
-   baseline never is, and there is no `remove` command.
+   baseline never is by `apply`, there is no `remove` command, and
+   `rollback --only <module>` works for a module that left the config.
 2. **CI flag.** `--yes` (recommended), or a narrower name such as
    `--remove-apps`?
 3. **Class of each module.** Confirm the table, in particular: `tls`,
