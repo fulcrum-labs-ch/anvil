@@ -287,7 +287,11 @@ probes are not recorded.
   Never from inside the stored script. The delete step removes the entry
   only if it still has the hash it had when the run started (`rollback.sh`,
   or `meta` for an entry without a script), so an entry another run rewrote
-  in the meantime is left in place.
+  in the meantime is left in place, and only if the stored script is the
+  one this rollback would store: a script from a wider config (an account
+  since dropped from `[users]`) covers more than the rollback that ran, and
+  stays. A no-rollback entry is never deleted this way; it waits for the
+  acknowledgement (step 3).
   An acknowledgement of a no-rollback entry runs no script, so it needs no
   closing line: the delete step is the whole action, and it succeeds when
   that step exits 0 with the `meta` hash unchanged.

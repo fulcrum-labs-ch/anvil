@@ -156,16 +156,26 @@ pub fn parse_hashes(stdout: &str, ids: &[&str]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Delete `id`'s entry, but only if it still has `hash`: an entry another
-/// run rewrote since is left in place.
-pub fn render_delete(id: &str, hash: &str) -> String {
+/// Delete `id`'s entry, but only if it still has `hash` (an entry another
+/// run rewrote since is left in place) and holds exactly `stored`, the
+/// [`Entry::script`] of the rollback that just ran (`None`: no script). A
+/// stored script from a wider config (an account since dropped from
+/// `[users]`) covers more than that rollback did, so it is kept.
+pub fn render_delete(id: &str, hash: &str, stored: Option<&str>) -> String {
     let mut s = prologue("delete");
     s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
     s.push_str("if [ -d \"$__e\" ]; then\n");
     s.push_str(LOCK);
     s.push_str(ENTRY_HASH);
+    let same = match stored {
+        Some(script) => format!(
+            "cmp -s \"$__e/rollback.sh\" <(printf '%s' {} | base64 -d)",
+            shell_escape(&crate::engine::b64(script))
+        ),
+        None => "[ ! -e \"$__e/rollback.sh\" ]".to_string(),
+    };
     s.push_str(&format!(
-        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ]; then rm -rf -- \"$__e\"; fi\n\
+        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ] && {same}; then rm -rf -- \"$__e\"; fi\n\
          fi\n\
          printf '%s\\n' {done}\n",
         hash = shell_escape(hash),
@@ -298,9 +308,14 @@ mod tests {
 
     #[test]
     fn delete_compares_the_hash_under_the_lock() {
-        let s = render_delete("sshd", "abc");
+        let s = render_delete("sshd", "abc", None);
         let lock = s.find("flock 9").unwrap();
-        let rm = s.find("= 'abc' ]; then rm -rf -- \"$__e\"; fi").unwrap();
+        let rm = s
+            .find("= 'abc' ] && [ ! -e \"$__e/rollback.sh\" ]; then rm -rf -- \"$__e\"; fi")
+            .unwrap();
+        assert!(render_delete("sshd", "abc", Some("x")).contains(
+            "= 'abc' ] && cmp -s \"$__e/rollback.sh\" <(printf '%s' 'eA==' | base64 -d); then"
+        ));
         assert!(s.contains("__e=\"$__d\"/'sshd'"));
         assert!(lock < rm);
         assert!(wrap_rollback("exit 3").starts_with("set +e\n(\nexit 3\n)\n__rc=$?\n"));

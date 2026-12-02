@@ -2927,3 +2927,32 @@ fn rollback_reports_a_record_it_could_not_delete() {
         );
     }
 }
+
+#[test]
+fn rollback_never_clears_a_no_rollback_entry_by_itself() {
+    // `packages` undoes nothing: a finished rollback must keep its entry
+    // until the explicit acknowledgement (#39 step 3).
+    let cfg = tmpdir().join("rb-norollback.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[packages]\ninstall = [\"htop\"]\n",
+    )
+    .unwrap();
+    let hash = "0123456789abcdef".repeat(4);
+    let path = registry_shim(
+        "rb-norollback",
+        ":",
+        REC_OK,
+        &format!("printf 'packages\\t%s\\n' '{hash}'; echo 'anvil-registry: done'"),
+        "echo 'OK: nothing'; echo 'anvil-registry: done'",
+    );
+    let out = Command::new(bin())
+        .env("PATH", &path)
+        .env("FAKE_REGISTRY", "body")
+        .args(["rollback", "--output", "json", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(shim_log("rb-norollback"), "hashes\nrollback\n");
+}

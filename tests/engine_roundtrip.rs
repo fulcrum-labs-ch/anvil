@@ -689,21 +689,35 @@ fn registry_record_replaces_entries_and_delete_needs_the_same_hash() {
         ["demo", "hetzner"]
     );
     let old = hashes[0].1.clone();
+    // A meta-only entry goes when the rollback that ran stores no script.
+    let (ok, out) = registry_run(&state, &render_delete("hetzner", &hashes[1].1, None));
+    assert!(completed(ok, &out), "{out}");
+    assert!(!Path::new(&format!("{applied}/hetzner")).exists());
 
     // Another run rewrote the entry since: the stale hash keeps it.
     let (ok, _) = registry_run(&state, &render_record(&[&v2], Path::new("h.toml")));
     assert!(ok);
-    let (ok, out) = registry_run(&state, &render_delete("demo", &old));
+    let (ok, out) = registry_run(&state, &render_delete("demo", &old, v2.script.as_deref()));
     assert!(completed(ok, &out), "{out}");
     assert!(Path::new(&format!("{applied}/demo")).exists());
 
     let (_, out) = registry_run(&state, &render_hashes(&["demo"]));
     let new = parse_hashes(&out, &["demo"])[0].1.clone();
-    let (ok, out) = registry_run(&state, &render_delete("demo", &new));
+    // The rollback that ran was rendered from a narrower config: kept.
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, v1.script.as_deref()));
+    assert!(completed(ok, &out), "{out}");
+    assert!(Path::new(&format!("{applied}/demo")).exists());
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, None));
+    assert!(completed(ok, &out), "{out}");
+    assert!(
+        Path::new(&format!("{applied}/demo")).exists(),
+        "a script is there"
+    );
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, v2.script.as_deref()));
     assert!(completed(ok, &out), "{out}");
     assert!(!Path::new(&format!("{applied}/demo")).exists());
     // Deleting what is not there is a finished no-op.
-    let (ok, out) = registry_run(&state, &render_delete("demo", &new));
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, v2.script.as_deref()));
     assert!(completed(ok, &out), "{out}");
 }
 
