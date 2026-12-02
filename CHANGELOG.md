@@ -293,12 +293,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 - `[kernel]` also sets kernel self-protection sysctls (#13), each group with
   its own switch, all on by default: `restrict_ptrace`
   (`kernel.yama.ptrace_scope = 1`), `restrict_unprivileged_bpf`
-  (`kernel.unprivileged_bpf_disabled = 1`, `net.core.bpf_jit_harden = 2`) and
+  (`kernel.unprivileged_bpf_disabled = 2`, `net.core.bpf_jit_harden = 2`) and
   `self_protection` (ASLR, link/FIFO/regular-file protections, no tty
   line-discipline autoload). A host with `[kernel]` gets them on the next
   `apply`. With ptrace scope `1` a debugger still traces what it starts;
   attaching to another running process needs `sudo`.
-  `unprivileged_bpf_disabled = 1` cannot be lowered before a reboot. A key
+  `unprivileged_bpf_disabled = 2` stays reversible at runtime; set `1` in
+  `extra_sysctl` to lock it until reboot. A key
   in `extra_sysctl` now replaces the built-in line for that key.
 - The sysctl snapshot that `rollback` restores (`kernel`, `process`) now also
   records a key the module starts managing later (a new release, a new

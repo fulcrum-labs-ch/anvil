@@ -64,9 +64,10 @@ const KPTR_RESTRICT: (&str, &str) = ("kernel.kptr_restrict", "2");
 const PTRACE_SCOPE: (&str, &str) = ("kernel.yama.ptrace_scope", "1");
 
 /// `restrict_unprivileged_bpf` keys (Fixed Contract). `unprivileged_bpf_disabled
-/// = 1` is one-way: the kernel refuses to lower it again until reboot.
+/// = 2`, not the one-way `1`: root can still lower it at runtime, so rollback
+/// restores the earlier value without a reboot.
 const UNPRIVILEGED_BPF: &[(&str, &str)] = &[
-    ("kernel.unprivileged_bpf_disabled", "1"),
+    ("kernel.unprivileged_bpf_disabled", "2"),
     ("net.core.bpf_jit_harden", "2"),
 ];
 
@@ -120,8 +121,8 @@ impl KernelModule {
         let c = &self.cfg;
         let mut lines = vec!["# Managed by anvil — do not edit by hand".to_string()];
         // An `extra_sysctl` key replaces the built-in line instead of
-        // following it: sysctl applies both in order, and a one-way key
-        // (`unprivileged_bpf_disabled = 1`) would refuse the operator's value.
+        // following it: one line per key, and a key the operator locks
+        // (`unprivileged_bpf_disabled = 1`) must not follow a built-in value.
         // The operator may spell it `kernel/unprivileged_bpf_disabled`.
         let overridden: Vec<String> = c.extra_sysctl.keys().map(|k| dotted(k)).collect();
         let mut group = |comment: &str, pairs: &[(&str, &str)]| {
@@ -280,7 +281,8 @@ mod tests {
         for needle in [
             // 1, never 2/3: a debugger may still trace the children it starts.
             "kernel.yama.ptrace_scope = 1",
-            "kernel.unprivileged_bpf_disabled = 1",
+            // 2, not 1: root can still lower it at runtime, so rollback works.
+            "kernel.unprivileged_bpf_disabled = 2",
             "net.core.bpf_jit_harden = 2",
             "kernel.randomize_va_space = 2",
             "fs.protected_hardlinks = 1",
@@ -318,8 +320,8 @@ mod tests {
 
     #[test]
     fn extra_sysctl_replaces_a_built_in_key() {
-        // The built-in line must go, not just come first: sysctl applies both
-        // in order and `unprivileged_bpf_disabled = 1` cannot be lowered again.
+        // The built-in line must go, not just come first: one line per key, and
+        // an operator's locked `1` must not follow a built-in it cannot undo.
         // sysctl also accepts the slash spelling of the same key.
         for key in [
             "kernel.unprivileged_bpf_disabled",
@@ -327,7 +329,7 @@ mod tests {
             "-kernel.unprivileged_bpf_disabled",
             "-kernel/unprivileged_bpf_disabled",
         ] {
-            for value in ["0", "2"] {
+            for value in ["0", "1"] {
                 let content = module(|c| {
                     c.extra_sysctl.insert(key.into(), value.into());
                 })
@@ -344,7 +346,7 @@ mod tests {
         // Without an override the built-in value stays.
         assert!(module(|_| {})
             .desired_content()
-            .contains("kernel.unprivileged_bpf_disabled = 1"));
+            .contains("kernel.unprivileged_bpf_disabled = 2"));
     }
 
     #[test]

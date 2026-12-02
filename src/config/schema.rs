@@ -277,7 +277,7 @@ pub struct KernelSection {
     /// descendants, so a debugger still works on what it starts.
     #[serde(default = "t")]
     pub restrict_ptrace: bool,
-    /// `kernel.unprivileged_bpf_disabled = 1` (one-way until reboot) and
+    /// `kernel.unprivileged_bpf_disabled = 2` (root can lower it at runtime) and
     /// `net.core.bpf_jit_harden = 2`.
     #[serde(default = "t")]
     pub restrict_unprivileged_bpf: bool,
