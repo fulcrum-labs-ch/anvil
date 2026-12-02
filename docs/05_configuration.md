@@ -611,7 +611,7 @@ needs `tailscale`). Recovery from a mistake is the SCP console.
 |---|---|
 | `version` | `"0.29.8"`. The `.deb` is SHA-256-verified before install; another version needs `sha256_amd64` and `sha256_arm64` (from the release's `checksums.txt`) |
 | `server_url` | `""` (validated URL) |
-| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP unless `tls_cert_path` or `tls_letsencrypt_hostname` is set (headscale then serves TLS there); use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits up to 90 s for headscale to answer there (`/health`, or the bind alone with Let's Encrypt) and fails the guarded reload otherwise |
+| `listen_addr` | `"0.0.0.0:8080"` — plain HTTP unless `tls_cert_path` or `tls_letsencrypt_hostname` is set (headscale then serves TLS there); use `"127.0.0.1:8080"` behind a reverse proxy (warned otherwise). `IP:port`, `[IPv6]:port`, `host:port`, or `:port` (all addresses). After a (re)start, apply waits for headscale to answer there (`/health`, or the bind alone with Let's Encrypt), with a 90 s deadline overall, and fails the guarded reload otherwise |
 | `db_path` | `"/var/lib/headscale/db.sqlite"` |
 | `base_domain` | `"headscale.internal"` — MagicDNS suffix (`<node>.<base_domain>`); must not contain the `server_url` host |
 | `tls_cert_path` / `tls_key_path` | – (both or neither): absolute paths of a PEM certificate and key headscale serves TLS with; the `headscale` user must be able to read them as PEM (checked before the restart; a mismatched pair shows up as headscale not serving). With `headplane`, keep the key out of `/etc/headscale`, which Headplane's container mounts |
@@ -655,7 +655,10 @@ upstream = "127.0.0.1:8080"
 
 Or let headscale serve TLS itself on `listen_addr = "0.0.0.0:443"`, with
 your own certificate (`tls_cert_path`/`tls_key_path`) or a Let's Encrypt one
-(`tls_letsencrypt_hostname`), on a port `[caddy]`/`[tls]` do not use. Open 443/tcp, and 80/tcp for the default
+(`tls_letsencrypt_hostname`), on a port `[caddy]`/`[tls]` do not use (a
+`[tls]` without `domains` runs no nginx and uses none) and not on 9090 or
+50443, where headscale's own metrics and gRPC listeners sit on loopback.
+Open 443/tcp, and 80/tcp for the default
 `HTTP-01` challenge, in `[firewall]` and the provider firewall yourself.
 
 Upgrading `version`: headscale migrates its database one minor release at a
@@ -665,9 +668,17 @@ writing anything, that `version` can open the database at `db_path` (also
 when only `db_path` changed), and refuses a skipped minor, a downgrade, or a
 target it cannot parse. It steps from the minor that last served that
 `db_path` (recorded in the root-owned `/var/lib/anvil/headscale-served`
-once headscale answers after a clean restart, i.e. after its migrations
-ran), so a package that was installed but never served does not count; a
-daemon still running a replaced binary shows as drift and is restarted. The
+once its migrations ran: when the guarded reload's `headscale configtest`
+passes, which opens the database like `serve` does, and when headscale
+answers after a restart), so a package that was installed but never served
+does not count; a daemon whose executable is not exactly the installed
+`/usr/bin/headscale` (a replaced binary, or one from elsewhere) shows as
+drift and is restarted. While the package installs, anvil keeps its install
+script from restarting headscale on the old `config.yaml` (a temporary
+`/usr/sbin/policy-rc.d` for this unit only, left alone if the host has its
+own); the guarded reload restarts it on the new one. If the record cannot be
+written the apply fails, before anything that may migrate is installed,
+tested or started: a stale record would let a later downgrade through. The
 record also keeps the highest minor ever started on that database (it may
 have migrated it without serving), and no downgrade goes below it. Without a record (hosts
 set up before it) it takes the installed package's version only while
