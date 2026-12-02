@@ -1693,7 +1693,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                 let decl = m.declaration();
                 let script = decl.render_rollback();
                 let shown = decl.redact(&script);
-                let stored = registry::stored_rollback(&decl);
+                let stored = registry::fingerprinted(&decl);
                 (m.id(), script, decl.runs_locally, shown, stored)
             })
             .collect();

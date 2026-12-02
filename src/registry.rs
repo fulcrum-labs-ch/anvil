@@ -24,8 +24,8 @@ pub struct Entry {
     pub class: &'static str,
     /// `None`: `meta` only (a local module, or a rollback marked not to store).
     pub script: Option<String>,
-    /// The rendered rollback, stored or not. `meta` keeps only its SHA-256,
-    /// so a rollback can prove it is the one the entry was recorded for.
+    /// What `meta` keeps the SHA-256 of, so a rollback can prove it is the
+    /// one the entry was recorded for: see [`fingerprinted`].
     pub rollback: String,
 }
 
@@ -33,12 +33,11 @@ impl Entry {
     pub fn new(decl: &Declaration, class: &'static str) -> Entry {
         // A script stored on a host must never run on the operator's machine.
         let keep = !decl.runs_locally && !decl.rollback_not_stored;
-        let rollback = stored_rollback(decl);
         Entry {
             id: decl.module_id.clone(),
             class,
-            script: keep.then(|| rollback.clone()),
-            rollback,
+            script: keep.then(|| stored_rollback(decl)),
+            rollback: fingerprinted(decl),
         }
     }
 }
@@ -61,6 +60,15 @@ fn fingerprint(rollback: &str) -> String {
         "$(printf '%s' {} | base64 -d | sha256sum | cut -d' ' -f1)",
         shell_escape(&crate::engine::b64(rollback))
     )
+}
+
+/// The text a registry fingerprint is taken of: the stored rollback with
+/// every registered secret masked. The host computes the hash, so this text
+/// travels to it on every record step, also for a module whose rollback is
+/// not stored because it holds a secret; the names it keeps (accounts,
+/// runners) still bind the fingerprint to the declaration.
+pub fn fingerprinted(decl: &Declaration) -> String {
+    decl.redact(&stored_rollback(decl))
 }
 
 /// Opening lines of a registry step: strict mode, a name for logs, `__d`.

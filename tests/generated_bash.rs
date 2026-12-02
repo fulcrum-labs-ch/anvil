@@ -732,7 +732,12 @@ fn stored_rollbacks_never_carry_a_config_secret() {
     for c in &sentinel_configs() {
         for m in &Plan::build(c).expect("plan").modules {
             let d = m.declaration();
-            let Some(script) = Entry::new(&d, "app").script else {
+            let entry = Entry::new(&d, "app");
+            // The fingerprint's input travels to the host on every apply.
+            for s in SENTINELS.iter().filter(|s| entry.rollback.contains(*s)) {
+                leaks.push(format!("{} fingerprints {s}", m.id()));
+            }
+            let Some(script) = entry.script else {
                 marked.push(m.id());
                 continue;
             };
