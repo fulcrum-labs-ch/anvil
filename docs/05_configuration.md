@@ -693,10 +693,9 @@ record also keeps the highest minor ever started on that database (it may
 have migrated it without serving), and no downgrade goes below it. That
 floor is conservative: the install raises it to its own minor before `dpkg`
 runs, so even an install that then fails refuses a later downgrade, while the
-served minor (the step baseline) stays where it was. A minor that has started
-on a database may start on it again, even when none is on record as serving
-it (the write after a new database's `configtest` failed). Without a record (hosts
-set up before it) it takes the installed package's version only while
+served minor (the step baseline) stays where it was; a floor alone is no
+baseline. Without a record (hosts set up before it, or a database
+whose served minor was never recorded) it takes the installed package's version only while
 headscale runs that binary with this database open, and otherwise refuses:
 start headscale on its installed version once, then apply again.
 `anvil rollback` removes the record once the restored config passes
@@ -706,10 +705,13 @@ that same state; a rollback whose restored config fails keeps it, with every
 database's floor raised to the installed minor (its `configtest` may have
 migrated whichever database that config names). A rollback that removes the
 config keeps the record. The record
-does not identify the database's contents: after restoring an older backup
-over `db_path`, delete `/var/lib/anvil/headscale-served`, pin `version` to
-the release that made the backup, apply so headscale serves it, then step up
-again one minor at a time.
+does not identify the database's contents, and the gate never moves to an
+older minor, so restoring an older backup over `db_path` is done by hand:
+install the release that made the backup (`dpkg -i` its `.deb`), start
+headscale on the restored database, delete
+`/var/lib/anvil/headscale-served`, pin `version` (and its `sha256` pins) to
+that release, and apply; the gate then takes the running daemon as its
+baseline. Step up again one minor at a time.
 
 ### `[tailscale]`
 

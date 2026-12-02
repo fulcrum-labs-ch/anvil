@@ -573,9 +573,6 @@ impl HeadscaleModule {
              \x20 for __f in \"/proc/${{__hs_pid:-0}}/fd/\"*; do if [ \"$__f\" -ef {db} ]; then __hs_open=1; fi; done\n\
              \x20 if [ \"$__hs_open\" = 1 ] && {RUNS_INSTALLED}; then __hs_old=$(printf '%s\\n' \"$__hs_cur\" | {minor}); fi\n\
              fi\n\
-             # Only a minor the gate admitted has started on a recorded\n\
-             # database: that same minor may start on it again.\n\
-             if [ -z \"$__hs_old\" ] && [ -n \"$__hs_top\" ] && [ \"$__hs_top\" = \"$__hs_new\" ]; then __hs_old=$__hs_top; fi\n\
              # Never below a minor that has started on this database.\n\
              __hs_floor=$__hs_old\n\
              if [ -n \"$__hs_top\" ] && {{ [ -z \"$__hs_floor\" ] || [ \"$__hs_top\" -gt \"$__hs_floor\" ]; }}; then __hs_floor=$__hs_top; fi\n\
@@ -1744,16 +1741,10 @@ mod tests {
             std::fs::read_to_string(&served).unwrap(),
             format!("28\t{dbs}\t29\n")
         );
-        // A database the record knows only by its floor (served '-': the
-        // write after a fresh one's configtest failed) takes that same minor
-        // again, and nothing else.
+        // A floor is no baseline (a failed rollback raises every database's
+        // floor): served '-' and headscale down refuses even at that minor.
         std::fs::write(&served, format!("-\t{dbs}\t29\n")).unwrap();
-        assert_eq!(
-            run_as("headscale version v0.29.8", "0.29.9", true, false),
-            "INSTALLED\n"
-        );
-        std::fs::write(&served, format!("-\t{dbs}\t29\n")).unwrap();
-        let out = run_as("headscale version v0.29.8", "0.30.0", true, false);
+        let out = run_as("headscale version v0.29.8", "0.29.9", true, false);
         assert!(out.contains("FAILED: headscale: cannot tell"), "{out}");
         std::fs::write(&served, format!("28\t{dbs}\t29\n")).unwrap();
         // A corrected apply, with headscale down on 0.29, still passes.
