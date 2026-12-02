@@ -692,7 +692,10 @@ record also keeps the highest minor ever started on that database (it may
 have migrated it without serving), and no downgrade goes below it. Without a record (hosts
 set up before it) it takes the installed package's version only while
 headscale runs that binary with this database open, and otherwise refuses:
-start headscale on its installed version once, then apply again. The record
+start headscale on its installed version once, then apply again.
+`anvil rollback` removes the record (its restart may migrate a database the
+restored config names with the installed binary), which puts the host in
+that same state. The record
 does not identify the database's contents: after restoring an older backup
 over `db_path`, delete `/var/lib/anvil/headscale-served`, pin `version` to
 the release that made the backup, apply so headscale serves it, then step up

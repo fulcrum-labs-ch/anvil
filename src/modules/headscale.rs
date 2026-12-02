@@ -956,8 +956,8 @@ impl Module for HeadscaleModule {
         let mut validate = format!(
             "{record}{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ \
              {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || {{ \
-             {{ ! systemctl is-active --quiet headscale || {RUNS_INSTALLED} || systemctl stop headscale; }} \
-             && {{ __hs_m=$({INSTALLED_MINOR}); [ -z \"$__hs_m\" ] || __hs_record '' \"$__hs_m\"; }}; }}; }} \
+             {{ __hs_m=$({INSTALLED_MINOR}); [ -z \"$__hs_m\" ] || __hs_record '' \"$__hs_m\"; }} \
+             && {{ ! systemctl is-active --quiet headscale || {RUNS_INSTALLED} || systemctl stop headscale; }}; }}; }} \
              && {HS} configtest -c {CONFIG_PATH} \
              && {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || [ -z \"$__hs_m\" ] || __hs_record \"$__hs_m\" \"$__hs_m\"; }}",
             record = self.record_fn(),
@@ -992,9 +992,13 @@ impl Module for HeadscaleModule {
             ));
         }
         // Rollback has no change registers: restart headscale on the
-        // restored files instead of leaving the old config served.
-        let mut first =
-            "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\n".to_string();
+        // restored files instead of leaving the old config served. That
+        // restart may migrate a database this config does not name, whose
+        // record line would then be stale: drop the record, so the gate
+        // takes the running installed binary as its baseline again.
+        let mut first = format!(
+            "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\nrm -f {SERVED_PATH}\n"
+        );
         if self.podman() {
             // Stop while the Quadlet exists (ExecStop removes the container).
             first.push_str(&format!(
@@ -1835,6 +1839,12 @@ mod tests {
         assert!(reload
             .contains("|| [ \"${__hs_rollback:-0}\" = 1 ]; then\n  systemctl restart headscale"));
         assert!(!d.render_apply().contains("__hs_rollback=1"));
+        // Its restart may migrate a database the record has a stale line for.
+        assert!(
+            rb.contains(&format!("__hs_rollback=1\nrm -f {SERVED_PATH}\n")),
+            "{rb}"
+        );
+        assert!(!d.render_apply().contains(&format!("rm -f {SERVED_PATH}\n")));
     }
 
     #[test]
@@ -2193,14 +2203,17 @@ mod tests {
         }
         let out = run_guard_part(&validate, &dir, "true", "/opt/headscale", true);
         assert_eq!(out, "CONFIGTEST\nPASS\n", "rollback stops nothing");
-        // No floor record, no configtest.
+        // No floor record: no configtest, and no daemon stopped for it.
         std::fs::create_dir_all(dir.join("headscale-served.tmp")).unwrap();
-        let out = run_guard_part(&validate, &dir, "true", "/usr/bin/headscale", false);
+        let out = run_guard_part(&validate, &dir, "true", "/opt/headscale", false);
         assert!(
             out.contains("FAILED: headscale: cannot write") && out.ends_with("REFUSED\n"),
             "{out}"
         );
-        assert!(!out.contains("CONFIGTEST"), "{out}");
+        assert!(
+            !out.contains("CONFIGTEST") && !out.contains("systemctl stop"),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
