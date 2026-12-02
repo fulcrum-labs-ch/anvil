@@ -700,7 +700,11 @@ whose served minor was never recorded) it takes the installed package's version 
 headscale runs that binary with this database open, and otherwise refuses:
 start headscale on its installed version once, with a config that names
 this database, then apply again (a database that a failed apply just created
-holds nothing yet: deleting it works too).
+holds nothing yet: deleting it works too). Do that only if no newer minor
+than the installed one can have run on this database (it may have, on a host
+set up before the record, or after headscale ran outside anvil): an older
+binary must not open a newer schema. If that cannot be ruled out, restore a
+backup made by the installed release instead (below).
 `anvil rollback` removes the record once the restored config passes
 `configtest`, just before its restart (which may migrate a database the
 restored config names with the installed binary), which puts the host in
@@ -710,12 +714,14 @@ migrated whichever database that config names). A rollback that removes the
 config keeps the record. The record
 does not identify the database's contents, and the gate never moves to an
 older minor, so restoring an older backup over `db_path` is done by hand:
-stop headscale (`systemctl stop headscale`), remove the current database's
+stop and disable headscale (`systemctl disable --now headscale`; the
+package's install script then cannot restart it on the old config), remove the current database's
 `-wal`, `-shm` and `-journal` files next to `db_path` (SQLite would apply a
 leftover one to the restored database), then copy the backup over `db_path`
 together with any such files that belong to it (or use a self-contained
 copy, e.g. made with `sqlite3 <db> .backup`); then install the release that made the backup (`dpkg -i` its `.deb`), start
-headscale on the restored database, delete
+headscale on the restored database (`systemctl enable --now headscale`, with
+its config naming `db_path`), delete
 `/var/lib/anvil/headscale-served`, pin `version` (and its `sha256` pins) to
 that release, and apply; the gate then takes the running daemon as its
 baseline. Step up again one minor at a time.

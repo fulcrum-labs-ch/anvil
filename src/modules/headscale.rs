@@ -1558,6 +1558,81 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_an_interrupted_install_cleans_up_then_gates() {
+        // An install killed after dpkg replaced the binary (headscale still
+        // runs the old one) left our policy-rc.d and its record. The retry,
+        // in the engine's order: cleanup, gate, install, each as
+        // `if detect; then :; else converge; fi`.
+        let dir = std::env::temp_dir().join(format!("anvil-hs-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("db.sqlite");
+        let dbs = db.to_string_lossy().into_owned();
+        std::fs::write(&db, "x").unwrap();
+        let (rec, prc, fd) = (
+            dir.join("headscale-served"),
+            dir.join("policy-rc.d"),
+            dir.join("fd"),
+        );
+        std::fs::create_dir_all(&fd).unwrap();
+        let _ = std::fs::remove_file(fd.join("3"));
+        std::os::unix::fs::symlink(&db, fd.join("3")).unwrap();
+        let m = module(|c| c.db_path = dbs.clone());
+        let d = m.declaration();
+        assert_eq!(d.commands[0].describe, m.policy_cleanup().describe);
+        let steps: String = [m.policy_cleanup(), m.migration_gate(), m.install_command()]
+            .iter()
+            .map(|c| format!("if {}; then :; else\n{}\nfi\n", c.detect, c.converge))
+            .collect();
+        let run = |record: Option<&str>| {
+            match record {
+                Some(r) => std::fs::write(&rec, r).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&rec);
+                }
+            }
+            std::fs::write(
+                &prc,
+                "#!/bin/sh\n# anvil: headscale install (removed after dpkg)\nexit 101\n",
+            )
+            .unwrap();
+            let script = format!(
+                "set -euo pipefail\n__rundir={dir}\n\
+                 headscale() {{ echo 'headscale version v0.29.8'; }}\n\
+                 systemctl() {{ case \"$1\" in is-active) return 0 ;; show) echo 42 ;; esac; }}\n\
+                 readlink() {{ echo '/usr/bin/headscale (deleted)'; }}\n\
+                 dpkg() {{ echo DPKG; }}\n{}\necho DONE\n",
+                steps
+                    .replace("/var/lib/anvil", &dir.to_string_lossy())
+                    .replace(POLICY_RC, &prc.to_string_lossy())
+                    .replace(
+                        "/proc/${__hs_pid:-0}/fd/",
+                        &format!("{}/", fd.to_string_lossy())
+                    ),
+                dir = shell_escape(&dir.to_string_lossy()),
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // The install recorded the proven 0.28 before dpkg: the gate passes
+        // on the record alone, and the version already matches.
+        let out = run(Some(&format!("28\t{dbs}\t29\n")));
+        assert_eq!(out, "DONE\n");
+        assert!(!prc.exists(), "leftover removed");
+        // Without a record, the replaced binary is no baseline: the gate
+        // refuses, after the cleanup already ran.
+        let out = run(None);
+        assert!(
+            out.contains("FAILED: headscale: cannot tell") && !out.contains("DONE"),
+            "{out}"
+        );
+        assert!(!prc.exists(), "removed before the gate refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn migration_gate_refuses_what_the_database_cannot_take() {
         // headscale migrates its database one minor at a time and never
         // back. Runs the gate, then the install, with stubbed `headscale
