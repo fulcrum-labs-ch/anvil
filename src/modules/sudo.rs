@@ -51,7 +51,12 @@ impl SudoModule {
         out
     }
 
+    /// Always declared, so clearing `logfile` empties the rule instead of
+    /// orphaning it outside drift and rollback.
     fn logrotate_content(&self) -> String {
+        if self.cfg.logfile.is_empty() {
+            return "# Managed by anvil — no sudo logfile configured\n".into();
+        }
         format!(
             "# Managed by anvil — do not edit by hand\n\
              {} {{\n\
@@ -84,21 +89,20 @@ impl Module for SudoModule {
             ),
             reload: "true".into(),
         };
-        let mut decl = Declaration::new("sudo").file(ManagedFile::new(
-            DROP_IN,
-            self.desired_content(),
-            "0440",
-            "root:root",
-        ));
-        if !self.cfg.logfile.is_empty() {
-            decl = decl.file(ManagedFile::new(
+        Declaration::new("sudo")
+            .file(ManagedFile::new(
+                DROP_IN,
+                self.desired_content(),
+                "0440",
+                "root:root",
+            ))
+            .file(ManagedFile::new(
                 LOGROTATE,
                 self.logrotate_content(),
                 "0644",
                 "root:root",
-            ));
-        }
-        decl.guarded_reload(guard)
+            ))
+            .guarded_reload(guard)
     }
 }
 
@@ -182,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn logfile_gets_a_logrotate_rule_only_when_set() {
+    fn logrotate_rule_follows_logfile_and_stays_managed_when_cleared() {
         let decl = module(|c| c.logfile = "/var/log/sudo/cmd.log".into()).declaration();
         let rule = decl
             .files
@@ -193,7 +197,14 @@ mod tests {
         assert!(content.contains("/var/log/sudo/cmd.log {\n"));
         assert!(content.contains("rotate 13") && content.contains("missingok"));
 
+        // Cleared: the file stays ours (drift, rollback) but rotates nothing.
         let none = module(|c| c.logfile = String::new()).declaration();
-        assert!(none.files.iter().all(|f| f.path != LOGROTATE));
+        let rule = none
+            .files
+            .iter()
+            .find(|f| f.path == LOGROTATE)
+            .expect("still managed");
+        let content = rule.static_content().expect("static");
+        assert!(content.lines().all(|l| l.starts_with('#')), "{content}");
     }
 }

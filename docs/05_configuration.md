@@ -186,7 +186,7 @@ operator.
 | Field | Default |
 |---|---|
 | `use_pty` | `true` — `Defaults use_pty` |
-| `logfile` | `"/var/log/sudo.log"` — `Defaults logfile=`, rotated weekly (13 kept); `""` writes no `logfile` line |
+| `logfile` | `"/var/log/sudo.log"` — `Defaults logfile=`, rotated weekly (13 kept); `""` writes no `logfile` line and empties the rotation rule |
 | `timestamp_timeout` | `15` — minutes a sudo password stays cached; `0` asks every time |
 
 These are global `Defaults` in `/etc/sudoers.d/99-anvil-defaults`; they do not
