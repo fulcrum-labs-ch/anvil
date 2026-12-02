@@ -143,6 +143,11 @@ anvil rollback -c harden.toml             # restore backups, delete created file
 anvil rollback -c harden.toml --only sshd # or just one module
 ```
 
+**Removing a section:** deleting `[module]` from the config does not undo it,
+and rollback only knows the modules still in the config. Run
+`anvil rollback --only <module>` first, then delete the section. Otherwise its
+service keeps running and its files (including secrets) stay on the host.
+
 Before you run it on a live host:
 
 - **Commands are not generally undone.** Installed packages, created users
