@@ -548,12 +548,15 @@ impl CaddyModule {
                     "if [ \"${__caddy_dns_gone:-0}\" = 1 ]; then systemctl daemon-reload; __caddy_restart=1; fi; "
                         .to_string()
                 })
-                + "systemctl enable caddy >/dev/null 2>&1 || true; \
-                     if ! systemctl is-active --quiet caddy || [ \"${__caddy_restart:-0}\" = 1 ]; \
+                // Once rollback removed our Caddyfile and restored none (#53),
+                // the packaged unit cannot start: stop it, like vector.
+                + &format!("if [ -f {CADDYFILE} ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
+                     if ! systemctl is-active --quiet caddy || [ \"${{__caddy_restart:-0}}\" = 1 ]; \
                      then systemctl restart caddy; \
                      elif ! declare -p __creates >/dev/null 2>&1 \
-                     || [ \"${#__creates[@]}\" -gt 0 ] || [ \"${#__reverts[@]}\" -gt 0 ]; \
-                     then systemctl reload caddy || systemctl restart caddy; fi"
+                     || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ]; \
+                     then systemctl reload caddy || systemctl restart caddy; fi; \
+                     else systemctl disable --now caddy >/dev/null 2>&1 || true; fi")
                 + &(if self.uses_tailscale_certs() {
                     Self::tailscaled_restart()
                 } else {
@@ -1083,10 +1086,13 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             .args(["+x", &stub.to_string_lossy()])
             .status()
             .ok()?;
+        // Never depend on the host's own Caddyfile: point the guard at a temp one.
+        let caddyfile = dir.join("Caddyfile");
+        std::fs::write(&caddyfile, "").ok()?;
         let script = format!(
             "set -euo pipefail\nPATH='{}':$PATH\n{prelude}\n{}",
             dir.display(),
-            reload
+            reload.replace(CADDYFILE, &caddyfile.to_string_lossy())
         );
         let ok = std::process::Command::new("bash")
             .args(["-c", &script])
@@ -1476,6 +1482,20 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         for s in [decl.render_probe(), decl.render_apply(), rollback] {
             assert!(!s.contains("/var/lib/caddy"), "certificates are off-limits");
         }
+    }
+
+    #[test]
+    fn rollback_stops_caddy_once_no_caddyfile_is_left() {
+        // #53: without a Caddyfile the packaged unit cannot start; stop it
+        // like vector instead of enabling and restarting it.
+        let reload = module(|_| {})
+            .reload_guard()
+            .reload
+            .replace(CADDYFILE, "/nonexistent/anvil-test/Caddyfile");
+        let Some(calls) = run_reload_of(&reload, ":", false) else {
+            return;
+        };
+        assert_eq!(calls, "disable --now caddy\n");
     }
 
     #[test]
