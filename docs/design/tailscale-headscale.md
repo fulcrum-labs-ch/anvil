@@ -60,7 +60,7 @@ As found by the study (line references are to the code at that time). Since fixe
 
 What it does:
 
-- Installs a pinned `headscale` `.deb` by arch (`headscale.rs:265-289`). Default `version` is `0.23.0` (`src/config/schema.rs`, `HeadscaleSection`).
+- Installs a pinned `headscale` `.deb` by arch (`headscale.rs:265-289`). Default `version` is `0.29.8` (`src/config/schema.rs`, `HeadscaleSection`).
 - Writes `/etc/headscale/config.yaml` (`headscale.rs:100-130`), a systemd unit (`:133-153`), and an optional inline ACL (`acl.hujson`, `:70-96`, `:406-408`).
 - Runs `headscale users create` and `headscale preauthkeys create` from `auth_keys`, and stores each key in `/var/lib/headscale/preauth-<name>.key` (`:356`, `:364-365`).
 - Optional Headplane web UI as a Docker container (`:231-260`).
@@ -503,7 +503,7 @@ Dependencies: T1 before anything that enables `tailnet_only_ssh` in production. 
 ## 9. Uncertainties (what this study did not verify)
 
 - **netcup REST API:** the firewall endpoint paths and schemas are not verified against an official netcup page. The only sources are third-party CLIs and SDKs.
-- **Headscale version behaviour:** the `0.23.0` default and whether `headscale users create` / `preauthkeys create --user <name>` still take a name (vs an ID) on current releases. Not checked against release notes.
+- **Headscale version behaviour:** the default is now `0.29.8` (PR #38). `headscale users create` still takes a name; `preauthkeys create --user` takes the user's numeric ID from 0.26 on, so anvil looks the ID up with `users list --name` (a name before 0.26). Other CLI changes between releases are not checked against release notes.
 - **Headscale ACME ports:** that headscale's native ACME needs 80 and 443 — assumed from general knowledge; check the headscale docs for your version.
 - **Tailscale default ports** (WireGuard 41641, STUN 3478): from general knowledge; not re-fetched.
 - **`tailscale up` with changed flags:** tailscale refuses a re-`up` that does not name every non-default flag already set (e.g. `--ssh` once RunSSH is on), so anvil passes the node's current `--ssh` value (PR #23). Whether changing other flags needs `--reset` is not tested.

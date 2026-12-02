@@ -249,11 +249,14 @@ Each section deserializes to a spec; every spec also accepts an `order_override`
   (array of `CloudEdgeRule { direction, protocol, port:string?, source_ips:[string],
   description:string? }`). Runs **locally** via `hcloud` CLI (see §8).
 - R43. `[headscale]` — `version`, `server_url`, `listen_addr`, `db_path`,
+  `tls_cert_path`(string?)/`tls_key_path`(string?) (both or neither),
+  `tls_letsencrypt_hostname`(string?), `tls_letsencrypt_challenge_type`(string:
+  HTTP-01|TLS-ALPN-01),
   `acl_policy`(string?)/`acl_policy_path`(string?), `auth_keys`(array of
   `AuthKeySpec { name, reusable:bool, expiration:string }`), `headplane`(bool),
   `headplane_version`(string?), `headplane_listen`.
 - R44. `[tailscale]` — `login_server`, `auth_key`, `hostname`(string?),
-  `accept_routes`(bool), `tailnet_only_ssh`(bool).
+  `accept_routes`(bool), `tailnet_only_ssh`(bool), `ssh`(bool).
 - R45. `[greptimedb]` — `http_port`/`grpc_port`/`mysql_port`/`postgres_port`(u16),
   `data_dir`, `listen_address`, `version`. `data_dir` must be an absolute path
   without whitespace or `:` — it is embedded in the unit's docker `-v` flag,
@@ -261,6 +264,18 @@ Each section deserializes to a spec; every spec also accepts an `order_override`
   `version` defaults to a pinned release (`v0.9.5`) and must match
   `vMAJOR.MINOR.PATCH`; floating tags (`latest`) are rejected — a
   default-enabled section must not deploy an unreproducible image.
+- R45a. `[itsaplan]` — `domain`, `api_domain`, `version`,
+  `api_port`/`web_port`(u16), `postgres_password`, `better_auth_secret`,
+  `app_encryption_key`, `s3_access_key_id`, `s3_secret_access_key`,
+  `owner_registered`(bool). `domain` and `api_domain` are two different DNS
+  hostnames sharing a parent domain that is not a public suffix (it becomes
+  the session cookie's domain). `version` defaults to a pinned release
+  (`1.13.0`) and must match `MAJOR.MINOR.PATCH`. The ports (defaults
+  3100/3101) are two different non-zero ports. `postgres_password` must be
+  URL-safe — it is embedded in `DATABASE_URL`. Until `owner_registered` is
+  `true`, validation refuses a `[caddy]` site in front of either port without
+  `allow` or `basic_auth`: the first account to register becomes instance
+  admin. Refused on a Podman host.
 - R46. `[vector]` — `greptimedb_host`, `greptimedb_grpc_port`/`_http_port`(u16),
   `db_name`, `extra_log_files`([string]), `scrape_interval_secs`(u16).
 - R47. `[execution_order]` — `modules`([string]): explicit total order override.
@@ -414,7 +429,8 @@ detection, and rollback via backups. The exact directive *values* and command
   firewall (`firewall create` / `set-rules`) from `rules` and apply it to
   `server_name`. Always keeps the configured SSH port open (R61).
 - R83. **headscale** — install headscale at `version`, write `config.yaml`
-  (server_url, listen, db, optional ACL policy), a systemd unit, and pre-auth keys;
+  (server_url, listen, db, optional TLS — a certificate/key pair or Let's
+  Encrypt, served by headscale itself — optional ACL policy), a systemd unit, and pre-auth keys;
   optionally install Headplane (web UI) at its version/listen. Restart on config
   change.
 - R84. **tailscale** — install tailscale, `tailscale up` with `--login-server`,
@@ -423,6 +439,11 @@ detection, and rollback via backups. The exact directive *values* and command
   with a fallback guard (R62).
 - R85. **greptimedb** — run GreptimeDB (pinned image `version`) via Docker with a
   systemd unit; bind its ports to loopback; data dir with non-world-writable perms.
+- R85a. **itsaplan** — run It's a Plan (pinned images at `version`) as the
+  compose project `itsaplan`, built by the `containers` module's machinery;
+  publish web and api on loopback only (front them with two `[caddy]` sites);
+  keep the five secrets in a 0600 `.env`, never in the diffable compose file.
+  Rollback takes the project down and keeps its named volumes.
 - R86. **vector** — install Vector, configure it to scrape journald + `extra_log_files`
   and ship to GreptimeDB (`greptimedb_host`, gRPC/HTTP ports, `db_name`,
   `scrape_interval_secs`); systemd-managed.
