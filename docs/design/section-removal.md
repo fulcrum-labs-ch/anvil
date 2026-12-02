@@ -17,9 +17,9 @@ it is still there and how to remove it.
 2. **Detect** in every command that already connects (`apply`, `check`,
    `status`, `diff`): a module recorded on the host but absent from the config
    is reported as *orphaned*, with the exact command to remove it.
-3. **Remove only on request**: `anvil rollback --only <module>` keeps working
-   after the section is gone, by running the stored script. No automatic
-   teardown, no new verb.
+3. **Remove only on request**: a new `anvil remove <module>` takes a module
+   off the host, whether its section is still in the config or not. For a
+   deleted section it runs the stored script. No automatic teardown.
 4. **Protected modules** (access to the host) are detected and reported, but
    never removed from stored state: put the section back, roll back, delete.
 
@@ -218,7 +218,7 @@ implicit logs-only `docker` module is not one).
 
 warning: 1 module is still on 203.0.113.7 but no longer in the config:
   itsaplan   applied 2026-11-30 by anvil 0.1.0; service running, .env on disk
-             remove it:  anvil rollback -c harden.toml --only itsaplan --host 203.0.113.7
+             remove it:  anvil remove itsaplan -c harden.toml --host 203.0.113.7
              (keeps its data volumes)
 ```
 
@@ -258,15 +258,28 @@ whose `Created` paths still exist (or whose `Modified` paths still have a
 | Option | For | Against |
 |---|---|---|
 | (a) Warn only, with the exact command | No new way to break a host. Meets the goal ("clearly told"). | The command must work without the section, or the warning sends the operator in a circle (restore, roll back, delete). |
-| (b1) `rollback --only <orphan>` from stored state | No new verb; the command already documented for this. Explicit per module. Same scripts, same order, same output as today. | "rollback" is a slightly odd word for removing an app. |
-| (b2) New `anvil remove <module>` | Clear word. Room for `--purge-data` later. | A second command that does what `rollback --only` does; two code paths to keep safe. |
+| (b1) `rollback --only <orphan>` from stored state | No new verb; the command already documented for this. | "rollback" reads as "back to the previous version". anvil's rollback never does that: it always returns to before anvil. Stretching the word further keeps the two journeys confused. |
+| (b2) New `anvil remove <module>` | Says what it does. Separates "I want it gone" from "undo a bad change" (which is: fix the config, apply again). Room for `--purge-data` later. | A second command over what `rollback --only` does; must share one code path. |
 | (b3) `apply --prune` | One command converges both ways. | Lands in CI scripts and becomes (c). Teardown and apply in one run complicates ordering and failure handling. |
 | (c) Automatic teardown in `apply` | Config is the whole truth. | A commented-out section, a broken `include`, a profile switch or a typo'd section name tears down a service unattended. Violates "no data or access loss without an explicit flag". |
 
-**Recommended: (a) + (b1).** Detection warns everywhere; removal is
-`rollback --only <module>`, which no longer cares whether the section is still
-in the file. `rollback` without `--only` keeps its meaning (the modules in the
-config) and never touches orphans. (b3) and (c) are not proposed.
+**Recommended: (a) + (b2)** (owner's direction, 2026-12-02: the name
+`rollback` is the source of confusion). Detection warns everywhere; removal
+is `anvil remove <module>[,<module>]`:
+
+- With the section present it renders the rollback script from the config,
+  exactly as `rollback --only <module>` does today. With the section gone it
+  runs the stored script. One code path: the same selection, order, guards
+  and output as `rollback`.
+- A module must always be named; there is no "remove everything".
+- `rollback` stays as it is and keeps its meaning (the modules in the
+  config, back to before anvil). It never touches orphans; asked for one, its
+  error names `anvil remove`.
+- The docs state the two journeys: *gone* is `remove`; *last good value* is
+  the previous config plus `apply`, since anvil keeps no history of applied
+  values.
+
+(b3) and (c) are not proposed.
 
 ### What "remove" means
 
@@ -306,7 +319,7 @@ the inventory. `restic` is removable but its warning says that backups stop.
 
 ### Running a stored script
 
-- `rollback --only a,b` accepts an id that is not in the config when the
+- `remove a,b` accepts an id that is not in the config when the
   class allows it and the host has a stored script. Without one, the error
   names the way out (restore the section).
 - A fixed runner on the host executes the file after checking it is a regular
@@ -331,7 +344,7 @@ the inventory. `restic` is removable but its warning says that backups stop.
   stored-script runner parse under `bash -n` for the wide config; the
   sentinel-secret test above.
 - **CLI** (`tests/cli.rs`): pure "plan ids + registry listing → orphans"
-  function and its human/JSON rendering; `rollback --only <id not in config>`
+  function and its human/JSON rendering; `remove <id not in config>`
   error text for unknown, protected and no-stored-script cases.
 - **Adversarial** (`order.rs` and CLI): a protected id is refused whatever
   the flags, `--only` mix or registry content; a registry entry for a
@@ -342,7 +355,7 @@ the inventory. `restic` is removable but its warning says that backups stop.
   set logic.
 - **Acceptance** (`scripts/acceptance.sh`, disposable host, new step): apply
   with a small `[containers]` project, delete the section, `apply` reports
-  the orphan, `rollback --only containers` removes unit and `.env`, the named
+  the orphan, `anvil remove containers` removes unit and `.env`, the named
   volume is still there, the registry entry is gone, a second `apply` is
   quiet. Then the same for `[sshd]`: reported, removal refused.
 
@@ -360,7 +373,8 @@ One PR each; none starts before this document is accepted.
    back, roll back, delete), one without gets the clean-up-by-hand text, and
    all carry `removable: false`: the output never names a command the
    shipped version cannot run.
-3. **Remove, apps class.** `rollback --only <orphan>` from stored state,
+3. **Remove, apps class.** `anvil remove <module>` for configured modules
+   and, from stored state, for orphans of this class;
    runner trust checks, ordering, dry-run. The apps class switches to the
    direct command in the same PR. Acceptance step.
 4. **Remove, hardening class.** Enable the class, and its direct command,
@@ -376,8 +390,9 @@ Until step 3 ships, the documented rule stays: run
 
 ## Open questions for the owner
 
-1. **Verb.** `rollback --only <orphan>` (recommended) or a new
-   `anvil remove <module>`?
+1. **Verb.** Leaning `anvil remove <module>` (owner, 2026-12-02). To
+   confirm: the name, and that `rollback` stays unchanged beside it rather
+   than being deprecated for single modules.
 2. **`apply` exit code** when orphans exist: unchanged with a warning
    (recommended), or non-zero so CI fails until the operator decides?
 3. **Protected list.** Confirm the additions (tailscale, headscale, hetzner,
