@@ -669,8 +669,8 @@ when only `db_path` changed), and refuses a skipped minor, a downgrade, or a
 target it cannot parse. It steps from the minor that last served that
 `db_path` (recorded in the root-owned `/var/lib/anvil/headscale-served`
 once its migrations ran: when the guarded reload's `headscale configtest`
-passes, which opens the database like `serve` does, and when headscale
-answers after a restart), so a package that was installed but never served
+passes, which opens the database like `serve` does, just before the
+restart), so a package that was installed but never served
 does not count; a daemon whose executable is not exactly the installed
 `/usr/bin/headscale` (a replaced binary, or one from elsewhere) shows as
 drift and is restarted. While the package installs, anvil keeps its install
@@ -678,7 +678,7 @@ script from restarting headscale on the old `config.yaml` (a temporary
 `/usr/sbin/policy-rc.d` for this unit only, left alone if the host has its
 own); the guarded reload restarts it on the new one. If the record cannot be
 written the apply fails, before anything that may migrate is installed,
-tested or started: a stale record would let a later downgrade through. The
+tested or (re)started: a stale record would let a later downgrade through. The
 record also keeps the highest minor ever started on that database (it may
 have migrated it without serving), and no downgrade goes below it. Without a record (hosts
 set up before it) it takes the installed package's version only while

@@ -64,8 +64,8 @@ pub fn validate_pins(c: &HeadscaleSection) -> Result<()> {
 
 pub const CONFIG_PATH: &str = "/etc/headscale/config.yaml";
 /// `<minor>\t<db_path>`: the headscale minor whose migrations last ran on
-/// that database: it served it after a (re)start (they run before it
-/// listens) or passed `configtest` on it (which opens it the same way).
+/// that database: it passed the reload guard's `configtest` on it, which
+/// opens (and migrates) it the way `serve` does before it listens.
 /// Root-owned, outside the service-writable state directory. A failed write
 /// fails the apply: a stale record would let the migration gate pass a
 /// downgrade or a skipped minor.
@@ -418,10 +418,12 @@ impl HeadscaleModule {
 
     /// After a (re)start, wait until headscale answers on `listen_addr` (the
     /// unit is Type=simple: `systemctl` returns before it loads its TLS pair,
-    /// migrates or binds), then record the minor that now serves. The wait
-    /// is a 90 s deadline (plus one last probe of at most 2 s), not a number
-    /// of attempts. Skipped by rollback, whose restored files may name
-    /// another listener, and once the reload has already failed.
+    /// migrates or binds). The wait is a 90 s deadline (plus one last probe
+    /// of at most 2 s), not a number of attempts. Skipped by rollback, whose
+    /// restored files may name another listener, and once the reload has
+    /// already failed. It records nothing: the guard's `configtest` did,
+    /// before the restart, so no write can fail a reload that already
+    /// serves the new config.
     fn serving_check(&self) -> String {
         let (host, port) = listen_parts(&self.cfg.listen_addr).unwrap_or_default();
         let host = match host.as_str() {
@@ -461,13 +463,7 @@ impl HeadscaleModule {
              \x20\x20 [ \"$SECONDS\" -lt \"$__hs_end\" ] || break\n\
              \x20\x20 sleep 1\n\
              \x20 done\n\
-             \x20 if [ \"$__hs_up\" = 1 ]; then\n\
-             \x20\x20 # Record only a daemon that is the installed binary.\n\
-             \x20\x20 if {RUNS_INSTALLED}; then\n\
-             \x20\x20\x20 __hs_m=$({INSTALLED_MINOR})\n\
-             \x20\x20\x20 if [ -n \"$__hs_m\" ]; then __hs_record \"$__hs_m\" \"$__hs_m\" || __hs_fail=1; fi\n\
-             \x20\x20 fi\n\
-             \x20 else\n\
+             \x20 if [ \"$__hs_up\" != 1 ]; then\n\
              \x20\x20 printf '{MARK_FAILED} headscale is not serving on %s\\n' {addr}; __hs_fail=1\n\
              \x20 fi\n\
              fi\n",
@@ -615,7 +611,7 @@ impl HeadscaleModule {
              fi\n\
              __hs_rc=0\n\
              dpkg -i \"$__hs_tmp\" || apt-get -f install -y || __hs_rc=$?\n\
-             if [ \"$__hs_own\" = 1 ]; then rm -f {POLICY_RC}; fi\n\
+             if [ \"$__hs_own\" = 1 ]; then rm -f {POLICY_RC}; fi # else: `policy_cleanup`\n\
              rm -f \"$__hs_tmp\"\n\
              [ \"$__hs_rc\" = 0 ] || exit \"$__hs_rc\""
         );
@@ -623,6 +619,17 @@ impl HeadscaleModule {
             format!("install headscale {}", self.cfg.version),
             detect,
             converge,
+        )
+    }
+
+    /// An install killed between dpkg and its cleanup leaves our
+    /// policy-rc.d behind while the version already matches (so the install
+    /// does not run again): remove it on any apply. Only ours, by its marker.
+    fn policy_cleanup(&self) -> ManagedCommand {
+        ManagedCommand::new(
+            "no leftover headscale policy-rc.d",
+            format!("! grep -qF 'anvil: headscale install' {POLICY_RC} 2>/dev/null"),
+            format!("rm -f {POLICY_RC}"),
         )
     }
 
@@ -856,6 +863,7 @@ impl Module for HeadscaleModule {
         let mut decl = Declaration::new("headscale")
             .command(self.migration_gate())
             .command(self.install_command())
+            .command(self.policy_cleanup())
             .command(self.ensure_user());
         if self.cfg.headplane {
             let eng = if self.engine == Engine::Podman {
@@ -1209,7 +1217,44 @@ mod tests {
             std::fs::read_to_string(&prc).unwrap(),
             "#!/bin/sh\nexit 101\n"
         );
-        std::fs::remove_file(&prc).unwrap();
+        // A leftover of ours beside an already installed version (the
+        // install does not run again) is drift, and removed; theirs is not.
+        let clean = m.policy_cleanup();
+        let cleanup = |body: Option<&str>| {
+            match body {
+                Some(b) => std::fs::write(&prc, b).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&prc);
+                }
+            }
+            let out = std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!(
+                        "if {}; then echo OK; else echo DRIFTED\n{}\nfi",
+                        clean.detect, clean.converge
+                    )
+                    .replace(POLICY_RC, &prc.to_string_lossy()),
+                ])
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                prc.exists(),
+            )
+        };
+        assert_eq!(cleanup(None), ("OK\n".into(), false));
+        assert_eq!(
+            cleanup(Some("#!/bin/sh\nexit 101\n")),
+            ("OK\n".into(), true)
+        );
+        assert_eq!(
+            cleanup(Some("#!/bin/sh\n# anvil: headscale install\nexit 0\n")),
+            ("DRIFTED\n".into(), false)
+        );
+        let d = m.declaration();
+        assert!(d.commands[1].describe.starts_with("install headscale"));
+        assert_eq!(d.commands[2].describe, clean.describe);
         // No floor record, no install: dpkg would start what migrates.
         std::fs::remove_dir_all(dir.join("anvil")).unwrap();
         std::fs::write(dir.join("anvil"), "a file, not a directory").unwrap();
@@ -1918,7 +1963,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_waits_until_headscale_serves_and_records_the_minor() {
+    fn reload_waits_until_headscale_serves() {
         let check = |f: &dyn Fn(&mut HeadscaleSection)| module(|c| f(c)).serving_check();
         let plain = check(&|_| {});
         assert!(
@@ -1983,23 +2028,14 @@ mod tests {
             )
         };
         let run = |up: bool, rollback: bool| run_with(up, rollback, "/usr/bin/headscale", 0);
-        // The record names the minor and the database it migrated.
+        // Serving: nothing is written after the restart (configtest
+        // recorded the minor before it), so nothing can fail here.
         assert_eq!(
             run(true, false),
-            (
-                "FAIL=0 PROBES=1\n".into(),
-                "29\t/var/lib/headscale/db.sqlite\t29\n".into()
-            )
+            ("FAIL=0 PROBES=1\n".into(), String::new())
         );
-        // Not recorded: a daemon that is not the installed binary.
-        for exe in ["/usr/bin/headscale (deleted)", "/usr/local/bin/headscale"] {
-            assert_eq!(
-                run_with(true, false, exe, 0),
-                ("FAIL=0 PROBES=1\n".into(), String::new()),
-                "{exe}"
-            );
-        }
-        // A reload that already failed neither waits nor records.
+        assert!(!plain.contains("__hs_record"), "{plain}");
+        // A reload that already failed does not wait.
         assert_eq!(
             run_with(true, false, "/usr/bin/headscale", 1),
             ("FAIL=1 PROBES=0\n".into(), String::new())
@@ -2017,25 +2053,6 @@ mod tests {
             run(false, true),
             ("FAIL=0 PROBES=0\n".into(), String::new()),
             "rollback skips it"
-        );
-        // A record that cannot be written fails the reload.
-        std::fs::write(&served, "").unwrap();
-        std::fs::create_dir_all(dir.join("headscale-served.tmp")).unwrap();
-        let script = format!(
-            "__hs_fail=0\ncurl() {{ :; }}\n\
-             systemctl() {{ [ \"$1\" = show ] && echo 42; return 0; }}\nreadlink() {{ echo /usr/bin/headscale; }}\n\
-             headscale() {{ echo 'headscale version v0.29.8'; }}\n{}\necho FAIL=$__hs_fail\n",
-            format!("{}{plain}", module(|_| {}).record_fn())
-                .replace("/var/lib/anvil", &dir.to_string_lossy())
-        );
-        let out = std::process::Command::new("bash")
-            .args(["-c", &script])
-            .output()
-            .expect("run bash");
-        let out = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.contains("FAILED: headscale: cannot write") && out.ends_with("FAIL=1\n"),
-            "{out}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
