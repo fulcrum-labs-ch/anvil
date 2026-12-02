@@ -326,6 +326,10 @@ impl Module for ContainersModule {
                  \x20\x20\x20 printf 'FAILED: compose project %s still has containers\\n' {project}\n\
                  \x20\x20\x20 exit 1\n\
                  \x20\x20 fi\n\
+                 \x20 elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ]; then\n\
+                 \x20\x20 # A daemon without the CLI may still run the project.\n\
+                 \x20\x20 printf 'FAILED: compose project %s: a Docker daemon runs, but no docker CLI to check it\\n' {project}\n\
+                 \x20\x20 exit 1\n\
                  \x20 fi\n\
                  \x20 systemctl reset-failed {unit} >/dev/null 2>&1 || true\n\
                  \x20 rmdir {dir} {root} /etc/anvil 2>/dev/null || true\n\
@@ -658,6 +662,11 @@ mod tests {
         ));
         assert!(tail.contains(
             "elif [ -n \"$__cp\" ]; then\n    printf 'FAILED: compose project %s still has containers\\n' 'web'\n    exit 1"
+        ));
+        // No CLI to ask, but a daemon socket: unverified, so not finished.
+        assert!(tail.contains("elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ]; then"));
+        assert!(tail.contains(
+            "printf 'FAILED: compose project %s: a Docker daemon runs, but no docker CLI to check it\\n' 'web'\n   exit 1"
         ));
     }
 
