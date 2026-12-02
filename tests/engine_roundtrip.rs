@@ -624,3 +624,45 @@ fn rollback_never_deletes_a_preexisting_file_anvil_only_chmodded() {
     assert!(ok && out.contains("left in place"), "{out}");
     assert!(std::path::Path::new(&path).exists());
 }
+
+#[test]
+fn a_retried_rollback_never_deletes_a_file_it_restored() {
+    // #39: an old manifest lists the path as Created (an earlier run created
+    // it, a rollback removed it). The operator's own file there was backed up
+    // by a later apply and restored by rollback, which dropped the backup. A
+    // retry (a stored script re-run) must not read the old Created line and
+    // delete the restored file.
+    if !ready() {
+        eprintln!("skipping: needs bash + GNU stat");
+        return;
+    }
+    let dir = scratch("retry");
+    let owner = current_owner_group();
+    let chown_dir = chown_stub_dir();
+    let state = format!("ANVIL_STATE_DIR='{dir}/state'\n");
+    let run = |script: String| run_script(&(state.clone() + &script), &chown_dir);
+    let path = format!("{dir}/app.conf");
+    fs::create_dir_all(format!("{dir}/state/runs")).unwrap();
+    fs::write(
+        format!("{dir}/state/runs/rt.20200101T000000"),
+        format!("Created\t{path}\t20200101T000000\n"),
+    )
+    .unwrap();
+    fs::write(&path, "operator's own\n").unwrap();
+    let decl = Declaration::new("rt").file(ManagedFile::new(&path, "anvil\n", "0644", &owner));
+    // The apply's manifest goes to the fixed host path: relocate it here.
+    let apply = decl
+        .render_apply()
+        .replace("'/var/lib/anvil/runs'", &format!("'{dir}/state/runs'"));
+    let (ok, out) = run(apply);
+    assert!(ok, "apply failed:\n{out}");
+    for attempt in ["rollback", "retried rollback"] {
+        let (ok, out) = run(decl.render_rollback());
+        assert!(ok, "{attempt} failed:\n{out}");
+        assert_eq!(
+            fs::read_to_string(&path).ok().as_deref(),
+            Some("operator's own\n"),
+            "{attempt}:\n{out}"
+        );
+    }
+}

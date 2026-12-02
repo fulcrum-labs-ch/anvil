@@ -736,7 +736,7 @@ fn render_file_rollback(f: &ManagedFile) -> String {
          elif [ -L \"$__path\" ]; then\n\
          \x20 printf '{ok} %s is a symlink anvil does not manage; left alone\\n' \"$__path\"\n\
          elif [ -e \"$__path\" ] && {{ __anvil_created \"$__path\" \\\n\
-         \x20 || grep -qsF \"$(printf 'Created\\t%s\\t' \"$__path\")\" \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/*; }}; then\n\
+         \x20 || [ \"$(__anvil_last_change \"$__path\")\" = Created ]; }}; then\n\
          \x20 rm -f \"$__path\"\n\
          \x20 printf '{changed} %s removed (created by anvil, no backup)\\n' \"$__path\"\n\
          elif [ -e \"$__path\" ]; then\n\
@@ -757,11 +757,16 @@ fn render_file_rollback(f: &ManagedFile) -> String {
 /// Shell helpers over [`CREATED_LIST`]: `__anvil_created <path>` tests
 /// membership, `__anvil_remember`/`__anvil_forget` add/remove a line.
 /// Whole-line fixed-string matching (`grep -xF`), so paths are never regexes.
+/// `__anvil_last_change <path>` prints the verb of the path's newest manifest
+/// line (`Created`/`Modified`, by timestamp; a tie reads as `Modified`): an
+/// old `Created` line must not delete a file a later run backed up and a
+/// rollback restored, also when that rollback is retried (#39).
 fn created_list_fns() -> String {
     format!(
         "__created_list=${{ANVIL_STATE_DIR:-{state}}}/created\n\
          __anvil_created() {{ grep -qsxF -- \"$1\" \"$__created_list\"; }}\n\
          __anvil_remember() {{ __anvil_created \"$1\" || {{ mkdir -p \"$(dirname \"$__created_list\")\" && printf '%s\\n' \"$1\" >> \"$__created_list\"; }} || true; }}\n\
+         __anvil_last_change() {{ __p=\"$1\" awk -F '\\t' '($1 == \"Created\" || $1 == \"Modified\") && $2 == ENVIRON[\"__p\"] {{ print $3 \"\\t\" $1 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }}\n\
          __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n",
         state = shell_escape(CREATED_LIST.trim_end_matches("/created")),
     )

@@ -293,8 +293,11 @@ probes are not recorded.
   later run would delete the same path if an old manifest still lists it as
   `Created` (`render_file_rollback` falls back to `runs/*`). A rollback that
   fails halfway and is retried can hit that. This is an engine defect that
-  exists today; it must be fixed before stored scripts run (step 3), so that
-  a path restored from a backup is never deleted by a later run.
+  exists today. It is fixed in step 1, before any script is recorded: a
+  script stored without the fix would keep the defect on the host. The
+  fallback now deletes only when the path's newest manifest line is
+  `Created`; a later `Modified` (the backup a restore came from) wins, so a
+  path restored from a backup is never deleted by a later run.
 - **Concurrent runs.** anvil has no host lock today, and two applies against
   one host at the same time are unsupported with or without this design.
   Registry steps take `flock` on `/var/lib/anvil/applied/.lock` so an entry
@@ -529,10 +532,11 @@ There is no way to delete data through anvil in v1.
 
 One PR each; none starts before this document is accepted.
 
-1. **Record.** Registry written by `apply` before each module, deleted after
-   a rollback whose markers show no failure; class table with its two tests;
-   the "do not store" mark and the sentinel test. No visible change except
-   the fail-closed rule.
+1. **Record.** The engine fix for retried rollbacks first, since every
+   script recorded from here on carries it; then the registry written by
+   `apply` before each module, deleted after a rollback whose markers show
+   no failure; class table with its two tests; the "do not store" mark and
+   the sentinel test. No visible change except the fail-closed rule.
 2. **Report.** Registry read in `apply`/`check`/`status`/`diff`, also with an
    empty plan; the left-config list, JSON field, exit codes. Nothing is
    removed yet, so a module with a rollback carries the manual way out (put
@@ -541,8 +545,7 @@ One PR each; none starts before this document is accepted.
    `hetzner`) carries the clean-up-by-hand text. Docs: commands, concepts, and the two
    journeys ("gone" versus "last good value").
 3. **Stored scripts run.** `rollback --only <module>` for a module that left
-   the config, including the engine fix for retried rollbacks, the `users` guard
-   from the script header and the
+   the config, the `users` guard from the script header and the
    acknowledgement for no-rollback entries; then removal of apps by `apply`
    with confirmation and `--remove-apps`. Runner trust checks. Acceptance
    step.
