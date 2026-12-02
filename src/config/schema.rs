@@ -231,6 +231,33 @@ pub struct UsersSection {
     pub order_override: OrderOverride,
 }
 
+// --- [sudo] (#13, CIS 5.3) --------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SudoSection {
+    /// `Defaults use_pty`: a command run through sudo gets its own pty.
+    #[serde(default = "t")]
+    pub use_pty: bool,
+    /// `Defaults logfile=`: absolute path; `""` leaves sudo's logging as is.
+    #[serde(default = "default_sudo_logfile")]
+    pub logfile: String,
+    /// `Defaults timestamp_timeout=`: minutes a password stays cached
+    /// (`0` asks every time).
+    #[serde(default = "default_sudo_timestamp_timeout")]
+    pub timestamp_timeout: u16,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
+fn default_sudo_logfile() -> String {
+    "/var/log/sudo.log".into()
+}
+
+fn default_sudo_timestamp_timeout() -> u16 {
+    15
+}
+
 // --- [kernel] (R28) ---------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1970,6 +1997,19 @@ jwt_secret = "j"
         assert_eq!(f.db_ssl_mode, "disable");
         assert_eq!((f.deploy.as_str(), f.listen.as_str()), ("native", "public"));
         assert!(f.image_digest.is_none());
+    }
+
+    #[test]
+    fn sudo_defaults_are_pinned() {
+        let s: SudoSection = empty();
+        assert!(s.use_pty);
+        assert_eq!(s.logfile, "/var/log/sudo.log");
+        assert_eq!(s.timestamp_timeout, 15);
+        let set: SudoSection =
+            toml::from_str("use_pty = false\nlogfile = \"\"\ntimestamp_timeout = 0").unwrap();
+        assert!(!set.use_pty && set.logfile.is_empty() && set.timestamp_timeout == 0);
+        // -1 (never ask again) is not expressible.
+        assert!(toml::from_str::<SudoSection>("timestamp_timeout = -1").is_err());
     }
 
     #[test]

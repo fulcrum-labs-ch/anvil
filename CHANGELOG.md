@@ -85,6 +85,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[sudo]` module (#13, CIS 5.3): `Defaults use_pty`, `logfile=`
+  (`/var/log/sudo.log`, with a logrotate rule) and `timestamp_timeout=` (15
+  minutes) in `/etc/sudoers.d/99-anvil-defaults`. The drop-in is checked with
+  `visudo -cf` and removed again if it does not parse. Opt-in like
+  every section; no profile enables it.
 - `[headscale]` TLS without a reverse proxy: `tls_cert_path` +
   `tls_key_path` (PEM files headscale serves), or
   `tls_letsencrypt_hostname` (the `server_url` host) with

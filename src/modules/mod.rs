@@ -37,6 +37,7 @@ pub mod rootless_sandbox;
 pub mod runner_common;
 pub mod ssh_crypto;
 pub mod sshd;
+pub mod sudo;
 pub mod suid;
 pub mod tailscale;
 pub mod tls;
@@ -359,6 +360,7 @@ fn build_module(id: &str, config: &Config) -> Option<Box<dyn Module>> {
             .is_some_and(|f| f.ephemeral() && !f.docker_rootless());
     match id {
         "users" => m!(users, users::UsersModule::new),
+        "sudo" => m!(sudo, sudo::SudoModule::new),
         "packages" => m!(packages, packages::PackagesModule::new),
         "sshd" => m!(sshd, sshd::SshdModule::new),
         "ssh_crypto" => m!(ssh_crypto, ssh_crypto::SshCryptoModule::new),

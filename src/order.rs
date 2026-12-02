@@ -15,6 +15,8 @@ use crate::error::{AnvilError, Result};
 pub fn default_order(id: &str) -> i64 {
     match id {
         "users" => 10,
+        // Right after the accounts whose sudo use it governs.
+        "sudo" => 12,
         "packages" => 15,
         "sshd" => 20,
         "ssh_crypto" => 25,
@@ -388,6 +390,7 @@ mod tests {
         let order = resolve_order(&sections(crate::config::MODULE_IDS), None).unwrap();
         let expected = [
             "users",
+            "sudo",
             "packages",
             "sshd",
             "ssh_crypto",
@@ -482,6 +485,7 @@ mod tests {
             "kernel_modules",
             "kernel",
             "packages",
+            "sudo",
             "users",
         ];
         assert_eq!(

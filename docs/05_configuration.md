@@ -181,6 +181,22 @@ operator.
 `name` is **required** (letters/digits/`_`/`-`, must start with a letter or
 `_`, max 32 chars). `sudo = true` writes a `NOPASSWD` sudoers drop-in.
 
+### `[sudo]`
+
+| Field | Default |
+|---|---|
+| `use_pty` | `true` — `Defaults use_pty` |
+| `logfile` | `"/var/log/sudo.log"` — `Defaults logfile=`, rotated weekly (13 kept); `""` writes no `logfile` line and empties the rotation rule |
+| `timestamp_timeout` | `15` — minutes a sudo password stays cached; `0` asks every time |
+
+These are global `Defaults` in `/etc/sudoers.d/99-anvil-defaults`; they do not
+grant or remove any sudo right. `NOPASSWD` accounts (`[users]` `sudo = true`)
+are never asked for a password, whatever `timestamp_timeout` says. With
+`use_pty` and sudo run from a terminal, a process that a sudo command leaves
+behind in the background (`sudo sh -c 'cmd &'`) can receive a hangup when that
+command returns and sudo closes the pty. Start long-running work through
+systemd instead.
+
 ### `[kernel]` (sysctl)
 
 | Field | Default |
