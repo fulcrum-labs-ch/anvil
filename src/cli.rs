@@ -1684,16 +1684,16 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     // userns-remapped containers), but sshd/ssh_crypto before `firewall`, so
     // the firewall rollback allows the port the restored sshd listens on.
     // The fourth element is the script as shown by --dry-run: secrets masked.
-    // The fifth is what the registry would store for it (#39): an entry is
-    // deleted only if it holds exactly that.
-    let scripts: Vec<(&'static str, String, bool, String, Option<String>)> =
+    // The fifth is the rollback as the registry records it (#39): an entry
+    // is deleted only if it was recorded for exactly that.
+    let scripts: Vec<(&'static str, String, bool, String, String)> =
         crate::order::rollback_order(&selected(&plan, &only), |m| m.id())
             .into_iter()
             .map(|m| {
                 let decl = m.declaration();
                 let script = decl.render_rollback();
                 let shown = decl.redact(&script);
-                let stored = registry::Entry::new(&decl, "").script;
+                let stored = registry::stored_rollback(&decl);
                 (m.id(), script, decl.runs_locally, shown, stored)
             })
             .collect();
@@ -1748,17 +1748,15 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                             && crate::modules::class_of(id)
                                 != Some(crate::modules::Class::NoRollback);
                         match hashes.iter().find(|(e, _)| e == id).filter(|_| done) {
-                            Some((_, hash)) => {
-                                match forget(host, id, hash, stored.as_deref(), timeout) {
-                                    Ok(()) => (status, reason),
-                                    Err(e) => (
-                                        ApplyStatus::Failed,
-                                        Some(format!(
-                                            "rolled back, but its record on the host was kept: {e}"
-                                        )),
-                                    ),
-                                }
-                            }
+                            Some((_, hash)) => match forget(host, id, hash, stored, timeout) {
+                                Ok(()) => (status, reason),
+                                Err(e) => (
+                                    ApplyStatus::Failed,
+                                    Some(format!(
+                                        "rolled back, but its record on the host was kept: {e}"
+                                    )),
+                                ),
+                            },
                             None => (status, reason),
                         }
                     }
@@ -1816,12 +1814,13 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
     Ok(if failures == 0 { 0 } else { 1 })
 }
 
-/// Delete `id`'s registry entry if it still has `hash` and holds `stored` (#39).
+/// Delete `id`'s registry entry if it still has `hash` and was recorded for
+/// the rollback `stored` (#39).
 fn forget(
     host: &HostSpec,
     id: &str,
     hash: &str,
-    stored: Option<&str>,
+    stored: &str,
     timeout: Option<Duration>,
 ) -> std::result::Result<(), String> {
     match exec_script(

@@ -85,8 +85,8 @@ ssh admin@host 'sudo ls /var/lib/anvil/; sudo find /etc -name "*.anvil.bak"'
 created or modified and every command it ran, with a timestamp.
 
 `/var/lib/anvil/applied/<module>/` (root-only) records which modules `apply`
-reached on this host: `meta` (anvil version, time, class, config file name)
-and the module's rendered rollback as `rollback.sh`. It is written before a
+reached on this host: `meta` (anvil version, time, class, config file name,
+a fingerprint of the module's rollback) and that rollback as `rollback.sh`. It is written before a
 module's first change; if it cannot be written, the module is reported
 `failed` and nothing is changed. A rollback that completed removes the
 module's entry. Secrets stay out: a rollback that would need one

@@ -780,8 +780,7 @@ fn registry_and_wrapped_rollback_scripts_parse_under_bash_n() {
         render_record(&refs, std::path::Path::new("h a'rden.toml")),
         render_hashes(&ids),
         render_hashes(&[]),
-        render_delete("plugin::x", &"a".repeat(64), None),
-        render_delete("users", &"a".repeat(64), Some("#!/x\n'q'\n")),
+        render_delete("plugin::x", &"a".repeat(64), "#!/x\n'q'\n"),
     ];
     for m in &plan.modules {
         scripts.push(wrap_rollback(&m.declaration().render_rollback()));

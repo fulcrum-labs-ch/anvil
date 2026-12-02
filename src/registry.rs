@@ -24,16 +24,21 @@ pub struct Entry {
     pub class: &'static str,
     /// `None`: `meta` only (a local module, or a rollback marked not to store).
     pub script: Option<String>,
+    /// The rendered rollback, stored or not. `meta` keeps only its SHA-256,
+    /// so a rollback can prove it is the one the entry was recorded for.
+    pub rollback: String,
 }
 
 impl Entry {
     pub fn new(decl: &Declaration, class: &'static str) -> Entry {
         // A script stored on a host must never run on the operator's machine.
         let keep = !decl.runs_locally && !decl.rollback_not_stored;
+        let rollback = stored_rollback(decl);
         Entry {
             id: decl.module_id.clone(),
             class,
-            script: keep.then(|| stored_rollback(decl)),
+            script: keep.then(|| rollback.clone()),
+            rollback,
         }
     }
 }
@@ -46,6 +51,15 @@ pub fn stored_rollback(decl: &Declaration) -> String {
     format!(
         "{first}\n{GUARD_HEADER} {}\n{rest}",
         decl.guard_accounts.join(" ")
+    )
+}
+
+/// Bash for the SHA-256 of `rollback`, computed on the host: the operator's
+/// machine has no hashing without a new dependency.
+fn fingerprint(rollback: &str) -> String {
+    format!(
+        "$(printf '%s' {} | base64 -d | sha256sum | cut -d' ' -f1)",
+        shell_escape(&crate::engine::b64(rollback))
     )
 }
 
@@ -114,10 +128,11 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
         }
         s.push_str(&format!(
             "__t=$(mktemp \"$__e/.meta.XXXXXX\")\n\
-             printf 'version=%s\\napplied_at=%s\\nclass=%s\\nconfig=%s\\n' {version} \"$__at\" {class} {config} > \"$__t\"\n\
+             printf 'version=%s\\napplied_at=%s\\nclass=%s\\nconfig=%s\\nrollback_sha256=%s\\n' {version} \"$__at\" {class} {config} \"{sum}\" > \"$__t\"\n\
              chmod 0600 \"$__t\"\n\
              mv -f \"$__t\" \"$__e/meta\"\n",
             class = shell_escape(e.class),
+            sum = fingerprint(&e.rollback),
         ));
     }
     s.push_str(&format!("printf '%s\\n' {}\n", shell_escape(DONE)));
@@ -157,28 +172,23 @@ pub fn parse_hashes(stdout: &str, ids: &[&str]) -> Vec<(String, String)> {
 }
 
 /// Delete `id`'s entry, but only if it still has `hash` (an entry another
-/// run rewrote since is left in place) and holds exactly `stored`, the
-/// [`Entry::script`] of the rollback that just ran (`None`: no script). A
-/// stored script from a wider config (an account since dropped from
-/// `[users]`) covers more than that rollback did, so it is kept.
-pub fn render_delete(id: &str, hash: &str, stored: Option<&str>) -> String {
+/// run rewrote since is left in place) and was recorded for `rollback`, the
+/// [`stored_rollback`] that just ran, stored or not. A wider config's
+/// rollback (an account since dropped from `[users]`, a runner from
+/// `[github_runner]`) covers more than the one that ran, so it is kept.
+pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     let mut s = prologue("delete");
     s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
     s.push_str("if [ -d \"$__e\" ]; then\n");
     s.push_str(LOCK);
     s.push_str(ENTRY_HASH);
-    let same = match stored {
-        Some(script) => format!(
-            "cmp -s \"$__e/rollback.sh\" <(printf '%s' {} | base64 -d)",
-            shell_escape(&crate::engine::b64(script))
-        ),
-        None => "[ ! -e \"$__e/rollback.sh\" ]".to_string(),
-    };
     s.push_str(&format!(
-        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ] && {same}; then rm -rf -- \"$__e\"; fi\n\
+        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ] \\\n\
+         \x20 && grep -qsxF \"rollback_sha256={sum}\" \"$__e/meta\"; then rm -rf -- \"$__e\"; fi\n\
          fi\n\
          printf '%s\\n' {done}\n",
         hash = shell_escape(hash),
+        sum = fingerprint(rollback),
         done = shell_escape(DONE),
     ));
     s
@@ -308,14 +318,14 @@ mod tests {
 
     #[test]
     fn delete_compares_the_hash_under_the_lock() {
-        let s = render_delete("sshd", "abc", None);
+        let s = render_delete("sshd", "abc", "x");
         let lock = s.find("flock 9").unwrap();
         let rm = s
-            .find("= 'abc' ] && [ ! -e \"$__e/rollback.sh\" ]; then rm -rf -- \"$__e\"; fi")
+            .find(
+                "= 'abc' ] \\\n  && grep -qsxF \"rollback_sha256=$(printf '%s' 'eA==' | base64 -d \
+                 | sha256sum | cut -d' ' -f1)\" \"$__e/meta\"; then rm -rf -- \"$__e\"; fi",
+            )
             .unwrap();
-        assert!(render_delete("sshd", "abc", Some("x")).contains(
-            "= 'abc' ] && cmp -s \"$__e/rollback.sh\" <(printf '%s' 'eA==' | base64 -d); then"
-        ));
         assert!(s.contains("__e=\"$__d\"/'sshd'"));
         assert!(lock < rm);
         assert!(wrap_rollback("exit 3").starts_with("set +e\n(\nexit 3\n)\n__rc=$?\n"));

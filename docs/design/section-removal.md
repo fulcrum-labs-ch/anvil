@@ -240,7 +240,8 @@ probes are not recorded.
 ```text
 /var/lib/anvil/applied/            root:root 0700
   <module-id>/
-    meta          anvil version, UTC time, class, config file name (information only)
+    meta          anvil version, UTC time, class, config file name (information only),
+                  SHA-256 of the rendered rollback (stored or not)
     rollback.sh   root:root 0600; render_rollback() of that run, with the guard
                   inputs in its header
 ```
@@ -287,10 +288,10 @@ probes are not recorded.
   Never from inside the stored script. The delete step removes the entry
   only if it still has the hash it had when the run started (`rollback.sh`,
   or `meta` for an entry without a script), so an entry another run rewrote
-  in the meantime is left in place, and only if the stored script is the
-  one this rollback would store: a script from a wider config (an account
-  since dropped from `[users]`) covers more than the rollback that ran, and
-  stays. A no-rollback entry is never deleted this way; it waits for the
+  in the meantime is left in place, and only if `meta` holds the SHA-256 of
+  the very rollback that ran: one recorded from a wider config (an account
+  since dropped from `[users]`, a runner from a meta-only `[github_runner]`)
+  covers more than that rollback, and stays. A no-rollback entry is never deleted this way; it waits for the
   acknowledgement (step 3).
   An acknowledgement of a no-rollback entry runs no script, so it needs no
   closing line: the delete step is the whole action, and it succeeds when

@@ -662,7 +662,15 @@ fn registry_record_replaces_entries_and_delete_needs_the_same_hash() {
         "version={}\napplied_at=",
         env!("CARGO_PKG_VERSION")
     )));
-    assert!(meta.ends_with("Z\nclass=app\nconfig=h.toml\n"), "{meta}");
+    let (head, sum) = meta
+        .rsplit_once("rollback_sha256=")
+        .expect("fingerprint line");
+    assert!(head.ends_with("Z\nclass=app\nconfig=h.toml\n"), "{meta}");
+    let sum = sum.strip_suffix('\n').unwrap();
+    assert!(
+        sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{meta}"
+    );
     assert!(!Path::new(&format!("{applied}/hetzner/rollback.sh")).exists());
 
     // An interrupted write (the rename fails) keeps the previous script whole.
@@ -689,35 +697,36 @@ fn registry_record_replaces_entries_and_delete_needs_the_same_hash() {
         ["demo", "hetzner"]
     );
     let old = hashes[0].1.clone();
-    // A meta-only entry goes when the rollback that ran stores no script.
-    let (ok, out) = registry_run(&state, &render_delete("hetzner", &hashes[1].1, None));
+    // A meta-only entry keeps the fingerprint of the rollback it was
+    // recorded for: another rollback (a narrower config) does not clear it.
+    let (ok, out) = registry_run(&state, &render_delete("hetzner", &hashes[1].1, "other"));
+    assert!(completed(ok, &out), "{out}");
+    assert!(Path::new(&format!("{applied}/hetzner")).exists());
+    let (ok, out) = registry_run(
+        &state,
+        &render_delete("hetzner", &hashes[1].1, &local.rollback),
+    );
     assert!(completed(ok, &out), "{out}");
     assert!(!Path::new(&format!("{applied}/hetzner")).exists());
 
     // Another run rewrote the entry since: the stale hash keeps it.
     let (ok, _) = registry_run(&state, &render_record(&[&v2], Path::new("h.toml")));
     assert!(ok);
-    let (ok, out) = registry_run(&state, &render_delete("demo", &old, v2.script.as_deref()));
+    let (ok, out) = registry_run(&state, &render_delete("demo", &old, &v2.rollback));
     assert!(completed(ok, &out), "{out}");
     assert!(Path::new(&format!("{applied}/demo")).exists());
 
     let (_, out) = registry_run(&state, &render_hashes(&["demo"]));
     let new = parse_hashes(&out, &["demo"])[0].1.clone();
     // The rollback that ran was rendered from a narrower config: kept.
-    let (ok, out) = registry_run(&state, &render_delete("demo", &new, v1.script.as_deref()));
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, &v1.rollback));
     assert!(completed(ok, &out), "{out}");
     assert!(Path::new(&format!("{applied}/demo")).exists());
-    let (ok, out) = registry_run(&state, &render_delete("demo", &new, None));
-    assert!(completed(ok, &out), "{out}");
-    assert!(
-        Path::new(&format!("{applied}/demo")).exists(),
-        "a script is there"
-    );
-    let (ok, out) = registry_run(&state, &render_delete("demo", &new, v2.script.as_deref()));
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, &v2.rollback));
     assert!(completed(ok, &out), "{out}");
     assert!(!Path::new(&format!("{applied}/demo")).exists());
     // Deleting what is not there is a finished no-op.
-    let (ok, out) = registry_run(&state, &render_delete("demo", &new, v2.script.as_deref()));
+    let (ok, out) = registry_run(&state, &render_delete("demo", &new, &v2.rollback));
     assert!(completed(ok, &out), "{out}");
 }
 
