@@ -678,7 +678,8 @@ drift and is restarted. While the package installs, anvil keeps its install
 script from restarting headscale on the old `config.yaml` (a temporary
 `/usr/sbin/policy-rc.d` for this unit only, left alone if the host has its
 own); the guarded reload restarts it on the new one. A daemon still on the
-replaced binary is stopped before `configtest` (which migrates), so if that
+replaced binary is stopped before `configtest` (which migrates), by
+`anvil rollback` too, so if that
 validation then fails, headscale stays down until the next successful apply
 (or `systemctl start headscale`) instead of serving a database its binary
 did not migrate; the install already recorded that daemon's minor as the
@@ -707,7 +708,8 @@ migrated whichever database that config names). A rollback that removes the
 config keeps the record. The record
 does not identify the database's contents, and the gate never moves to an
 older minor, so restoring an older backup over `db_path` is done by hand:
-install the release that made the backup (`dpkg -i` its `.deb`), start
+stop headscale (`systemctl stop headscale`) before replacing the SQLite
+file, never under a running daemon, then install the release that made the backup (`dpkg -i` its `.deb`), start
 headscale on the restored database, delete
 `/var/lib/anvil/headscale-served`, pin `version` (and its `sha256` pins) to
 that release, and apply; the gate then takes the running daemon as its

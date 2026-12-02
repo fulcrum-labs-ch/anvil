@@ -982,15 +982,16 @@ impl Module for HeadscaleModule {
         // migrations ran once it passes (the reload may never get to).
         // Rollback's restored config may name another database: no record.
         // A daemon still on the binary the package replaced (the install
-        // denied its restart) is stopped first: it must not serve a
+        // denied its restart) is stopped first, on rollback too (after a
+        // failed upgrade apply it may still run): it must not serve a
         // database the new binary migrates. The reload starts the new one;
         // if validation fails, headscale stays down rather than on a
         // schema its binary does not know.
         let mut validate = format!(
             "{record}{raise}{{ [ \"${{__hs_rollback:-0}}\" = 1 ] && [ ! -f {CONFIG_PATH} ]; }} || {{ \
              {{ if [ \"${{__hs_rollback:-0}}\" = 1 ]; then __hs_raise; else \
-             {{ __hs_m=$({INSTALLED_MINOR}); [ -z \"$__hs_m\" ] || __hs_record '' \"$__hs_m\"; }} \
-             && {{ ! systemctl is-active --quiet headscale || {RUNS_INSTALLED} || systemctl stop headscale; }}; fi; }} \
+             {{ __hs_m=$({INSTALLED_MINOR}); [ -z \"$__hs_m\" ] || __hs_record '' \"$__hs_m\"; }}; fi; }} \
+             && {{ ! systemctl is-active --quiet headscale || {RUNS_INSTALLED} || systemctl stop headscale; }} \
              && {HS} configtest -c {CONFIG_PATH} \
              && {{ [ \"${{__hs_rollback:-0}}\" = 1 ] || [ -z \"$__hs_m\" ] || __hs_record \"$__hs_m\" \"$__hs_m\"; }}",
             record = self.record_fn(),
@@ -2325,8 +2326,12 @@ mod tests {
                 "{exe}"
             );
         }
+        // Rollback after a failed upgrade apply: the same stop, so its
+        // configtest never migrates under the pre-upgrade daemon.
         let out = run_guard_part(&validate, &dir, "true", "/opt/headscale", true);
-        assert_eq!(out, "CONFIGTEST\nPASS\n", "rollback stops nothing");
+        assert_eq!(out, "systemctl stop headscale\nCONFIGTEST\nPASS\n");
+        let out = run_guard_part(&validate, &dir, "true", "/usr/bin/headscale", true);
+        assert_eq!(out, "CONFIGTEST\nPASS\n", "the installed one is left alone");
         // No floor record: no configtest, and no daemon stopped for it.
         std::fs::create_dir_all(dir.join("headscale-served.tmp")).unwrap();
         let out = run_guard_part(&validate, &dir, "true", "/opt/headscale", false);
