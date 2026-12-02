@@ -285,6 +285,9 @@ probes are not recorded.
   only if it still has the hash it had when the run started (`rollback.sh`,
   or `meta` for an entry without a script), so an entry another run rewrote
   in the meantime is left in place.
+  An acknowledgement of a no-rollback entry runs no script, so it needs no
+  closing line: the delete step is the whole action, and it succeeds when
+  that step exits 0 with the `meta` hash unchanged.
 - **A retried rollback must not undo its own restore.** Today's file
   rollback restores a path from `.anvil.bak`, deletes the backup, and on a
   later run would delete the same path if an old manifest still lists it as
