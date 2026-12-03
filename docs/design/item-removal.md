@@ -114,6 +114,17 @@ Declaration
   names already are, and shown only through `inert()`.
 - Shared-file items (jails, sites, paths, cloud rules, capacity in one
   file) are **not** items: the file follows the config whole.
+- A path resolved on the host (an account's `authorized_keys`, found from
+  its home) is compared by its declared label only, and its part also
+  claims what it is resolved from (`owns("keys:<account>")`). That catches
+  one account named twice, not two accounts that share a home: labels
+  cannot. So before `users` stores key items (step 3), its record step
+  resolves every key item's path on the host and refuses the record when
+  two resolve to one file.
+- Rollback keeps its phases (first hooks, files, command files, last
+  hooks); within each, items are undone before the shared part. A module
+  whose shared first hook must wait for its items' teardown puts that work
+  in its last hook instead.
 
 Items proposed for the first version (every **no** in the table above
 except coding_agents and tls, see Out of scope):

@@ -2077,7 +2077,7 @@ fn collect_diff_targets(mods: &[&dyn Module]) -> Vec<DiffTarget> {
             let files = if decl.runs_locally {
                 Vec::new()
             } else {
-                decl.files
+                decl.whole().files
             };
             files.into_iter().filter_map(move |f| {
                 // A host-computed path (path_resolver) is unknown until connect
