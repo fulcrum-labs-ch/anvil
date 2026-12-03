@@ -124,7 +124,8 @@ except coding_agents and tls, see Out of scope):
 | forgejo_runner (ephemeral) | `slot:<i>` | today's per-slot part |
 | caddy | `auth:<domain>` | delete the auth file |
 | beszel | `hub:<address>` | delete that address's ufw rule |
-| users | `account:<name>` | restore `authorized_keys`, delete the sudoers drop-in; the account and home stay, as in today's rollback |
+| users | `account:<name>` | delete the sudoers drop-in; the account and home stay, as in today's rollback |
+| users | `keys:<name>` | restore or delete the account's `authorized_keys`. Its own item, so emptying the key list of an account that stays leaves a left `keys:` item, not an active file nobody records |
 | firewall | `rule:<rule>` | delete the rule (new; see Decisions to take) |
 | headscale | `authkey:<name>` | delete its files and expire the key (expiring is new: today's rollback does not touch keys) |
 
@@ -151,8 +152,20 @@ except coding_agents and tls, see Out of scope):
   question (the KEPT rule of #39, per item).
 - The module's own `rollback.sh` no longer contains its items, so the
   module script and the item scripts never cover one path twice.
-- `users`' guard header moves with the accounts: each `account:` item
-  carries its own name in its header, and its rollback is refused when that
+- **One commit point per module.** The record step renames every item entry
+  first and the module's shared-only `rollback.sh` last; that script carries
+  a header `# anvil-items: 1`. Item entries of a module whose script lacks
+  the header are ignored (not listed, never run): the older script still
+  covers those items. So an apply interrupted between the renames leaves
+  exactly one script in charge of each path, and the next apply finishes
+  the split.
+- **Safe to run twice.** An item's rollback must succeed as a no-op when it
+  already ran: a record kept because the delete step was lost (or an
+  external step succeeded without its marker) is then cleared by a retry.
+  This is the rule #39's module scripts already follow; the unit tests run
+  each item rollback against the state its first run leaves.
+- `users`' guard header moves with the accounts: each `account:` and `keys:`
+  item carries its account's name in its header, and its rollback is refused when that
   name is the login account, or the header is missing.
 - Fingerprints, the "do not store" mark and `meta`-only entries work per item
   exactly as per module.
@@ -176,8 +189,9 @@ no longer in the config:
 | `apply` | in the same prompt as left apps; `--remove-apps` removes it; no terminal and no flag: non-zero exit; `--only` never removes | reported; never removed |
 | `check` | drift (exit 1), like a left app | reported; exit code unchanged (see Decisions to take) |
 | `status`, `diff` | listed | listed |
-| `rollback --only <module>` (module in the plan) | runs the rendered script for the configured items, then the stored scripts of its left items | same |
-| `rollback --only <module> --item <key>` | runs that item's stored script (or the rendered part when the item is configured) | same; this is the only way an access item is removed |
+| `rollback --only <module>` (module in the plan) | runs the rendered script, which covers the configured items only; left items are named in the output with their `--item` command | same |
+| `rollback --only <module> --item <key>` | runs that item's stored script (or the rendered part when the item is configured) | same; with the module out of the config (below), this is the only way an access item is removed |
+| left item recorded `meta` only (a runner with a `remove_token`) | reported, not removed: put the runner back in the config, then `rollback --only github_runner --item runner:<n>` renders and runs it | — |
 | JSON / NDJSON | `left_config` rows gain `"item": "<key>"` | same |
 
 - **Order.** Removals of left items run before the apply loop, with left
@@ -186,7 +200,11 @@ no longer in the config:
 - **A module that leaves the config with recorded items.** Its removal runs
   every item script first, then the module script; the module entry is
   deleted only once no item entry is left, so a failure halfway keeps the
-  record of what is still there.
+  record of what is still there. Naming a module that left the config
+  (`rollback --only users`, or `apply` removing an app) covers its items:
+  the operator named everything that module recorded. A `meta`-only item
+  keeps the module entry until its section is put back and the item rolled
+  back as above.
 - **Ownership on the next apply.** If a dropped item comes back into the
   config before it was removed, its entry is simply rewritten by the next
   record step: it is configured again, not left.
@@ -210,8 +228,10 @@ Entries written by #39 have no `items/`. The first apply with this version
 records the items of the current config. Items dropped before that are not
 detected, the same choice the owner made for sections. One exception is
 cheap: a stored module `rollback.sh` written before the split still names
-the items its config had. When the module leaves the config, that script
-runs as today and removes them; no migration is needed for that path.
+the items its config had. Until an apply replaces it with a script that
+carries the `anvil-items` header (see One commit point), it is the only
+script in charge, and when the module leaves the config it runs as today
+and removes them.
 
 ## Options considered
 
@@ -265,7 +285,7 @@ One PR each, after this design is accepted.
 |---|---|
 | The model | D: items with disjoint paths, one stored script each, recorded before the change and forgotten only after a verified removal. |
 | Selecting one item in `rollback` | `--only <module> --item <kind:name>`, with exactly one module. Names may contain `.`, so the module-id syntax cannot carry them. |
-| A dropped account with sudo or keys | Reported like any access item, with its sudo and key lines, and `check` **exits 1** for it: unlike a kept sshd drop-in, it is access the config no longer grants. The same for a dropped headscale key. |
+| A dropped account with sudo, or dropped keys | Reported like any access item, with its sudo and key lines, and `check` **exits 1** for a left `account:` or `keys:` item: unlike a kept sshd drop-in, it is access the config no longer grants. The same for a dropped headscale key. |
 | Firewall rules | Today neither apply nor rollback deletes a ufw rule. Recommendation: a dropped `allow`/`deny` becomes a `rule:` item, reported, and deleted only by `rollback --only firewall --item`. The rule that keeps the SSH port open stays. |
 | Item kinds in v1 | As in the table under Items. coding_agents and tls later (below). |
 
