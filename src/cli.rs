@@ -1286,11 +1286,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             args.timeout,
             Some(&in_config),
         );
-        let installs: BTreeMap<String, Vec<String>> = modules
-            .iter()
-            .map(|m| (m.id().to_string(), m.declaration().installs))
-            .filter(|(_, i)| !i.is_empty())
-            .collect();
+        let installs = installs_of(&modules);
         let diffable = diffable(&modules);
         let plans = results
             .iter()
@@ -1961,6 +1957,16 @@ fn plan_text(
     s
 }
 
+/// The packages each module installs, for those that install any: named
+/// on its plan row.
+fn installs_of(modules: &[&dyn Module]) -> BTreeMap<String, Vec<String>> {
+    modules
+        .iter()
+        .map(|m| (m.id().to_string(), m.declaration().installs))
+        .filter(|(_, i)| !i.is_empty())
+        .collect()
+}
+
 /// The row of a module `apply --no-check` converges without probing.
 fn unprobed_row(id: &str) -> PlanRow {
     PlanRow {
@@ -2073,11 +2079,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
     let modules = selected(&plan, &only);
-    let installs: BTreeMap<String, Vec<String>> = modules
-        .iter()
-        .map(|m| (m.id().to_string(), m.declaration().installs))
-        .filter(|(_, i)| !i.is_empty())
-        .collect();
+    let installs = installs_of(&modules);
     let results = probe_fleet(
         &hosts,
         &modules,
