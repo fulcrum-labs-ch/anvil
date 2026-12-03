@@ -4482,14 +4482,25 @@ fn a_module_that_left_is_removed_items_first() {
     // and a changed item does.
     let quiet = "if [ -n \"$item\" ]; then echo 'OK: gone'; else echo 'OK: none'; fi; echo; \
                  echo 'anvil-registry: done'";
-    let (_, out, _, _) = items_run(
-        "items-left-quiet",
-        &cfg,
-        &["rollback", "--only", "containers", "--output", "json"],
-        &[("FAKE_LIST", list.as_str()), ("FAKE_RUN", quiet)],
-    );
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v[0]["modules"][0]["status"], "ok", "{out}");
+    for (t, args) in [
+        (
+            "items-left-quiet-rb",
+            &["rollback", "--only", "containers", "--output", "json"][..],
+        ),
+        (
+            "items-left-quiet-apply",
+            &["apply", "--remove-apps", "--output", "json"][..],
+        ),
+    ] {
+        let (_, out, _, _) = items_run(
+            t,
+            &cfg,
+            args,
+            &[("FAKE_LIST", list.as_str()), ("FAKE_RUN", quiet)],
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v[0]["modules"][0]["status"], "ok", "{t}: {out}");
+    }
     let mixed = "if [ -n \"$item\" ]; then echo 'CHANGED: gone'; else echo 'OK: none'; fi; echo; \
                  echo 'anvil-registry: done'";
     for (t, args) in [
@@ -4731,11 +4742,16 @@ fn rollback_item_undoes_one_item() {
     assert_eq!(code, Some(1));
     let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
     assert!(
-        reason.starts_with("rolled back, but its record on the host was kept"),
-        "{reason}"
+        reason.starts_with("rolled back, but its record on the host was kept: ")
+            && !reason.contains("did not complete"),
+        "a step that failed says how: {reason}"
     );
     let (code, v, _, _) = item("items-one-cfg-half", GIT, &[("FAKE_FORGET_ITEMS", "true")]);
     assert_eq!(code, Some(1), "an unfinished delete step is no delete: {v}");
+    assert_eq!(
+        v[0]["modules"][0]["reason"],
+        "rolled back, but its record on the host was kept: the delete step did not complete"
+    );
 
     // The config dropped it: from the host's stored script, by its hash.
     let h = hex(OLD);
