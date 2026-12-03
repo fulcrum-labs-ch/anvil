@@ -171,7 +171,7 @@ Nothing is removed:
 | `unreadable` | `clean-up` | unchanged |
 
 An item of a module still in the config that the config no longer names
-(a Caddy site's basic-auth file, for example) is listed the same way, under
+(a compose project deleted from `[containers]`, for example) is listed the same way, under
 its module, with `rollback --only <module> --item <kind:name>` as the way to
 undo it alone. An app's item is removed by `apply` like an app; an item of
 an access or hardening module is kept. `check` also exits `3` for a dropped

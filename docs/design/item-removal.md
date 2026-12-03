@@ -356,6 +356,24 @@ Step 2 as built:
   the next successful apply; the running service is not reloaded in
   between.
 
+Step 3 as built, containers:
+
+- `compose:<name>` and `quadlet:<name>`. The shared part keeps the engine,
+  the compose plugin, the image clean-up, the containers.conf drop-in and
+  the guarded reload.
+- An item's rollback does its whole job itself, because a stored item
+  script runs without the module's reload: it reloads systemd, and a
+  project (or Quadlet) whose files were restored from a backup is validated
+  and restarted there. In a rollback of the whole module the shared reload
+  still runs after it and finds nothing left to do.
+- The module is itemized also with no project, so dropping the last one
+  still leaves its record to report.
+- `itsaplan` and `greptimedb`, each one project built on the same code,
+  keep no items: they enter and leave the config whole.
+- In the apply script the image clean-up check now comes before the
+  projects' own commands (items follow the shared part); it reads only the
+  compose files already on the host, so the result is the same.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.

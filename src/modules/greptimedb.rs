@@ -390,7 +390,7 @@ impl Module for GreptimedbModule {
                 .engine(Engine::Podman)
                 .podman_owns_conf(true)
                 .in_apps_slice(self.in_apps_slice)
-                .declaration()
+                .single()
                 .command(self.ensure_data_dir());
             decl.module_id = NAME.into();
             if let Some(g) = decl.reload.as_mut() {
@@ -415,7 +415,7 @@ impl Module for GreptimedbModule {
             .iptables_off(true)
             .docker_distro(self.docker_distro)
             .in_apps_slice(self.in_apps_slice)
-            .declaration()
+            .single()
             .command(self.ensure_data_dir())
             .command(legacy_unit_absent())
             .command_file(UNIT_PATH)

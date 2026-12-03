@@ -247,7 +247,7 @@ impl Module for ItsaplanModule {
         let mut decl = ContainersModule::new(section)
             .docker_distro(self.docker_distro)
             .in_apps_slice(self.in_apps_slice)
-            .declaration();
+            .single();
         decl.module_id = NAME.into();
         // The access key id is an identifier, not a secret: masking it can
         // blank out ordinary words like `itsaplan` (#50). Kept if it equals

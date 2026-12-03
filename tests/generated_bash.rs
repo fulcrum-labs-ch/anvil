@@ -427,7 +427,7 @@ fn podman_runtime_scripts_parse_and_embed_content() {
                 panic!("{id} {kind} script failed bash -n:\n{err}\n---\n{script}");
             }
         }
-        for f in &decl.files {
+        for f in &decl.whole().files {
             if let Some(content) = f.static_content() {
                 assert!(
                     apply.contains(&B64.encode(content.as_bytes())),
@@ -451,7 +451,18 @@ fn podman_runtime_scripts_parse_and_embed_content() {
                 panic!("{id} {kind} script failed bash -n:\n{err}\n---\n{script}");
             }
         }
-        for f in &decl.files {
+        // Each item's rollback is stored and run on its own (#51).
+        assert_eq!(decl.overlaps(), Vec::<String>::new(), "{id}");
+        for i in decl.items() {
+            let script = decl.render_item_rollback(&i.key).expect("item rollback");
+            if let Err(err) = bash_parse_ok(&script) {
+                panic!(
+                    "{id} {} rollback failed bash -n:\n{err}\n---\n{script}",
+                    i.key
+                );
+            }
+        }
+        for f in &decl.whole().files {
             if let Some(content) = f.static_content() {
                 assert!(
                     apply.contains(&B64.encode(content.as_bytes())),

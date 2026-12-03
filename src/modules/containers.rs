@@ -136,6 +136,15 @@ impl ContainersModule {
         self.docker_distro = on;
         self
     }
+
+    /// The declaration as one part, without items: for a module that is
+    /// one project of its own (`itsaplan`, `greptimedb`). It enters and
+    /// leaves the config whole, so its record needs no items (#51).
+    pub fn single(&self) -> Declaration {
+        let mut decl = self.declaration().whole();
+        decl.itemized = false;
+        decl
+    }
 }
 
 /// Guard clause: every port the project publishes binds a loopback host IP.
@@ -234,7 +243,9 @@ impl Module for ContainersModule {
         if self.engine == Engine::Podman {
             return podman_declaration(&self.cfg, self.podman_owns_conf);
         }
-        let mut decl = Declaration::new("containers");
+        // Each project is an item (#51): a project the config drops leaves
+        // a record to remove it by, also when it was the last one.
+        let mut decl = Declaration::new("containers").itemized();
         if self.cfg.compose.is_empty() {
             return decl;
         }
@@ -256,8 +267,6 @@ impl Module for ContainersModule {
 
         let mut validate = Vec::new();
         let mut reload = vec!["systemctl daemon-reload".to_string()];
-        let mut rollback = String::new();
-        let mut rollback_first = String::new();
         for (i, (name, p)) in self.cfg.compose.iter().enumerate() {
             let dir = shell_escape(&project_dir(name));
             let compose = shell_escape(&compose_path(name));
@@ -270,7 +279,7 @@ impl Module for ContainersModule {
             // variable name and `a-b`/`a_b` must not share a flag.
             let flag = format!("__compose_up_{i}");
 
-            decl = decl
+            let mut part = Declaration::new("containers")
                 .command(ManagedCommand::new(
                     format!("compose project dir {}", project_dir(name)),
                     format!("[ -d {dir} ] && [ \"$(stat -c '%a' {dir})\" = '750' ]"),
@@ -291,7 +300,7 @@ impl Module for ContainersModule {
                     "root:root",
                 ));
             if !p.env.is_empty() {
-                decl = decl.file(ManagedFile::computed(
+                part = part.file(ManagedFile::computed(
                     env_path(name),
                     env_generator(p),
                     "0600",
@@ -299,10 +308,10 @@ impl Module for ContainersModule {
                 ));
                 // The generator embeds the escaped form: mask both in `-n`.
                 for v in p.env.values() {
-                    decl = decl.secret(v).secret(env_escape(v));
+                    part = part.secret(v).secret(env_escape(v));
                 }
             }
-            decl = decl.file(ManagedFile::new(
+            part = part.file(ManagedFile::new(
                 unit_path(name),
                 unit_content(name, self.in_apps_slice),
                 "0644",
@@ -310,16 +319,17 @@ impl Module for ContainersModule {
             ));
 
             // Skip projects whose file is gone (rollback re-runs this guard).
-            validate.push(format!(
+            let mut checks = vec![format!(
                 "{{ [ ! -f {compose} ] || docker compose -p {project} -f {compose} config -q; }}"
-            ));
+            )];
             if self.guard_ports {
-                validate.push(loopback_ports_check(name));
+                checks.push(loopback_ports_check(name));
             }
             // Refuse a `.env` (anvil's or hand-placed) that others can read.
-            validate.push(format!(
+            checks.push(format!(
                 "{{ [ ! -e {env} ] || [ $(( 0$(stat -c '%a' {env}) & 4 )) = 0 ]; }}"
             ));
+            validate.extend(checks.iter().cloned());
             reload.push(format!(
                 "if [ -f {unit_file} ]; then systemctl enable {unit} >/dev/null 2>&1 || true; \
                  if [ \"${{{flag}:-0}}\" = 1 ] || {changed}; then systemctl reload-or-restart {unit}; fi; fi",
@@ -327,7 +337,7 @@ impl Module for ContainersModule {
             ));
             // CR17: a project rollback is about to delete is stopped while its
             // unit and compose file still exist, so ExecStop's `down` works.
-            rollback_first.push_str(&format!(
+            part = part.rollback_first(format!(
                 "\n# rollback (before files): stop compose project {name}\n\
                  if [ ! -f {bak} ] && __anvil_created {compose} && \
                  {{ systemctl is-active --quiet {unit} || systemctl is-enabled --quiet {unit}; }} 2>/dev/null; then\n\
@@ -336,14 +346,22 @@ impl Module for ContainersModule {
                  fi\n",
                 bak = shell_escape(&format!("{}{BACKUP_SUFFIX}", compose_path(name))),
             ));
-            // Runs after the engine restored/removed the files. A restored
-            // project is re-upped by the guard; a removed one is taken down by
-            // project name (its compose file is already gone).
-            rollback.push_str(&format!(
+            // Runs after the engine restored/removed the files, and does the
+            // whole job itself, so the item's rollback also works alone, from
+            // the host's record (#51). A restored project is validated and
+            // re-upped here; a removed one is taken down by project name
+            // (its compose file is already gone).
+            part = part.rollback_script(format!(
                 "\n# rollback (module-authored): compose project {name}\n\
+                 systemctl daemon-reload >/dev/null 2>&1 || true\n\
                  if [ -f {compose} ]; then\n\
-                 \x20 {flag}=1\n\
-                 \x20 printf 'OK: compose project %s restored; re-applied by the reload\\n' {project}\n\
+                 \x20 if {checks}; then\n\
+                 \x20\x20 if [ -f {unit_file} ]; then systemctl enable {unit} >/dev/null 2>&1 || true; systemctl reload-or-restart {unit}; fi\n\
+                 \x20\x20 printf 'OK: compose project %s restored and re-applied\\n' {project}\n\
+                 \x20 else\n\
+                 \x20\x20 printf 'FAILED: compose project %s: its restored files do not validate\\n' {project}\n\
+                 \x20\x20 exit 1\n\
+                 \x20 fi\n\
                  else\n\
                  \x20 systemctl stop {unit} >/dev/null 2>&1 || true\n\
                  \x20 rm -f /etc/systemd/system/multi-user.target.wants/{unit}\n\
@@ -359,7 +377,9 @@ impl Module for ContainersModule {
                  \x20 rmdir {dir} {root} /etc/anvil 2>/dev/null || true\n\
                  fi\n",
                 gone = compose_gone(&project),
+                checks = checks.join(" && "),
             ));
+            decl = decl.item(format!("compose:{name}"), part);
         }
         // Each project's images as its compose file names them now.
         let refs: Vec<String> = self
@@ -374,14 +394,13 @@ impl Module for ContainersModule {
                 )
             })
             .collect();
-        super::prune_superseded(decl, "compose", "docker", &refs.join("; "))
-            .rollback_first(rollback_first)
-            .rollback_script(rollback)
-            .guarded_reload(ReloadGuard {
+        super::prune_superseded(decl, "compose", "docker", &refs.join("; ")).guarded_reload(
+            ReloadGuard {
                 describe: "compose projects".into(),
                 validate: validate.join(" && "),
                 reload: reload.join("\n"),
-            })
+            },
+        )
     }
 }
 
@@ -413,7 +432,8 @@ pub fn quadlet_converts(file: &str, unit: &str) -> String {
 }
 
 fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declaration {
-    let mut decl = Declaration::new("containers");
+    // Each Quadlet is an item (#51), as each compose project is.
+    let mut decl = Declaration::new("containers").itemized();
     // Every Podman host gets the iptables driver, Quadlets or not: a
     // v2 runner's sandboxes and image builds need outbound too.
     if !podman_owns_conf {
@@ -430,13 +450,11 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
     decl = decl.command(ensure_engine(Engine::Podman, false));
     let mut validate = Vec::new();
     let mut reload = vec!["systemctl daemon-reload".to_string()];
-    let mut rollback = String::from("\n# rollback (module-authored): drop removed Quadlet units\n");
-    let mut rollback_first = String::new();
     for (i, name) in cfg.quadlet.keys().enumerate() {
         let file = shell_escape(&quadlet_path(name));
         let unit = shell_escape(&quadlet_unit(name));
         let flag = format!("__quadlet_up_{i}");
-        decl = decl
+        let part = Declaration::new("containers")
             .command(ManagedCommand::new(
                 format!("quadlet {name} running"),
                 format!("systemctl is-active --quiet {unit}"),
@@ -448,14 +466,15 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
                 "0644",
                 "root:root",
             ));
-        validate.push(quadlet_converts(&quadlet_path(name), &quadlet_unit(name)));
+        let converts = quadlet_converts(&quadlet_path(name), &quadlet_unit(name));
+        validate.push(converts.clone());
         reload.push(format!(
             "if [ -f {file} ] && {{ [ \"${{{flag}:-0}}\" = 1 ] || [[ \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *{file}* ]]; }}; then \
              systemctl restart {unit}; fi"
         ));
         // Stop while the file exists (the generated unit's ExecStop removes
         // the container); images and volumes are never touched.
-        rollback_first.push_str(&format!(
+        let part = part.rollback_first(format!(
             "\n# rollback (before files): stop quadlet {name}\n\
              if [ ! -f {bak} ] && __anvil_created {file} && systemctl is-active --quiet {unit} 2>/dev/null; then\n\
              \x20 systemctl stop {unit} >/dev/null 2>&1 || true\n\
@@ -464,9 +483,21 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
             bak = shell_escape(&format!("{}{BACKUP_SUFFIX}", quadlet_path(name))),
             n = shell_escape(name),
         ));
-        rollback.push_str(&format!(
-            "if [ -f {file} ]; then {flag}=1; else systemctl reset-failed {unit} >/dev/null 2>&1 || true; fi\n"
+        // Does the whole job itself, so the item's rollback also works
+        // alone, from the host's record (#51): the generator drops the unit
+        // of a removed file, and a restored one is validated and restarted.
+        let part = part.rollback_script(format!(
+            "\n# rollback (module-authored): quadlet {name}\n\
+             systemctl daemon-reload >/dev/null 2>&1 || true\n\
+             if [ -f {file} ]; then\n\
+             \x20 if {converts}; then systemctl restart {unit}; printf 'OK: quadlet %s restored and restarted\\n' {n}\n\
+             \x20 else printf 'FAILED: quadlet %s: its restored file does not convert\\n' {n}; exit 1; fi\n\
+             else\n\
+             \x20 systemctl reset-failed {unit} >/dev/null 2>&1 || true\n\
+             fi\n",
+            n = shell_escape(name),
         ));
+        decl = decl.item(format!("quadlet:{name}"), part);
     }
     let files: Vec<String> = cfg
         .quadlet
@@ -474,14 +505,11 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
         .map(|n| shell_escape(&quadlet_path(n)))
         .collect();
     let refs = format!("sed -n 's/^Image=//p' {} 2>/dev/null", files.join(" "));
-    super::prune_superseded(decl, "quadlet", "podman", &refs)
-        .rollback_first(rollback_first)
-        .rollback_script(rollback)
-        .guarded_reload(ReloadGuard {
-            describe: "quadlet units".into(),
-            validate: validate.join(" && "),
-            reload: reload.join("\n"),
-        })
+    super::prune_superseded(decl, "quadlet", "podman", &refs).guarded_reload(ReloadGuard {
+        describe: "quadlet units".into(),
+        validate: validate.join(" && "),
+        reload: reload.join("\n"),
+    })
 }
 
 #[cfg(test)]
@@ -514,13 +542,139 @@ mod tests {
 
     #[test]
     fn empty_section_does_nothing() {
-        let d = module(&[]).declaration();
+        let d = module(&[]).declaration().whole();
         assert!(d.files.is_empty() && d.commands.is_empty() && d.reload.is_none());
     }
 
     #[test]
+    fn every_project_is_an_item_that_rolls_back_alone() {
+        // #51: a project's files, commands and rollback are its own, so the
+        // host can undo one project from its record.
+        let m = module(&[
+            ("web", project(YAML, &[("PASS", "s3cret")])),
+            ("db-1", project(YAML, &[])),
+        ]);
+        let d = m.declaration();
+        assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["compose:db-1", "compose:web"]);
+        // The shared part owns no project path and no rollback of its own.
+        assert!(d.files.is_empty() && d.rollback.is_none() && d.rollback_first.is_none());
+        let shared = d.render_shared_rollback();
+        assert!(!shared.contains("/etc/anvil/compose/"), "{shared}");
+        // One project's rollback names only that project.
+        let web = d.render_item_rollback("compose:web").unwrap();
+        for own in [
+            "/etc/anvil/compose/web/compose.yaml",
+            "/etc/anvil/compose/web/.env",
+            "/etc/systemd/system/anvil-compose-web.service",
+            "stop compose project web",
+            "docker compose -p 'web' down --remove-orphans",
+            "label=com.docker.compose.project='web'",
+        ] {
+            assert!(web.contains(own), "{own}\n{web}");
+        }
+        assert!(!web.contains("db-1"), "{web}");
+        // It works without the module's reload: it reloads systemd itself
+        // and validates and re-ups a project whose files were restored.
+        let script = web
+            .split("# rollback (module-authored): compose project web")
+            .nth(1)
+            .unwrap();
+        assert!(
+            script.trim_start().starts_with("systemctl daemon-reload"),
+            "{script}"
+        );
+        let restored = script.split("\nelse\n").next().unwrap();
+        assert!(
+            restored.contains(
+                "docker compose -p 'web' -f '/etc/anvil/compose/web/compose.yaml' config -q"
+            ) && restored.contains("may publish a port beyond 127.0.0.1")
+                && restored.contains("systemctl reload-or-restart 'anvil-compose-web.service'")
+                && restored
+                    .contains("FAILED: compose project %s: its restored files do not validate"),
+            "{restored}"
+        );
+        // The stop comes before the files go, the teardown after.
+        let at = |needle: &str| web.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(
+            at("stop compose project web") < at("# rollback: /etc/anvil/compose/web/compose.yaml")
+        );
+        assert!(
+            at("# rollback: /etc/anvil/compose/web/compose.yaml")
+                < at("# rollback (module-authored)")
+        );
+        // The secret stays the module's to mask.
+        assert!(d.secrets.iter().any(|s| s == "s3cret"));
+        assert!(!d.redact(&d.render_apply()).contains("s3cret"));
+        // No project: still itemized, so a dropped last project is reported.
+        let none = module(&[]).declaration();
+        assert!(none.itemized && none.items().is_empty());
+        // A module that is one project of its own keeps no items.
+        let single = m.single();
+        assert!(!single.itemized && single.items().is_empty());
+        assert_eq!(single.files.len(), 5);
+        assert_eq!(single.render_rollback(), d.render_rollback());
+    }
+
+    #[test]
+    fn every_quadlet_is_an_item_that_rolls_back_alone() {
+        let d = ContainersModule::new(ContainersSection {
+            quadlet: ["web", "db"]
+                .iter()
+                .map(|n| {
+                    (
+                        n.to_string(),
+                        QuadletContainer {
+                            content: QUADLET.into(),
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .engine(Engine::Podman)
+        .declaration();
+        assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["quadlet:db", "quadlet:web"]);
+        // The drop-in stays shared; each Quadlet file is its item's.
+        assert_eq!(d.files.len(), 1);
+        assert_eq!(d.files[0].path, PODMAN_CONF);
+        let web = d.render_item_rollback("quadlet:web").unwrap();
+        assert!(
+            web.contains("/etc/containers/systemd/anvil-web.container")
+                && web.contains("stop quadlet web")
+                && !web.contains("anvil-db")
+                && !web.contains(PODMAN_CONF),
+            "{web}"
+        );
+        let script = web
+            .split("# rollback (module-authored): quadlet web")
+            .nth(1)
+            .unwrap();
+        assert!(
+            script.trim_start().starts_with("systemctl daemon-reload"),
+            "{script}"
+        );
+        assert!(
+            script.contains("systemctl restart 'anvil-web.service'")
+                && script.contains("---anvil-web.service---")
+                && script.contains("FAILED: quadlet %s: its restored file does not convert")
+                && script.contains("systemctl reset-failed 'anvil-web.service'"),
+            "{script}"
+        );
+        let none = ContainersModule::new(ContainersSection::default())
+            .engine(Engine::Podman)
+            .declaration();
+        assert!(none.itemized && none.items().is_empty());
+    }
+
+    #[test]
     fn owns_compose_file_env_and_unit_with_tight_modes() {
-        let d = module(&[("web", project(YAML, &[("PASS", "s3cret")]))]).declaration();
+        let d = module(&[("web", project(YAML, &[("PASS", "s3cret")]))])
+            .declaration()
+            .whole();
         let by_path = |p: &str| d.files.iter().find(|f| f.path == p).unwrap();
         let compose = by_path("/etc/anvil/compose/web/compose.yaml");
         assert_eq!(compose.mode, "0640");
@@ -537,7 +691,7 @@ mod tests {
 
     #[test]
     fn no_env_means_no_env_file() {
-        let d = module(&[("web", project(YAML, &[]))]).declaration();
+        let d = module(&[("web", project(YAML, &[]))]).declaration().whole();
         assert!(!d.files.iter().any(|f| f.path.ends_with("/.env")));
     }
 
@@ -565,7 +719,8 @@ mod tests {
         // The module passes its own flag into the unit it declares.
         let d = module(&[("web", project(YAML, &[]))])
             .in_apps_slice(true)
-            .declaration();
+            .declaration()
+            .whole();
         let unit = d
             .files
             .iter()
@@ -596,6 +751,7 @@ mod tests {
     fn compose_v2_falls_back_to_debian_docker_compose() {
         let apply = module(&[("web", project(YAML, &[]))])
             .declaration()
+            .whole()
             .render_apply();
         let at = |pkgs: &[&str]| apply.find(&apt_install(pkgs)).unwrap();
         let plugin = at(&["docker-compose-plugin"]);
@@ -607,7 +763,9 @@ mod tests {
 
     #[test]
     fn reload_is_per_project_and_validated() {
-        let d = module(&[("a", project(YAML, &[])), ("b-1", project(YAML, &[]))]).declaration();
+        let d = module(&[("a", project(YAML, &[])), ("b-1", project(YAML, &[]))])
+            .declaration()
+            .whole();
         let g = d.reload.as_ref().unwrap();
         assert!(g
             .validate
@@ -645,6 +803,7 @@ mod tests {
     fn probe_is_read_only() {
         let probe = module(&[("web", project(YAML, &[("PASS", "x")]))])
             .declaration()
+            .whole()
             .render_probe();
         assert!(probe.contains("systemctl is-active --quiet 'anvil-compose-web.service'"));
         for bad in ["reload-or-restart", "compose up", "install -d", "mv "] {
@@ -656,6 +815,7 @@ mod tests {
     fn rollback_downs_removed_projects_by_name() {
         let rb = module(&[("web", project(YAML, &[]))])
             .declaration()
+            .whole()
             .render_rollback();
         // Engine removes/restores the files first; then the project is downed
         // by name (the compose file is already gone) and the guard re-runs.
@@ -886,7 +1046,7 @@ mod tests {
     #[test]
     fn ports_guard_runs_in_validate_only_while_docker_owns_iptables() {
         let m = || module(&[("web", project(YAML, &[]))]);
-        let on = m().declaration();
+        let on = m().declaration().whole();
         let apply = on.render_apply();
         assert!(apply.contains("config --format json"), "{apply}");
         assert!(
@@ -896,7 +1056,7 @@ mod tests {
         // The guard sits in validate, i.e. before any reload/up.
         let guard = apply.find("config --format json").unwrap();
         assert!(guard < apply.rfind("reload-or-restart").unwrap());
-        let off = m().iptables_off(true).declaration().render_apply();
+        let off = m().iptables_off(true).declaration().whole().render_apply();
         assert!(!off.contains("config --format json"));
     }
 
@@ -923,6 +1083,7 @@ mod tests {
         })
         .engine(Engine::Podman)
         .declaration()
+        .whole()
     }
 
     #[test]
