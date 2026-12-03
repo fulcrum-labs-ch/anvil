@@ -477,8 +477,7 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
         let part = part.rollback_first(format!(
             "\n# rollback (before files): stop quadlet {name}\n\
              if [ ! -f {bak} ] && __anvil_created {file} && systemctl is-active --quiet {unit} 2>/dev/null; then\n\
-             \x20 systemctl stop {unit} >/dev/null 2>&1 || true\n\
-             \x20 printf 'CHANGED: quadlet %s stopped\\n' {n}\n\
+             \x20 if systemctl stop {unit} >/dev/null 2>&1; then printf 'CHANGED: quadlet %s stopped\\n' {n}; fi\n\
              fi\n",
             bak = shell_escape(&format!("{}{BACKUP_SUFFIX}", quadlet_path(name))),
             n = shell_escape(name),
@@ -493,6 +492,12 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
              \x20 if {converts}; then systemctl restart {unit}; printf 'OK: quadlet %s restored and restarted\\n' {n}\n\
              \x20 else printf 'FAILED: quadlet %s: its restored file does not convert\\n' {n}; exit 1; fi\n\
              else\n\
+             \x20 # Its file is gone: a unit that still runs was not stopped, and\n\
+             \x20 # is no finished removal. The record stays for a retry.\n\
+             \x20 if systemctl is-active --quiet {unit} 2>/dev/null; then\n\
+             \x20\x20 printf 'FAILED: quadlet %s is still running; stop %s, then run this again\\n' {n} {unit}\n\
+             \x20\x20 exit 1\n\
+             \x20 fi\n\
              \x20 systemctl reset-failed {unit} >/dev/null 2>&1 || true\n\
              fi\n",
             n = shell_escape(name),
@@ -661,7 +666,13 @@ mod tests {
             script.contains("systemctl restart 'anvil-web.service'")
                 && script.contains("---anvil-web.service---")
                 && script.contains("FAILED: quadlet %s: its restored file does not convert")
-                && script.contains("systemctl reset-failed 'anvil-web.service'"),
+                && script.contains("systemctl reset-failed 'anvil-web.service'")
+                && script.contains("FAILED: quadlet %s is still running"),
+            "{script}"
+        );
+        // A stop that failed is not reported as done.
+        assert!(
+            web.contains("if systemctl stop 'anvil-web.service' >/dev/null 2>&1; then printf 'CHANGED: quadlet %s stopped"),
             "{script}"
         );
         let none = ContainersModule::new(ContainersSection::default())

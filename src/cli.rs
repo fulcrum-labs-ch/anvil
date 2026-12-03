@@ -1237,7 +1237,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             let named = removable(l)
                 .into_iter()
                 .map(|e| {
-                    let name = inert(&left_name(e), 96);
+                    let name = inert(&left_name(e), 64 + 1 + ITEM_KEY_SHOWN);
                     match e
                         .version
                         .as_deref()
@@ -1309,7 +1309,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             print_left(&h.left);
             for r in &h.removals {
                 let name = match &r.item {
-                    Some(key) => format!("{} {}", r.id, inert(key, 64)),
+                    Some(key) => format!("{} {}", r.id, inert(key, ITEM_KEY_SHOWN)),
                     None => r.id.clone(),
                 };
                 match &r.reason {
@@ -1638,7 +1638,7 @@ fn left_config(cfg: &InConfig, listing: &registry::Listing, target: &str) -> Vec
         };
         left.push(Left {
             id: id.to_string(),
-            module: format!("{} {}", inert(id, 64), inert(key, 64)),
+            module: format!("{} {}", inert(id, 64), inert(key, ITEM_KEY_SHOWN)),
             class: class.map_or("unknown", |c| c.as_str()),
             applied_at: i.applied_at.as_deref().map(|v| inert(v, 64)),
             action,
@@ -1665,7 +1665,7 @@ fn left_config(cfg: &InConfig, listing: &registry::Listing, target: &str) -> Vec
 fn unreadable_item(id: &str, key: &str, at: &str) -> Left {
     Left {
         id: id.to_string(),
-        module: format!("{} {}", inert(id, 64), inert(key, 64))
+        module: format!("{} {}", inert(id, 64), inert(key, ITEM_KEY_SHOWN))
             .trim()
             .to_string(),
         class: "unreadable",
@@ -1681,6 +1681,11 @@ fn unreadable_item(id: &str, key: &str, at: &str) -> Left {
         hash: None,
     }
 }
+
+/// How much of an item key is shown: all of a real one, which is at most
+/// [`registry::MAX_ITEM_KEY`] bytes, so what is printed can be passed back
+/// to `--item`. A longer one never came from a record anvil wrote.
+const ITEM_KEY_SHOWN: usize = registry::MAX_ITEM_KEY;
 
 /// Whether `key` can be an item's key (#51): `<kind>:<name>` in printable
 /// ASCII without spaces. Keys come from a host or the command line.
@@ -2783,7 +2788,7 @@ fn rollback_left(
             "an item of {id} ({}) is recorded meta only or cannot be read on this host; \
              put its section back as it was applied and roll it back from the config; \
              nothing was run{skew}",
-            inert(&i.id, 64)
+            inert(&i.id, ITEM_KEY_SHOWN)
         ));
     }
     if !entry.has_script {
@@ -2823,7 +2828,7 @@ fn rollback_left(
             (ApplyStatus::Failed, Some(key)) => {
                 return failed(format!(
                     "its item {}: {}",
-                    inert(key, 64),
+                    inert(key, ITEM_KEY_SHOWN),
                     result.1.unwrap_or_default()
                 ))
             }
@@ -2905,7 +2910,7 @@ fn run_left(
                     ApplyStatus::Failed,
                     Some(format!(
                         "its item {}: {}",
-                        inert(key, 64),
+                        inert(key, ITEM_KEY_SHOWN),
                         r.unwrap_or_default()
                     )),
                 )
@@ -3162,7 +3167,8 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                             Err(e) => (
                                 ApplyStatus::Failed,
                                 Some(format!(
-                                    "rolled back, but its record on the host was kept: {e}"
+                                    "rolled back, but its record on the host was kept: {e}{}",
+                                    note.map_or(String::new(), |n| format!("; {n}"))
                                 )),
                             ),
                             Ok(()) => (status, note.or(reason)),
@@ -3291,7 +3297,7 @@ fn rollback_dry_run(
                             if human {
                                 println!(
                                     "\n# ===== module: {id} item {} (stored rollback on {}) =====",
-                                    inert(key, 64),
+                                    inert(key, ITEM_KEY_SHOWN),
                                     host.address
                                 );
                                 print!("{script}");
@@ -3404,7 +3410,7 @@ fn left_items(
     listed
         .items_of(id)
         .filter(|i| !configured.iter().any(|(k, _)| *k == i.id))
-        .map(|i| inert(&i.id, 64))
+        .map(|i| inert(&i.id, ITEM_KEY_SHOWN))
         .collect()
 }
 
@@ -3494,8 +3500,16 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
             Some((_, shown, _, _)) => show(None, shown),
             None => {
                 for host in &hosts {
-                    let script = stored_script(host, id, Some(key), timeout)
-                        .map_or_else(|e| format!("# {}\n", inert(&e, 200)), |s| s.1);
+                    // As the real run: only a record the listing names, so
+                    // never one staged by a record step that did not finish.
+                    let script = match read_listed(host, timeout) {
+                        Err(e) => format!("# could not read the host: {e}\n"),
+                        Ok(l) if l.items_of(id).any(|i| i.id == key) => {
+                            stored_script(host, id, Some(key), timeout)
+                                .map_or_else(|e| format!("# {}\n", inert(&e, 200)), |s| s.1)
+                        }
+                        Ok(_) => "# not recorded on this host\n".to_string(),
+                    };
                     show(Some(&host.address), &script);
                 }
             }
@@ -4357,6 +4371,38 @@ mod tests {
         assert_eq!(json[2]["item"], "compose:old");
         assert_eq!(json[2]["module"], "containers");
         assert!(json[5].get("item").is_none(), "{}", json[5]);
+    }
+
+    #[test]
+    fn a_dropped_item_is_named_by_its_whole_key() {
+        // What is printed is what `--item` takes: a real key is never cut.
+        let long = format!("compose:{}", "a".repeat(super::ITEM_KEY_SHOWN - 8));
+        let hostile = format!("compose:{}\u{7}", "b".repeat(200));
+        let listing = crate::registry::Listing {
+            entries: vec![listed("containers")],
+            items: vec![
+                ("containers".into(), listed(&long)),
+                ("containers".into(), listed("compose:git")),
+                ("containers".into(), listed(&hostile)),
+                ("other".into(), listed("compose:x")),
+            ],
+        };
+        let configured = [("compose:git".to_string(), String::new())];
+        let got = super::left_items(&listing, "containers", &configured);
+        assert_eq!(
+            got,
+            [long.clone(), hostile[..super::ITEM_KEY_SHOWN].to_string()]
+        );
+        assert_eq!(long.len(), crate::registry::MAX_ITEM_KEY);
+        // The same in the list of what left the config.
+        let rows = left_with_items(
+            &["containers".to_string()],
+            &[],
+            &[listed("containers")],
+            &[("containers", listed(&long))],
+            "",
+        );
+        assert_eq!(rows[0].module, format!("containers {long}"));
     }
 
     #[test]

@@ -4624,7 +4624,7 @@ fn a_module_that_left_is_removed_items_first() {
         v[2].get("item").is_none() && v[2]["module"] == "containers",
         "{out}"
     );
-    // A machine gets the whole key, to pass back to --item; a terminal a cut one.
+    // The whole key, for a machine and at a terminal: it is what --item takes.
     let long = format!("compose:{}", "a".repeat(70));
     let longs = items_listing(
         &[("containers", true)],
@@ -4652,10 +4652,7 @@ fn a_module_that_left_is_removed_items_first() {
         &["rollback", "--dry-run", "--only", "containers"],
         &[("FAKE_LIST", longs.as_str())],
     );
-    assert!(
-        out.contains(&format!("item {} (stored", &long[..64])),
-        "{out}"
-    );
+    assert!(out.contains(&format!("item {long} (stored")), "{out}");
     // A listing that fails says so instead of hiding the items.
     let (_, out, _, _) = items_run(
         "items-left-dry-nolist",
@@ -4918,62 +4915,60 @@ fn rollback_item_usage_and_dry_run() {
     assert_eq!(v[0]["item"], GIT, "{out}");
     assert_eq!(v[0]["status"], "dry-run");
     assert!(v[0].get("host").is_none(), "{out}");
-    // One the config dropped is read from the host, and only read.
-    let (code, out, _, log) = items_run(
-        "items-dry-left",
-        &cfg,
-        &[
+    // One the config dropped is read from the host, and only read: listed
+    // first, as the real run does, so a staged record is never shown.
+    let list = items_listing(
+        &[("containers", true)],
+        &[("containers", OLD, true)],
+        v_str(),
+    );
+    let dry = |t: &str, extra: &[&str], env: &[(&str, &str)]| {
+        let mut args = vec![
             "rollback",
             "--only",
             "containers",
             "--item",
             OLD,
             "--dry-run",
-        ],
-        &[],
-    );
+        ];
+        args.extend_from_slice(extra);
+        items_run(t, &cfg, &args, env)
+    };
+    let (code, out, _, log) = dry("items-dry-left", &[], &[("FAKE_LIST", list.as_str())]);
     assert_eq!(code, Some(0));
-    assert_eq!(log, format!("show {}\n", hex(OLD)));
+    assert_eq!(log, format!("list\nshow {}\n", hex(OLD)));
     assert!(
         out.contains(
             "# ===== module: containers item compose:old (stored rollback on 10.0.0.9) ====="
         ) && out.contains("# anvil-guard-accounts: ops"),
         "{out}"
     );
-    let (_, out, _, _) = items_run(
+    let (_, out, _, _) = dry(
         "items-dry-left-json",
-        &cfg,
-        &[
-            "rollback",
-            "--only",
-            "containers",
-            "--item",
-            OLD,
-            "--dry-run",
-            "--output",
-            "json",
-        ],
-        &[],
+        &["--output", "json"],
+        &[("FAKE_LIST", list.as_str())],
     );
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v[0]["host"], "10.0.0.9", "{out}");
-    let (_, out, _, _) = items_run(
+    let (_, out, _, _) = dry(
         "items-dry-left-none",
-        &cfg,
+        &[],
         &[
-            "rollback",
-            "--only",
-            "containers",
-            "--item",
-            OLD,
-            "--dry-run",
+            ("FAKE_LIST", list.as_str()),
+            ("FAKE_SHOW", "echo none; echo 'anvil-registry: done'"),
         ],
-        &[("FAKE_SHOW", "echo none; echo 'anvil-registry: done'")],
     );
     assert!(
         out.contains("# its stored rollback could not be read"),
         "{out}"
     );
+    // Not listed (not recorded, or only staged): nothing is read or shown.
+    let (code, out, _, log) = dry("items-dry-left-unlisted", &[], &[]);
+    assert_eq!((code, log.as_str()), (Some(0), "list\n"));
+    assert!(out.contains("# not recorded on this host"), "{out}");
+    let (_, out, _, log) = dry("items-dry-left-nolist", &[], &[("FAKE_LIST", "exit 1")]);
+    assert!(out.contains("# could not read the host: "), "{out}");
+    assert_eq!(log, "list\n");
 }
 
 #[test]
@@ -5102,8 +5097,10 @@ fn rollback_of_a_module_clears_its_configured_items_and_names_the_rest() {
     );
     assert_eq!(code, Some(1), "{out}");
     assert!(!log.contains("delete"), "{log}");
+    // Both are said: the record that stayed, and the item still to undo.
     assert!(
-        out.contains("rolled back, but its record on the host was kept"),
+        out.contains("rolled back, but its record on the host was kept: ")
+            && out.contains("; items no longer in the config are still on the host: compose:old;"),
         "{out}"
     );
     // A listing that failed is said, not read as "nothing was dropped".

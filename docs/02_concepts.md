@@ -149,6 +149,11 @@ Two different wishes, two different ways:
   the config as it was applied, then run `rollback --only <module> --item
   <kind:name>`, which renders its rollback from the config.
 
+  A host last applied by an anvil without items has no item records yet.
+  Run `apply` once with every project still in the config before you delete
+  one: an item dropped before that first apply is not recorded, so nothing
+  lists or removes it.
+
   Likewise, a module that needs a script and was recorded with `meta` alone (a
   `[github_runner]` with a `remove_token`, or one applied by an older anvil)
   needs the manual way out; `apply` cannot remove such an app, and keeps
