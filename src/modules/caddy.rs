@@ -582,12 +582,16 @@ impl CaddyModule {
                 })
                 // Once rollback removed our Caddyfile and restored none (#53),
                 // the packaged unit cannot start: stop it, like vector.
-                + &format!("if [ -f {CADDYFILE} ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
+                // The guard runs this in an `if`, where errexit is off and
+                // only the last command counts: a failed (re)start is kept in
+                // `__caddy_fail` and fails the reload at its end, so the guard
+                // reverts and nothing after it runs.
+                + &format!("__caddy_fail=0; if [ -f {CADDYFILE} ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
                      if ! systemctl is-active --quiet caddy || [ \"${{__caddy_restart:-0}}\" = 1 ]; \
-                     then systemctl restart caddy; \
+                     then systemctl restart caddy || __caddy_fail=1; \
                      elif ! declare -p __creates >/dev/null 2>&1 \
                      || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ]; \
-                     then systemctl reload caddy || systemctl restart caddy; fi; \
+                     then systemctl reload caddy || systemctl restart caddy || __caddy_fail=1; fi; \
                      else systemctl disable --now caddy >/dev/null 2>&1 || true; fi")
                 + &(if self.uses_tailscale_certs() {
                     Self::tailscaled_restart()
@@ -595,7 +599,8 @@ impl CaddyModule {
                     "; if [ \"${__caddy_ts_gone:-0}\" = 1 ]; then \
                      systemctl daemon-reload && systemctl --no-block try-restart tailscaled; fi"
                         .to_string()
-                }),
+                })
+                + "; [ \"$__caddy_fail\" = 0 ]",
         }
     }
 }
@@ -1211,6 +1216,14 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
     }
 
     fn run_reload_of(reload: &str, prelude: &str, active: bool) -> Option<String> {
+        let (ok, calls) = reload_outcome(reload, prelude, active)?;
+        assert!(ok, "reload snippet failed");
+        Some(calls)
+    }
+
+    /// Runs the reload as the guard does, as the condition of an `if`
+    /// (errexit off), and returns whether it held and the calls it made.
+    fn reload_outcome(reload: &str, prelude: &str, active: bool) -> Option<(bool, String)> {
         let dir = std::env::temp_dir().join(format!(
             "anvil-caddy-reload-{}-{}",
             std::process::id(),
@@ -1236,7 +1249,7 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         let caddyfile = dir.join("Caddyfile");
         std::fs::write(&caddyfile, "").ok()?;
         let script = format!(
-            "set -euo pipefail\nPATH='{}':$PATH\n{prelude}\n{}",
+            "set -euo pipefail\nPATH='{}':$PATH\n{prelude}\nif {{ {}\n}}; then exit 0; else exit 1; fi",
             dir.display(),
             reload.replace(CADDYFILE, &caddyfile.to_string_lossy())
         );
@@ -1245,10 +1258,65 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             .status()
             .ok()?
             .success();
-        assert!(ok, "reload snippet failed");
         let calls = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        Some(calls)
+        Some((ok, calls))
+    }
+
+    #[test]
+    fn a_failed_restart_or_reload_fails_the_guard() {
+        // The guard runs the reload in an `if`: without an explicit status a
+        // failed restart was hidden by the commands after it, and what runs
+        // after the guard (the stale auth-file clean-up) ran all the same.
+        let fails = |what: &str| {
+            format!("systemctl() {{ command systemctl \"$@\" || return $?; case \" {what} \" in *\" $1 \"*) return 1 ;; esac; }}")
+        };
+        for m in [module(|_| {}), module(tailnet)] {
+            let reload = m.reload_guard().reload;
+            let changed = "__creates=(); __reverts=(x)";
+            // A reload that fails falls back to a restart; both failing fails.
+            let Some((ok, calls)) = reload_outcome(
+                &reload,
+                &format!("{changed}\n{}", fails("reload restart")),
+                true,
+            ) else {
+                return;
+            };
+            assert!(
+                !ok && calls.contains("reload caddy") && calls.contains("restart caddy"),
+                "{calls}"
+            );
+            let (ok, _) =
+                reload_outcome(&reload, &format!("{changed}\n{}", fails("reload")), true).unwrap();
+            assert!(ok, "the restart rescued it");
+            // A stopped caddy that cannot start fails too.
+            let (ok, calls) =
+                reload_outcome(&reload, &format!("{changed}\n{}", fails("restart")), false)
+                    .unwrap();
+            assert!(!ok && calls.contains("restart caddy"), "{calls}");
+            // Nothing to do, or done: the guard holds.
+            assert!(
+                reload_outcome(&reload, "__creates=(); __reverts=()", true)
+                    .unwrap()
+                    .0
+            );
+            assert!(reload_outcome(&reload, changed, true).unwrap().0);
+        }
+        // In the apply script the clean-up comes after the guard, which exits
+        // when the reload fails.
+        let apply = module(with_auth).declaration().render_apply();
+        let guard = apply.find("# guarded reload: ").unwrap();
+        let cleanup = apply
+            .find("# basic-auth files no site uses any more")
+            .unwrap();
+        assert!(
+            apply[guard..cleanup].contains("[ \"$__caddy_fail\" = 0 ]"),
+            "{apply}"
+        );
+        assert!(
+            apply[guard..cleanup].contains("exit 1"),
+            "the guard exits on failure"
+        );
     }
 
     #[test]
