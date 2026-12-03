@@ -1,0 +1,280 @@
+# Removing an item inside a section (#51)
+
+Status: **proposal, for owner review.** No code yet. Builds on
+[`section-removal.md`](section-removal.md) (#39, steps 1 to 3 implemented)
+and keeps its rules: apps follow the config after confirmation, access is
+never removed by `apply`, data is kept.
+
+Deleting one compose project from `[containers]`, one runner from
+`[github_runner]` or one account from `[users] create` leaves it on the host.
+The section stays, so #39's registry sees nothing missing: the module is
+still in the plan, its declaration simply no longer names the item, and the
+next apply rewrites the module's stored `rollback.sh` without it. From then
+on no command knows the item was ever there. This is the everyday edit, more
+common than deleting a section.
+
+## Recommendation in short
+
+1. **Items that live inside one file anvil rewrites whole already follow the
+   config** (a fail2ban jail, a Caddy site block, restic paths, cloud firewall
+   rules). Nothing changes for them.
+2. **Items with host state of their own** (a unit, a directory, an account, a
+   ufw rule, a key) become **items** of their module's declaration: a named
+   part that owns paths no other part touches.
+3. `apply` **records each item** under the module's registry entry, with its
+   own rollback script, before the first change, and **never drops an item's
+   record because the config stopped naming it**. Only a verified removal
+   does. So an item dropped from the config, even by an interrupted apply,
+   stays on record until it is really gone.
+4. An item that is recorded but no longer in the config is handled exactly
+   like a module that left the config: an app's item is listed and removed
+   after confirmation (`--remove-apps` in CI); an access item is reported and
+   removed only by an explicit `rollback`. Data is kept.
+
+## Research
+
+### What is left behind today
+
+Inventory of every section field that holds a list or map of items, against
+`origin/main` after #64.
+
+| Module (class) | Item | Next apply removes it? | What stays when it is dropped |
+|---|---|---|---|
+| fail2ban (hardening) | `jails` | yes: one `jail.d/99-anvil.conf`, rewritten | nothing |
+| caddy (app) | `sites` | the site block, yes (Caddyfile rewritten) | `/etc/caddy/anvil-auth/<domain>.caddy` (basic-auth hash) |
+| restic (app) | `paths` | yes: one `/etc/restic/paths` | old snapshots in the repository (data, expected) |
+| hetzner, netcup | `rules` | yes: the rule set is replaced whole | nothing |
+| forgejo_runner, persistent | `capacity` | yes: a line in `config.yml` | nothing |
+| users (access) | one key in `ssh_authorized_keys` | yes: one file per account | nothing |
+| users (access) | an account in `create` | **no** | the account and home, its `authorized_keys`, and `/etc/sudoers.d/<name>` with `NOPASSWD:ALL`: **the dropped user can still log in and use sudo** |
+| users (access) | an account's whole `ssh_authorized_keys` list | **no** | the old key file, still active |
+| firewall (access) | `allow` / `deny` | **no** (rules are only added) | the port stays open (or denied); rollback keeps rules too |
+| beszel (app) | `hub_addresses` / `hub_allow_from` | **no** | one ufw rule per address, still open; rollback deletes only current ones |
+| headscale (access) | `auth_keys` | **no** | `preauth-<name>.key` (a secret) and the key in headscale's database, valid until expiry |
+| containers (app) | `compose` | **no** | `anvil-compose-<n>.service` enabled, **the project running**, `.env` secrets, volumes |
+| containers (app) | `quadlet` | **no** | `anvil-<n>.container`, so the generator keeps the service and the container starts at boot |
+| github_runner (app) | `runners` (persistent) | **no** | the runner **keeps taking jobs** and stays registered on GitHub; its directory with credentials, unit, work volume |
+| github_runner, ephemeral | `capacity` lowered | **no** | the extra slots' units keep minting runners |
+| forgejo_runner, ephemeral | `capacity` lowered | **no** (the slot glob runs only on a switch to persistent) | the extra slots keep registering runners |
+| coding_agents (app) | `skills`, `claude_plugins`, `claude_marketplaces`, `opencode_plugins`, `opencode_mcp` | **no** (install only) | the installed entry in the agent user's home |
+| packages (no rollback) | `install` / `remove` | no | the package stays installed or purged; expected, as for the whole module |
+| tls (hardening) | `domains` | `server_name` yes; the certificate is not reissued while it is valid | not verified: a dropped name may stay a SAN through renewals |
+
+None of the cleanup code that exists covers this: `prune_superseded` removes
+old images of projects still configured, caddy's `leftovers_removed` handles
+whole features, and coding_agents' MCP handling migrates an old key layout.
+
+### Why the module record cannot answer it
+
+- A module's stored `rollback.sh` is replaced by every apply, before the
+  change (`render_record`). After the apply that dropped an item it no
+  longer names it.
+- Keeping older module scripts was rejected in #39: two scripts over the
+  same path can undo each other's restore.
+- So the record has to name items, and each item's undo has to touch only
+  paths that are the item's own.
+
+### Prior art
+
+Terraform and Pulumi keep a state per resource and plan a destroy for a
+resource that left the code; Ansible does not, and a removed task leaves its
+result behind unless the playbook says `state: absent`. Kubernetes'
+`kubectl apply --prune` deletes objects that carry an owner label and are
+no longer in the input, a model close to an anvil-owned name prefix (option
+B below). The state-per-resource model is the one that also works for
+accounts and keys, which carry no prefix.
+
+## Design
+
+### Items in a declaration
+
+A module adds an item with a key and the files and commands that belong to
+it alone:
+
+```text
+Declaration
+  shared part   files and commands of the module as a whole
+  items         key → (files, commands, rollback fragments)
+                e.g. compose:itsaplan, runner:ci-1, account:alice,
+                     rule:8443/tcp, slot:3, authkey:ops
+```
+
+- The module's declaration is the shared part plus every item, rendered in
+  the same order as today. Probe, apply and the rendered rollback of a
+  module in the plan do not change.
+- **Disjoint by rule.** No path, unit, account or ufw rule may belong to two
+  items, or to an item and the shared part. A gate test renders the wide
+  config and fails if two parts name the same path or unit. This is what
+  makes a stored per-item script safe where a stored older module script
+  was not: the engine's backups and run manifests are per path, so a
+  script that owns its paths alone cannot undo another one's restore.
+- The key is `<kind>:<name>`, with names as the config validates them today
+  (they may contain `.`). In the registry it is base64-encoded like entry
+  names already are, and shown only through `inert()`.
+- Shared-file items (jails, sites, paths, cloud rules, capacity in one
+  file) are **not** items: the file follows the config whole.
+
+Items proposed for the first version (every **no** in the table above
+except coding_agents and tls, see Out of scope):
+
+| Module | Item kind | The item's rollback |
+|---|---|---|
+| containers | `compose:<n>`, `quadlet:<n>` | today's per-project part: stop, disable, delete unit and files; volumes kept; the teardown check `compose_gone` |
+| github_runner | `runner:<n>`, `slot:<n>-<i>` | today's per-runner part; a runner recorded with a `remove_token` is `meta` only, as the module is (#49) |
+| forgejo_runner (ephemeral) | `slot:<i>` | today's per-slot part |
+| caddy | `auth:<domain>` | delete the auth file |
+| beszel | `hub:<address>` | delete that address's ufw rule |
+| users | `account:<name>` | restore `authorized_keys`, delete the sudoers drop-in; the account and home stay, as in today's rollback |
+| firewall | `rule:<rule>` | delete the rule (new; see Decisions to take) |
+| headscale | `authkey:<name>` | delete its files and expire the key (expiring is new: today's rollback does not touch keys) |
+
+### State written at apply
+
+```text
+/var/lib/anvil/applied/<module>/
+  meta, rollback.sh        as in #39, but rollback.sh holds the shared part only
+  items/<base64 key>/
+    meta                   anvil version, UTC time, SHA-256 of the item's rollback
+    rollback.sh            the item's rollback, root:root 0600
+```
+
+- **Recorded before the first change**, in the module's existing record step
+  and under its `flock`: one entry per item in the plan, written to a temp
+  file and renamed, as the module entry is.
+- **Never forgotten by the record step.** An item recorded earlier and not
+  in this plan keeps its entry. This is the whole answer to "also when the
+  apply that dropped it was interrupted": nothing but a verified removal
+  deletes an item entry, so there is no window in which the item is on the
+  host and off the record.
+- **Deleted** only by the control plane after a removal whose markers show no
+  failure, and only while the item's hash is the one listed before the
+  question (the KEPT rule of #39, per item).
+- The module's own `rollback.sh` no longer contains its items, so the
+  module script and the item scripts never cover one path twice.
+- `users`' guard header moves with the accounts: each `account:` item
+  carries its own name in its header, and its rollback is refused when that
+  name is the login account, or the header is missing.
+- Fingerprints, the "do not store" mark and `meta`-only entries work per item
+  exactly as per module.
+
+### What the commands do
+
+The listing step of #39 also lists item entries. An item counts as **left**
+when its module is in the plan and its key is not among the module's items.
+(When the module itself left, its items go with it; see below.)
+
+```text
+== host 203.0.113.7 ==
+no longer in the config:
+  containers  compose:old-wiki   app     will be removed; keeps volumes wiki-data
+  users       account:bob        access  still on the host: can log in, has sudo;
+                                         to undo: anvil rollback --only users --item account:bob
+```
+
+| Command | Left item of an app | Left item of an access or hardening module |
+|---|---|---|
+| `apply` | in the same prompt as left apps; `--remove-apps` removes it; no terminal and no flag: non-zero exit; `--only` never removes | reported; never removed |
+| `check` | drift (exit 1), like a left app | reported; exit code unchanged (see Decisions to take) |
+| `status`, `diff` | listed | listed |
+| `rollback --only <module>` (module in the plan) | runs the rendered script for the configured items, then the stored scripts of its left items | same |
+| `rollback --only <module> --item <key>` | runs that item's stored script (or the rendered part when the item is configured) | same; this is the only way an access item is removed |
+| JSON / NDJSON | `left_config` rows gain `"item": "<key>"` | same |
+
+- **Order.** Removals of left items run before the apply loop, with left
+  apps, sorted by `(default_order(module), module, key)`. An item never runs
+  between a module's probe and its converge.
+- **A module that leaves the config with recorded items.** Its removal runs
+  every item script first, then the module script; the module entry is
+  deleted only once no item entry is left, so a failure halfway keeps the
+  record of what is still there.
+- **Ownership on the next apply.** If a dropped item comes back into the
+  config before it was removed, its entry is simply rewritten by the next
+  record step: it is configured again, not left.
+
+### What removal does
+
+Unchanged from #39: units stopped and deleted, files anvil created deleted
+(secrets go), files it modified restored, **data kept** (volumes, runner work
+volumes, homes, the account itself). The kept-data line is printed by the
+control plane from a per-item-kind text.
+
+External objects follow what the item's rollback already does today: a
+persistent GitHub runner is deregistered only where the module can do it
+without a stored token (#49). A headscale key item gains one new step,
+expiring the key in headscale's database; deleting a firewall rule is the
+only other new undo.
+
+### Hosts recorded before this
+
+Entries written by #39 have no `items/`. The first apply with this version
+records the items of the current config. Items dropped before that are not
+detected, the same choice the owner made for sections. One exception is
+cheap: a stored module `rollback.sh` written before the split still names
+the items its config had. When the module leaves the config, that script
+runs as today and removes them; no migration is needed for that path.
+
+## Options considered
+
+| Option | For | Against |
+|---|---|---|
+| A. Keep the last N module scripts and replay older ones | No per-item model | Rejected in #39: two scripts over one path undo each other's restore |
+| B. Each module prunes by an anvil-owned name prefix in converge (`anvil-compose-*` not in the config) | No registry change; covers the interrupted apply | Runs inside converge, so it removes apps without the confirmation #39 requires; accounts, keys and ufw rules carry no prefix |
+| C. Record item names only; current code renders a removal from the name | No stored script per item; always today's rollback code | Every module needs a second renderer, by name, that must agree with its declaration; what the name does not carry (mode, mount size, rule detail) is gone |
+| **D. Items with disjoint paths, one stored script each (recommended)** | Reuses the renderer, the registry, the runner and the confirmation of #39; one rule (disjointness) makes stored scripts safe | Every listed module splits its declaration into items; a gate test must hold the disjointness |
+
+## Tests
+
+- **Gate** (`tests/generated_bash.rs`): no path, unit or account belongs to
+  two parts of a declaration for the wide config; every item rollback parses
+  under `bash -n`; the secret-sentinel test runs per item.
+- **Engine/unit:** the module's rendered declaration is byte-identical before
+  and after the split into items (probe, apply, rollback); an item's rollback
+  touches only its own paths.
+- **Registry:** the record step writes every configured item and never
+  deletes an unlisted one; an item entry is deleted only after a clean
+  removal and only for the listed hash; a module entry is not deleted while
+  it has items.
+- **CLI:** the left-item list as a pure function of plan and listing; the
+  `apply` decision table extended with items; `--only` never removes an item;
+  an access item is never removed by `apply`; `rollback --item` for an
+  account that is the login account is refused; hostile keys from the host
+  are rejected.
+- **Acceptance** (disposable host): two compose projects, drop one,
+  `apply --remove-apps` removes its unit and `.env`, keeps its volume and
+  leaves the other running; drop an account, reported with its sudo line,
+  `rollback --only users --item account:<n>` removes its sudoers drop-in.
+
+## Implementation plan
+
+One PR each, after this design is accepted.
+
+1. **Items in the engine and registry.** `Declaration` items, the
+   disjointness gate, the record step for items, the listing, left-item
+   reporting in `check`, `status`, `diff` and `apply`. No module declares
+   items yet, so nothing visible changes.
+2. **Removal.** `apply` removes left app items with the #39 confirmation;
+   `rollback --only <module> --item <key>`; section removal runs item
+   scripts first.
+3. **Modules, one PR each:** containers; github_runner and forgejo_runner
+   slots; users accounts; beszel and caddy; headscale keys; firewall rules
+   (after its decision below).
+
+## Decisions to take
+
+| Question | Recommendation |
+|---|---|
+| The model | D: items with disjoint paths, one stored script each, recorded before the change and forgotten only after a verified removal. |
+| Selecting one item in `rollback` | `--only <module> --item <kind:name>`, with exactly one module. Names may contain `.`, so the module-id syntax cannot carry them. |
+| A dropped account with sudo or keys | Reported like any access item, with its sudo and key lines, and `check` **exits 1** for it: unlike a kept sshd drop-in, it is access the config no longer grants. The same for a dropped headscale key. |
+| Firewall rules | Today neither apply nor rollback deletes a ufw rule. Recommendation: a dropped `allow`/`deny` becomes a `rule:` item, reported, and deleted only by `rollback --only firewall --item`. The rule that keeps the SSH port open stays. |
+| Item kinds in v1 | As in the table under Items. coding_agents and tls later (below). |
+
+## Out of scope
+
+- **coding_agents** installs skills, plugins and MCP entries with the
+  agents' own CLIs and has no uninstall today. Each kind needs its own
+  removal command first; then they become items.
+- **tls** keeps one certificate lineage; whether a dropped domain stays in
+  it across renewals is not verified. Reissuing on a changed domain set is a
+  tls change, not a registry one.
+- **A plan view** (#52) shows left items with everything else.

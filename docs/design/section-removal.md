@@ -618,7 +618,8 @@ Out of scope here, each tracked as its own issue:
 - **Items inside a section** (#51). A compose project, runner or account removed
   from a section that stays is left behind the same way, also when the apply
   that dropped it was interrupted. The module-level registry cannot solve it,
-  and replaying older module scripts is not safe. It is the next design.
+  and replaying older module scripts is not safe. Proposed in
+  [`item-removal.md`](item-removal.md).
 - **A plan view** (#52). `apply` showing add, change, remove and keep for every
   module before it acts. The list in this design is its first part.
 - **Caddy's packaged service** (#53) keeps running after rollback or removal
