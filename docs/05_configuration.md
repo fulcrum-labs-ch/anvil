@@ -506,7 +506,7 @@ basic_auth = { user = "ops", password_hash = "${GIT_PASSWORD_HASH}" }   # option
 | `listen` | `"public"`; `"tailnet"`: only 443 tcp/udp, on `tailscale0` (needs `[tailscale]` and `[firewall]`; no `acme` sites). Switching removes the other mode's caddy ufw rules; ones also in `[firewall] allow` stay |
 | `site[].domain` / `site[].upstream` | required: hostname, `host:port` |
 | `site[].allow` | `[]` (everyone) — IPs/CIDRs |
-| `site[].basic_auth` | – `{ user, password_hash }`; hash from `caddy hash-password`, best passed as `${ENV}` |
+| `site[].basic_auth` | – `{ user, password_hash }`; hash from `caddy hash-password`, best passed as `${ENV}`. Written to `/etc/caddy/anvil-auth/<domain>.caddy`; when the site drops `basic_auth` or leaves the config, the next `apply` deletes that file, after Caddy loaded the config without it |
 | `site[].tls` | `"acme"` (the `ca` above); `"tailscale"`: a `*.ts.net` name, certificate from tailscaled (enable MagicDNS and HTTPS Certificates in the tailnet); `"dns"`: ACME DNS-01, works with `listen = "tailnet"` |
 | `site[].dns_provider` / `site[].dns_token` | `tls = "dns"` only: `"infomaniak"`; the API token, as `${INFOMANIAK_API_TOKEN}`; Infomaniak scopes `dns:read`, `dns:write` and `domain:read` (without `domain:read` the ACME challenge fails with HTTP 403) |
 

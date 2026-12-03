@@ -432,6 +432,38 @@ impl CaddyModule {
         )
     }
 
+    /// Basic-auth files in `dir` that no site in `keep` (their paths) owns
+    /// any more (#51): a site that dropped `basic_auth`, or left the config,
+    /// would otherwise leave its password hash on the host. Returns the
+    /// read-only test that none is there, and the bash that removes them.
+    /// The removal belongs after the guarded reload: the Caddyfile imports
+    /// each file, so one may only go once a Caddyfile without its import
+    /// was validated and loaded.
+    fn stale_auth(dir: &str, keep: &[String]) -> (String, String) {
+        let d = shell_escape(dir);
+        // `case` patterns, quoted: a path is matched as it is written.
+        let kept = if keep.is_empty() {
+            String::new()
+        } else {
+            let patterns: Vec<String> = keep.iter().map(|p| shell_escape(p)).collect();
+            format!(
+                "case \"$__f\" in {}) continue ;; esac; ",
+                patterns.join("|")
+            )
+        };
+        let each = format!("for __f in {d}/*.caddy; do [ -f \"$__f\" ] || continue; {kept}");
+        (
+            format!("( {each}exit 1; done; exit 0 )"),
+            format!(
+                "\n# basic-auth files no site uses any more\n\
+                 {each}rm -f \"$__f\" \"$__f\"{bak}; __anvil_forget \"$__f\"; \
+                 printf 'CHANGED: %s removed (its site has no basic auth any more)\\n' \"$__f\"; done\n\
+                 rmdir {d} 2>/dev/null || true\n",
+                bak = shell_escape(BACKUP_SUFFIX),
+            ),
+        )
+    }
+
     /// ufw rules for HTTP, HTTPS and HTTP/3; aligned when ufw is absent.
     /// Needles match `ufw show added` exactly like the firewall module's.
     /// Tailnet: no ACME site is allowed there, so HTTP stays shut.
@@ -619,6 +651,16 @@ impl Module for CaddyModule {
             .iter()
             .filter(|s| s.basic_auth.is_some())
             .collect();
+        // Probe-visible; removed after the guarded reload (see `stale_auth`).
+        let keep: Vec<String> = auth_sites.iter().map(|s| Self::auth_path(s)).collect();
+        let (no_stale, remove_stale) = Self::stale_auth(AUTH_DIR, &keep);
+        decl = decl
+            .command(ManagedCommand::new(
+                "no basic-auth file of a site without basic auth",
+                no_stale,
+                ": # removed after the guarded reload below",
+            ))
+            .after_apply(remove_stale);
         if !auth_sites.is_empty() {
             // The caddy user must traverse it; the engine's mkdir would leave
             // it 0750 root:root under umask 027.
@@ -848,8 +890,112 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
     fn no_auth_means_no_snippets_or_dir() {
         let decl = module(|_| {}).declaration();
         assert_eq!(decl.files.len(), 1);
-        assert!(!decl.render_apply().contains(AUTH_DIR));
+        // No directory is made and no auth file written; only the
+        // clean-up of a site that had basic auth looks there.
+        let apply = decl.render_apply();
+        assert!(!apply.contains("install -d -m 0750 -o root -g caddy"));
+        assert!(!apply.contains(".caddy'"), "no auth file is kept");
         assert!(decl.rollback.is_none());
+    }
+
+    #[test]
+    fn a_site_that_dropped_basic_auth_loses_its_file_after_the_reload() {
+        // #51: the hash of a site that no longer has basic auth must not
+        // stay; and the Caddyfile imports the file, so it goes only after
+        // the reload of a Caddyfile without the import.
+        let decl = module(with_auth).declaration();
+        let apply = decl.render_apply();
+        let at = |needle: &str| apply.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("# guarded reload: ") < at("# basic-auth files no site uses any more"));
+        // The configured site's file is kept, by its exact path.
+        assert!(
+            apply.contains(
+                "case \"$__f\" in '/etc/caddy/anvil-auth/git.example.com.caddy') continue ;; esac;"
+            ),
+            "{apply}"
+        );
+        // Probe-visible, and the probe deletes nothing.
+        let probe = decl.render_probe();
+        assert!(probe.contains("no basic-auth file of a site without basic auth"));
+        assert!(!probe.contains("rm -f"), "{probe}");
+        // Without any auth site every file there is stale.
+        let none = module(|_| {}).declaration().render_apply();
+        assert!(
+            none.contains("# basic-auth files no site uses any more")
+                && !none.contains("case \"$__f\"")
+        );
+
+        // Against a real directory.
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let file = |n: &str| format!("{d}/{n}");
+        let touch = |n: &str| std::fs::write(file(n), "x").unwrap();
+        let exists = |n: &str| std::path::Path::new(&file(n)).exists();
+        let run = |script: &str| {
+            std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!(
+                        "set -euo pipefail\n__anvil_forget() {{ echo \"forgot $1\"; }}\n{script}"
+                    ),
+                ])
+                .output()
+        };
+        let keep = vec![file("keep.example.com.caddy")];
+        let (detect, remove) = CaddyModule::stale_auth(d, &keep);
+        for n in [
+            "keep.example.com.caddy",
+            "old.example.com.caddy",
+            "old.example.com.caddy.anvil.bak",
+            "note.txt",
+        ] {
+            touch(n);
+        }
+        let Ok(out) = run(&format!(
+            "if {detect}; then echo clean; else echo stale; fi"
+        )) else {
+            return; // no bash on this machine
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "stale\n");
+        let out = run(&remove).unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert_eq!(
+            text,
+            format!(
+                "forgot {f}\nCHANGED: {f} removed (its site has no basic auth any more)\n",
+                f = file("old.example.com.caddy")
+            )
+        );
+        assert!(exists("keep.example.com.caddy") && exists("note.txt"));
+        assert!(!exists("old.example.com.caddy") && !exists("old.example.com.caddy.anvil.bak"));
+        let out = run(&format!(
+            "if {detect}; then echo clean; else echo stale; fi"
+        ))
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "clean\n");
+        // Run again: nothing to do, and a directory still in use stays.
+        let out = run(&remove).unwrap();
+        assert!(out.status.success() && out.stdout.is_empty() && dir.exists());
+        // No site keeps a file: all go, and the emptied directory with them.
+        std::fs::remove_file(file("note.txt")).unwrap();
+        let (detect, remove) = CaddyModule::stale_auth(d, &[]);
+        let out = run(&format!(
+            "if {detect}; then echo clean; else echo stale; fi"
+        ))
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "stale\n");
+        assert!(run(&remove).unwrap().status.success());
+        assert!(!dir.exists());
+        // A directory that is not there is clean, and removing is a no-op.
+        let out = run(&format!(
+            "if {detect}; then echo clean; else echo stale; fi"
+        ))
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "clean\n");
+        assert!(run(&remove).unwrap().status.success());
     }
 
     #[test]
