@@ -235,8 +235,12 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
         {
             // Items under an entry whose layout is not committed were staged
             // by a record that never finished, so never applied: discard them.
+            // `__mk`: keep meta's commit if the entry had one, so a meta-only
+            // entry becoming scripted stays committed until its new script is.
             s.push_str(
-                "__committed \"$__e\" || rm -rf -- \"$__e/items\"\n\
+                "__mk=''\n\
+                 if __committed \"$__e\"; then __mk=$'items=1\\n'; fi\n\
+                 [ -n \"$__mk\" ] || rm -rf -- \"$__e/items\"\n\
                  [ ! -L \"$__e/items\" ] || { echo \"anvil: $__e/items is a symlink; refusing\" >&2; exit 1; }\n\
                  mkdir -p \"$__e/items\"\n",
             );
@@ -253,7 +257,11 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
         // once `meta` says `items=1`. Until then the old script, which covers
         // the items, stays in charge; a new entry has no commit before it.
         if e.script.is_some() {
-            s.push_str(&meta_of("__e", &e.rollback, "", &class));
+            s.push_str(&meta_of("__e", &e.rollback, "%s", &class).replacen(
+                "> \"$__t\"",
+                "\"$__mk\" > \"$__t\"",
+                1,
+            ));
             s.push_str(&script_of("__e", &e.script));
         } else {
             s.push_str(&meta_of("__e", &e.rollback, "items=1\\n", &class));
@@ -411,6 +419,7 @@ pub fn guard_accounts(script: &str) -> Option<Vec<String>> {
 /// after the script returned 0, as [`wrap_rollback`] does.
 pub fn render_run(id: &str, hash: &str) -> String {
     let mut s = prologue("run");
+    s.push_str(COMMITTED);
     s.push_str(&format!(
         "__e=\"$__d\"/{id}\n\
          __f=\"$__e/rollback.sh\"\n\
@@ -421,7 +430,14 @@ pub fn render_run(id: &str, hash: &str) -> String {
          [ $(( 8#$(stat -c %a \"$__f\") & 8#022 )) -eq 0 ] || __refuse 'group- or world-writable'\n\
          __t=$(mktemp)\n\
          trap 'rm -f \"$__t\"' EXIT\n\
+         # Under the registry lock: no record commits items between the\n\
+         # check and the copy. A shared-only script must not run while its\n\
+         # items are recorded (#51).\n\
+         exec 9>\"$__d/.lock\"\n\
+         flock 9\n\
+         ! __has_items \"$__e\" || __refuse 'it still holds item records'\n\
          cat \"$__f\" > \"$__t\"\n\
+         flock -u 9\n\
          [ \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" = {hash} ] || __refuse 'it changed since it was listed'\n\
          [ -z \"${{ANVIL_STATE_DIR:-}}\" ] || export ANVIL_STATE_DIR\n\
          set +e\n\
@@ -669,7 +685,11 @@ mod tests {
         // The script carrying the header is renamed last: the commit.
         assert!(item < meta && meta < script, "{rec}");
         // A stored script commits by its header; meta says nothing for it.
-        assert!(!rec.contains("items=1\\n'") && shared.contains(&format!("\n{ITEMS_HEADER}\n")));
+        // ... meta only keeps a commit it already had (`$__mk`).
+        assert!(
+            !rec.contains("rollback_sha256=%s\\nitems=1") && rec.contains("\"$__mk\" > \"$__t\"")
+        );
+        assert!(shared.contains(&format!("\n{ITEMS_HEADER}\n")));
         // An entry without a stored script commits through meta, which is
         // written before the old script is removed.
         let mut marked = d.clone();

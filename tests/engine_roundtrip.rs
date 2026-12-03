@@ -1211,6 +1211,32 @@ fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
     let (ok, out) = registry_run(&state4, &render_list());
     assert_eq!(parse_items(&out).len(), 2, "{out}");
     assert!(completed(ok, &out));
+    // A committed meta-only entry that becomes scripted, interrupted before
+    // its new script: meta keeps its commit, so no committed item is lost.
+    let only_a = Declaration::new("demo")
+        .rollback_script(":\n")
+        .item("project:a", part("a"));
+    let rec = render_record(&[&Entry::new(&only_a, "app")], Path::new("h.toml"));
+    let cut = rec.rfind("__t=$(mktemp \"$__e/.rollback.").unwrap();
+    let (ok, out) = registry_run(&state4, &rec[..cut]);
+    assert!(ok, "{out}");
+    let (ok, out) = registry_run(&state4, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).len() == 2, "{out}");
+    // The finished record commits by the script; project:b keeps its record.
+    let (ok, _) = registry_run(&state4, &rec);
+    assert!(ok);
+    let (ok, out) = registry_run(&state4, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).len() == 2, "{out}");
+    // The run step refuses an entry whose items are recorded, under the lock.
+    let listed = fulcrum_anvil::registry::parse_list(&out);
+    let hash = listed[0].hash.clone().unwrap();
+    let (ok, out) = registry_run(&state4, &fulcrum_anvil::registry::render_run("demo", &hash));
+    assert!(!ok && out.contains("it still holds item records"), "{out}");
+    let (ok, _) = registry_run(
+        &state4,
+        &render_record(&[&Entry::new(&marked, "app")], Path::new("h.toml")),
+    );
+    assert!(ok);
     // Put the old script back, as an interruption before its removal leaves it.
     fs::write(format!("{state4}/applied/demo/rollback.sh"), full).unwrap();
     let (ok, out) = registry_run(&state4, &render_list());
