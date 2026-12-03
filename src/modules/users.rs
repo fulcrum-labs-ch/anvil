@@ -100,31 +100,77 @@ impl Module for UsersModule {
     }
 
     fn declaration(&self) -> Declaration {
-        let mut decl = Declaration::new("users");
+        // The accounts themselves are shared and never removed. What gives
+        // access is recorded per account (#51): its keys and its sudo rule
+        // are items, so one the config drops is reported and can be undone.
+        let mut decl = Declaration::new("users").itemized();
         for acct in &self.cfg.create {
             decl = decl.guard_account(&acct.name).command(create_command(acct));
+        }
+        let mut keyed: Vec<&str> = Vec::new();
+        for acct in &self.cfg.create {
             if let Some(keys) = acct.ssh_authorized_keys.as_ref().filter(|k| !k.is_empty()) {
-                // create → ~/.ssh (command) → authorized_keys (managed file),
-                // per account, in order. Commands run before files, so ~/.ssh
-                // exists (0700, account-owned) before the key file is written.
-                decl = decl.command(ssh_dir_command(acct));
-                decl = decl.file(authorized_keys_file(acct, keys));
+                // ~/.ssh (command) → authorized_keys (managed file). Commands
+                // run before files and the account is created above, so
+                // ~/.ssh exists (0700, account-owned) before the key file is
+                // written.
+                keyed.push(&acct.name);
+                decl = decl.item(
+                    format!("keys:{}", acct.name),
+                    Declaration::new("users")
+                        .guard_account(&acct.name)
+                        // The file's path is resolved from the account.
+                        .owns(format!("keys of {}", acct.name))
+                        .command(ssh_dir_command(acct))
+                        .file(authorized_keys_file(acct, keys)),
+                );
             }
         }
         for acct in &self.cfg.create {
             if acct.sudo {
                 // NOPASSWD sudoers drop-in at 0440 (R67).
                 let content = format!("{} ALL=(ALL) NOPASSWD:ALL\n", acct.name);
-                decl = decl.file(ManagedFile::new(
-                    sudoers_path(&acct.name),
-                    content,
-                    "0440",
-                    "root:root",
-                ));
+                decl = decl.item(
+                    format!("account:{}", acct.name),
+                    Declaration::new("users")
+                        .guard_account(&acct.name)
+                        .file(ManagedFile::new(
+                            sudoers_path(&acct.name),
+                            content,
+                            "0440",
+                            "root:root",
+                        )),
+                );
             }
+        }
+        if keyed.len() > 1 {
+            decl = decl.record_check(distinct_key_files(&keyed));
         }
         decl
     }
+}
+
+/// Bash for the record step: fails when two of `accounts` have the same
+/// `authorized_keys` file (a shared home). Each key item's rollback restores
+/// or deletes that file, so two items over one file could undo each other;
+/// the declaration cannot see it, the paths are resolved on the host. An
+/// account that does not exist yet has no home to compare.
+fn distinct_key_files(accounts: &[&str]) -> String {
+    format!(
+        "__seen=''\n\
+         for __a in {accounts}; do\n\
+         \x20 __h=$(getent passwd \"$__a\" | cut -d: -f6) || true\n\
+         \x20 [ -n \"$__h\" ] || continue\n\
+         \x20 __p=$(readlink -m -- \"$__h/.ssh/authorized_keys\")\n\
+         \x20 case \"$__seen\" in\n\
+         \x20 *\"|$__p|\"*)\n\
+         \x20\x20 echo \"anvil: users: $__a shares its authorized_keys ($__p) with another account in [users]; give each account its own home\" >&2\n\
+         \x20\x20 exit 1 ;;\n\
+         \x20 esac\n\
+         \x20 __seen=\"$__seen|$__p|\"\n\
+         done",
+        accounts = crate::escape::shell_escape_join(accounts),
+    )
 }
 
 #[cfg(test)]
@@ -163,6 +209,160 @@ mod tests {
     }
 
     #[test]
+    fn keys_and_sudo_are_items_of_their_account() {
+        // #51: what gives an account access is recorded per account, so
+        // dropping the account, its keys or its sudo leaves a record.
+        let mut alice = with_keys("alice", &["ssh-ed25519 AAAA"]);
+        alice.sudo = true;
+        let mut bob = account("bob");
+        bob.sudo = true;
+        let decl = module(vec![
+            alice,
+            bob,
+            with_keys("carol", &["ssh-ed25519 BBBB"]),
+            account("dave"),
+        ])
+        .declaration();
+        assert!(
+            decl.itemized && decl.overlaps().is_empty(),
+            "{:?}",
+            decl.overlaps()
+        );
+        let keys: Vec<&str> = decl.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["keys:alice", "keys:carol", "account:alice", "account:bob"]
+        );
+        // Each account once in the module's guard, however many items.
+        assert_eq!(decl.guard_accounts, ["alice", "bob", "carol", "dave"]);
+        // Each item guards its own account: its stored rollback is refused
+        // on a host that logs in as that account.
+        for i in decl.items() {
+            let name = i.key.split_once(':').unwrap().1;
+            assert_eq!(i.part.guard_accounts, [name], "{}", i.key);
+        }
+        // The accounts are shared and never removed: no item creates one,
+        // and the shared part owns no file.
+        assert!(decl.files.is_empty());
+        assert_eq!(decl.commands.len(), 4);
+        assert!(decl.items().iter().all(|i| i
+            .part
+            .commands
+            .iter()
+            .all(|c| !c.converge.contains("useradd"))));
+        // One item's rollback touches that account's file alone.
+        let sudo = decl.render_item_rollback("account:bob").unwrap();
+        assert!(
+            sudo.contains("/etc/sudoers.d/bob") && !sudo.contains("alice"),
+            "{sudo}"
+        );
+        assert!(!sudo.contains("authorized_keys"), "{sudo}");
+        let ak = decl.render_item_rollback("keys:alice").unwrap();
+        assert!(
+            ak.contains("getent passwd 'alice'")
+                && !ak.contains("sudoers")
+                && !ak.contains("carol"),
+            "{ak}"
+        );
+        assert!(!decl.render_shared_rollback().contains("sudoers"));
+        // An account without keys or sudo has no item: nothing of it is undone.
+        assert!(!keys.iter().any(|k| k.ends_with(":dave")));
+        // In the apply every account exists before its ~/.ssh is made.
+        let apply = decl.render_apply();
+        assert!(
+            apply.find("useradd -m -s '/bin/bash' 'carol'").unwrap()
+                < apply.find("ssh dir for alice").unwrap()
+        );
+        // No account: still itemized, so the last dropped item is reported.
+        let none = module(vec![]).declaration();
+        assert!(none.itemized && none.items().is_empty() && none.record_check.is_none());
+    }
+
+    #[test]
+    fn two_accounts_sharing_a_key_file_are_refused_before_the_record() {
+        // One account with keys has nothing to collide with.
+        let one = module(vec![with_keys("alice", &["k"]), account("bob")]).declaration();
+        assert!(one.record_check.is_none());
+        let decl = module(vec![
+            with_keys("alice", &["k"]),
+            with_keys("bo'b", &["k"]),
+            with_keys("carol", &["k"]),
+            account("dave"),
+        ])
+        .declaration();
+        let check = decl.record_check.clone().expect("check");
+        assert!(
+            check.contains("for __a in 'alice' 'bo'\\''b' 'carol'; do"),
+            "{check}"
+        );
+        // Run it against a fake passwd database.
+        let dir = std::env::temp_dir().join(format!("anvil-users-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |homes: &[(&str, &str)]| {
+            let cases: String = homes
+                .iter()
+                .map(|(n, h)| format!("\"{n}\") echo \"{n}:x:1:1::{h}:/bin/sh\" ;; "))
+                .collect();
+            let getent = dir.join("getent");
+            std::fs::write(
+                &getent,
+                format!("#!/bin/sh\ncase \"$2\" in {cases}*) exit 2 ;; esac\n"),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&getent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!("set -euo pipefail\nif ! (\n{check}\n); then exit 1; fi"),
+                ])
+                .env("PATH", path)
+                .output()
+        };
+        let Ok(ok) = run(&[
+            ("alice", "/home/alice"),
+            ("bo'b", "/home/bob"),
+            ("carol", "/srv/carol"),
+        ]) else {
+            return; // no bash on this machine
+        };
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        // A shared home, also when spelled differently.
+        let shared = run(&[
+            ("alice", "/home/team"),
+            ("bo'b", "/home/bob"),
+            ("carol", "/home/team/"),
+        ])
+        .unwrap();
+        assert!(!shared.status.success());
+        let err = String::from_utf8_lossy(&shared.stderr);
+        assert!(
+            err.contains(
+                "anvil: users: carol shares its authorized_keys (/home/team/.ssh/authorized_keys)"
+            ),
+            "{err}"
+        );
+        // Accounts that do not exist yet have no home to compare.
+        let new = run(&[("carol", "/home/carol")]).unwrap();
+        assert!(
+            new.status.success(),
+            "{}",
+            String::from_utf8_lossy(&new.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn creates_user_idempotently() {
         let s = module(vec![account("alice")]).declaration().render_apply();
         assert!(s.contains("id -u 'alice'"));
@@ -176,7 +376,8 @@ mod tests {
         let decl = module(vec![a]).declaration();
         // The desired content is declared (the engine base64-embeds it), so we
         // assert on the declaration, not the rendered bash.
-        let sudoers = decl
+        let whole = decl.whole();
+        let sudoers = whole
             .files
             .iter()
             .find(|f| f.path == "/etc/sudoers.d/bob")
@@ -197,7 +398,9 @@ mod tests {
         // authorized_keys is a ManagedFile (no hand-rolled stat detect)
         // whose path resolves at runtime via getent, owned by the login group
         // (colon form → user-only check), mode 0600, byte-exact static content.
-        let decl = module(vec![with_keys("carol", &["ssh-ed25519 AAAA"])]).declaration();
+        let decl = module(vec![with_keys("carol", &["ssh-ed25519 AAAA"])])
+            .declaration()
+            .whole();
         let ak = decl
             .files
             .iter()

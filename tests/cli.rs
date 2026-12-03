@@ -5276,3 +5276,69 @@ fn item_records_are_written_and_cleared_as_the_commands_send_them() {
         shim_log(t)
     );
 }
+
+#[test]
+fn rollback_of_an_item_of_the_login_account_is_refused() {
+    // #51: an account's sudo rule and keys are items; undoing the ones of
+    // the account anvil logs in as would lock the host out.
+    let cfg = tmpdir().join("items-users.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+            [host]
+            address = "10.0.0.9"
+            user = "admin"
+            [users]
+            [[users.create]]
+            name = "admin"
+            sudo = true
+            ssh_authorized_keys = ["ssh-ed25519 AAAA admin"]
+            [[users.create]]
+            name = "bob"
+            sudo = true
+            ssh_authorized_keys = ["ssh-ed25519 AAAA bob"]
+        "#,
+    )
+    .unwrap();
+    for key in ["account:admin", "keys:admin"] {
+        let (code, _, err, log) = items_run(
+            &format!("items-users-{}", hex(key)),
+            &cfg,
+            &["rollback", "--only", "users", "--item", key],
+            &[],
+        );
+        assert_eq!(code, Some(1), "{key}: {err}");
+        assert!(
+            err.contains(&format!(
+                "rollback of {key} would remove access of \"admin\""
+            )) && err.contains("locks the host out"),
+            "{err}"
+        );
+        assert_eq!(log, "", "nothing connects");
+    }
+    // Another account's items roll back alone, rendered from the config.
+    for (key, own, other) in [
+        ("account:bob", "/etc/sudoers.d/bob", "authorized_keys"),
+        ("keys:bob", "authorized_keys (bob)", "sudoers"),
+    ] {
+        let t = format!("items-users-{}", hex(key));
+        let (code, out, _, log) = items_run(
+            &t,
+            &cfg,
+            &["rollback", "--only", "users", "--item", key],
+            &[],
+        );
+        assert_eq!(code, Some(0), "{key}: {out}");
+        assert_eq!(log, format!("rollback users\nforget-items {}\n", hex(key)));
+        let (_, shown, _, _) = items_run(
+            &format!("{t}-dry"),
+            &cfg,
+            &["rollback", "--only", "users", "--item", key, "--dry-run"],
+            &[],
+        );
+        assert!(
+            shown.contains(own) && !shown.contains(other) && !shown.contains("admin"),
+            "{shown}"
+        );
+    }
+}

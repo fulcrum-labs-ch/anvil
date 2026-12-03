@@ -382,6 +382,22 @@ Step 3 as built, containers:
   projects' own commands (items follow the shared part); it reads only the
   compose files already on the host, so the result is the same.
 
+Step 3 as built, users:
+
+- `keys:<name>` for an account with keys (its `~/.ssh` and
+  `authorized_keys`) and `account:<name>` for one with `sudo = true` (its
+  sudoers drop-in). An account with neither has no item: nothing of it is
+  ever undone. Creating the accounts stays in the shared part.
+- So `sudo = true` turned off, or a key list emptied, for an account that
+  stays leaves a dropped item: reported, `check` exits 3, undone with
+  `rollback --only users --item <key>`.
+- Each item guards its own account; the module's guard still names every
+  created account, each once.
+- Shared homes: with two or more key items, the module's record step first
+  resolves every account's `authorized_keys` on the host and refuses the
+  record, before anything changes, when two are one file
+  (`Declaration::record_check`).
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.

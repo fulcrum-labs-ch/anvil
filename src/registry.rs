@@ -52,6 +52,9 @@ pub struct Entry {
     /// is its shared part only.
     pub itemized: bool,
     pub items: Vec<ItemEntry>,
+    /// The module's [`Declaration::record_check`]: run before anything is
+    /// written; a failure refuses the whole record step.
+    pub check: Option<String>,
 }
 
 /// One item's record under its module's entry (#51).
@@ -85,6 +88,7 @@ impl Entry {
             rollback: fingerprinted(decl),
             itemized: decl.itemized,
             items,
+            check: decl.record_check.clone(),
         }
     }
 }
@@ -232,6 +236,22 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
                     e.id,
                     i.key,
                     i.key.len()
+                )),
+            ));
+        }
+    }
+    // Every module's own check first: a refusal leaves no entry half
+    // written, and none of this step's entries recorded.
+    for e in entries {
+        if let Some(check) = &e.check {
+            s.push_str(&format!(
+                "if ! (\n{check}\n); then\n\
+                 \x20 echo {refused} >&2\n\
+                 \x20 exit 1\n\
+                 fi\n",
+                refused = shell_escape(&format!(
+                    "anvil: {} cannot be recorded; nothing was changed",
+                    e.id
                 )),
             ));
         }
@@ -813,6 +833,26 @@ mod tests {
             refusal < s.find("mkdir -p \"$__e\"").unwrap(),
             "before any write"
         );
+    }
+
+    #[test]
+    fn a_record_check_runs_before_any_entry_is_written() {
+        // #51: the module's own check refuses the whole step up front.
+        let plain = Entry::new(&Declaration::new("first"), "app");
+        let checked = Entry::new(
+            &Declaration::new("demo").record_check("echo why >&2\nexit 1"),
+            "access",
+        );
+        assert_eq!(plain.check, None);
+        assert_eq!(checked.check.as_deref(), Some("echo why >&2\nexit 1"));
+        let s = render_record(&[&plain, &checked], std::path::Path::new("h.toml"));
+        let check = s
+            .find("if ! (\necho why >&2\nexit 1\n); then\n  echo 'anvil: demo cannot be recorded; nothing was changed' >&2\n  exit 1\nfi\n")
+            .expect("check");
+        assert!(s.find("flock 9").unwrap() < check, "under the lock");
+        assert!(check < s.find("mkdir -p \"$__e\"").unwrap(), "{s}");
+        let none = render_record(&[&plain], std::path::Path::new("h.toml"));
+        assert!(!none.contains("cannot be recorded"));
     }
 
     #[test]
