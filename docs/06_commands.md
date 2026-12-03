@@ -96,10 +96,10 @@ module (#52). Exit `3` on drift (including an app that
 
 | Action | Meaning |
 |---|---|
-| `add` | drifted, and not recorded on this host: apply puts it there for the first time |
+| `add` | drifted, and this host holds no record of it: new to the host, or applied by an anvil that kept no records |
 | `change` | drifted and recorded (or the registry could not be read) |
 | `ok` | aligned; apply changes nothing there (it may still refresh the module's registry record) |
-| `unknown` | the probe failed. Apply probes it again when it gets there; if an earlier module is `add` or `change`, the row says so, since that change may fix it. A forecast, not a promise: an earlier failure can still skip it |
+| `unknown` | the probe failed. If an earlier module is `add` or `change`, the row names it, since that change may fix it. A forecast, not a promise: apply probes the module again only if no earlier failure or safety gate skips it |
 
 Under each row: the probe's reasons, the packages the module installs, and
 for a changing module with managed files, `anvil diff --only <module>` with

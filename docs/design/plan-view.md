@@ -79,7 +79,7 @@ One row per module in the selection, plus every left module and left item:
   docker       add       installs the packages check lists today
   forgejo      change    <the probe's DRIFTED: reasons>
   sshd         ok
-  vector       unknown   probe failed: <reason>; probed again after docker
+  vector       unknown   probe failed: <reason>; apply changes docker first, which may fix it
   itsaplan     remove    no longer in the config; keeps volumes postgres-data
   containers   remove    compose:old-wiki; keeps volumes wiki-data
   ssh_crypto   keep      no longer in the config; to undo: anvil rollback --only ssh_crypto
@@ -91,7 +91,7 @@ One row per module in the selection, plus every left module and left item:
 | `add` | in the plan, drifted, not recorded on the host |
 | `change` | in the plan, drifted, recorded; the `DRIFTED:` reasons follow |
 | `ok` | in the plan, aligned |
-| `unknown` | the probe failed. When a module earlier in the order is `add` or `change`, the row says it is probed again after that one |
+| `unknown` | the probe failed. When a module earlier in the order is `add` or `change`, the row names it, since that change may fix it |
 | `remove` | a left app or app item that this apply removes once confirmed (#39, #51) |
 | `pending` | a left app or app item this run will not remove: `--only` is given, or it is recorded `meta` only. The row says why and what removes it (a run without `--only`; the section put back and `rollback --only`). Counts as drift, as #39's pending removals do |
 | `keep` | a left baseline/engine module or access item: reported, never touched by `apply` |

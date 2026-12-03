@@ -1781,8 +1781,9 @@ fn plan_rows(
                 }
                 ProbeOutcome::Failed(e) => {
                     // Its probe may depend on a module that apply changes first.
-                    let after =
-                        changing.map_or(String::new(), |c| format!("; probed again after {c}"));
+                    let after = changing.map_or(String::new(), |c| {
+                        format!("; apply changes {c} first, which may fix it")
+                    });
                     (
                         "unknown",
                         vec![format!("probe failed: {}{after}", inert(e, 200))],
@@ -4025,7 +4026,7 @@ mod tests {
                 (
                     "vector".into(),
                     "unknown",
-                    vec!["probe failed: vector: not found; probed again after docker".into()]
+                    vec!["probe failed: vector: not found; apply changes docker first, which may fix it".into()]
                 ),
             ]
         );
