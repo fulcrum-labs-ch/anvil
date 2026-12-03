@@ -894,24 +894,27 @@ fn expire_key(name: &str) -> String {
     let uid = user_id(&n);
     // Reads `list -o json` (tab-indented by headscale, one field a line)
     // to its end and prints `id:<n>` for the object whose `key` is the
-    // stored key or its masked prefix, `absent` when every object could be
-    // read and none is it, and nothing when the list is not what it knows.
+    // stored key or its masked prefix, `absent` when the whole list is in
+    // the layout it knows, every object could be read and none is it, and
+    // nothing otherwise: one line it does not expect makes the list unread.
     // The key comes in through the environment, never an argument: other
     // users can read a process's arguments.
     let find = r#"awk 'BEGIN { k = ENVIRON["__k"] }
-{ t = $0; gsub(/[ \t\r]/, "", t); if (length(all) < 8) all = all t }
-/^\t\{/ { objs++; id = ""; key = ""; have = 0 }
+/^(\[|\[\]|null)$/ { open = 1 }
+!/^(\[|\]|\[\]|null|\t\{|\t\},?|\t\t.*|)$/ { bad = 1 }
+/^\t\{$/ { objs++; id = ""; key = ""; have = 0 }
 /^\t\t"id": "?[0-9]+"?,?$/ { id = $0; gsub(/[^0-9]/, "", id) }
 /^\t\t"key": "/ { key = $0; sub(/^\t\t"key": "/, "", key); sub(/",?$/, "", key); have = 1 }
-/^\t\}/ {
+/^\t\},?$/ {
   if (have) {
     parsed++
     if (found == "" && (key == k || (key ~ /-\*\*\*$/ && index(k, substr(key, 1, length(key) - 3)) == 1))) found = (id == "" ? "?" : id)
   }
 }
 END {
+  if (bad || !open || objs != parsed) exit
   if (found != "") print "id:" found
-  else if (objs > 0 ? objs == parsed : (all == "[]" || all == "null")) print "absent"
+  else print "absent"
 }'"#;
     format!(
         "\n# rollback (before files): headscale pre-auth key {name}\n\
@@ -1547,8 +1550,15 @@ mod tests {
             std::fs::write(&key_file, format!("{k}\n")).unwrap();
             std::fs::write(dir.join("state/preauth-ci.spec"), "--expiration '1h'\n").unwrap();
         }
-        let script = expire_key("ci").replace("/var/lib/headscale", &format!("{d}/state"));
-        // Only the stubs and the base tools: a real headscale must not answer.
+        let mut script = expire_key("ci").replace("/var/lib/headscale", &format!("{d}/state"));
+        if stub.is_none() {
+            // "Not installed", also on a machine that has a real headscale
+            // next to the base tools.
+            script = format!(
+                "command() {{ if [ \"${{2:-}}\" = headscale ]; then return 1; fi; builtin command \"$@\"; }}\n{script}"
+            );
+        }
+        // Only the stubs and the base tools.
         let out = std::process::Command::new("bash")
             .args([
                 "-c",
@@ -1666,6 +1676,18 @@ mod tests {
                 "[\n\t{\n\t\t\"id\": 42,\n\t\t\"prefix\": \"abc123\"\n\t}\n]".to_string(),
             ),
             ("new-noid", list.replace("\"id\": 42", "\"ID\": 42")),
+            // One object in the known layout, the matching one in another:
+            // the list as a whole is unread, whatever the first says.
+            (
+                "new-mixed",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t},\n{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n]".to_string(),
+            ),
+            (
+                "new-mixed-tab",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t},\n\t{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n]".to_string(),
+            ),
+            ("new-open", "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n".to_string()),
+            ("new-trailer", format!("{list}\nwarning: something")),
         ] {
             let (ok, out, calls, kept) =
                 run_expire(tag, Some(&modern(&list, "exit 0")), Some(key)).unwrap();
