@@ -1,6 +1,6 @@
 # A plan before apply acts (#52)
 
-Status: **proposal, for owner review.** No code yet. Follows
+Status: **accepted by the owner on 2026-12-03.** No code yet. Follows
 [`section-removal.md`](section-removal.md) (#39) and
 [`item-removal.md`](item-removal.md) (#51).
 
@@ -173,9 +173,11 @@ One row per module in the selection, plus every left module and left item:
 2. **`apply` at a terminal.** The probe pass, the single question replacing
    the removal question, `--yes`, plan-versus-result reporting.
 
-## Decisions to take
+## Decisions
 
-| Question | Recommendation |
+Taken by the owner on 2026-12-03, as recommended.
+
+| Question | Decision |
 |---|---|
 | Model | B: `check` prints the plan; `apply` shows it and asks once at a terminal. |
 | Interactive `apply` asks before every change, not only removals | Yes, with `--yes` to skip. CI without a terminal is unchanged. |
