@@ -463,14 +463,17 @@ impl BeszelModule {
     }
 
     /// ufw rules for `port`: one per address, else one on `tailscale0` when
-    /// `[tailscale]` is enabled. Pairs of (`ufw show added` needle, spec).
-    fn scoped_rules(&self, port: u16, from: &[String]) -> Vec<(String, String)> {
+    /// `[tailscale]` is enabled. Each is its item's key (`hub:<port>/<from>`,
+    /// #51: port and source are the rule, so changing either leaves the old
+    /// rule as an item the config dropped), the `ufw show added` needle and
+    /// the spec.
+    fn scoped_rules(&self, port: u16, from: &[String]) -> Vec<(String, String, String)> {
         if from.is_empty() {
             if !self.tailscale {
                 return Vec::new();
             }
             let spec = format!("allow in on tailscale0 to any port {port} proto tcp");
-            return vec![(spec.clone(), spec)];
+            return vec![(format!("hub:{port}/tailscale0"), spec.clone(), spec)];
         }
         from.iter()
             .map(|from| {
@@ -482,7 +485,11 @@ impl BeszelModule {
                 };
                 let conv = rule_converge("allow", &rule);
                 let spec = conv.strip_prefix("ufw ").unwrap_or(&conv).to_string();
-                (rule_needle("allow", &rule), spec)
+                (
+                    format!("hub:{port}/{from}"),
+                    rule_needle("allow", &rule),
+                    spec,
+                )
             })
             .collect()
     }
@@ -490,6 +497,14 @@ impl BeszelModule {
     /// Every ufw rule this module owns: the agent port (remote hub, inbound
     /// mode) and the hub port (non-loopback `hub_listen`).
     pub fn firewall_rules(&self) -> Vec<(String, String)> {
+        self.rules()
+            .into_iter()
+            .map(|(_, needle, spec)| (needle, spec))
+            .collect()
+    }
+
+    /// [`BeszelModule::firewall_rules`] with each rule's item key first.
+    fn rules(&self) -> Vec<(String, String, String)> {
         let c = &self.cfg;
         let mut v = Vec::new();
         if c.agent && !c.hub && !c.outbound() {
@@ -505,11 +520,26 @@ impl BeszelModule {
         v
     }
 
-    fn firewall_commands(&self) -> Vec<ManagedCommand> {
-        self.firewall_rules()
+    /// One item per ufw rule (#51): the command that adds it and the
+    /// rollback that deletes it, so a rule for an address or port the
+    /// config dropped can be removed from the host's record.
+    fn firewall_items(&self) -> Vec<(String, Declaration)> {
+        self.rules()
             .into_iter()
-            .map(|(needle, spec)| {
-                ManagedCommand::new(
+            .map(|(key, needle, spec)| {
+                let n = shell_escape(&needle);
+                let part = Declaration::new("beszel")
+                    .owns(format!("ufw:{needle}"))
+                    .rollback_script(format!(
+                        "\n# rollback (module-authored): beszel firewall rule\n\
+                         if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -wF {n} >/dev/null; then\n\
+                         \x20 ufw delete {spec} >/dev/null\n\
+                         \x20 printf 'CHANGED: beszel removed firewall rule %s\\n' {n}\n\
+                         else\n\
+                         \x20 printf 'OK: beszel firewall rule %s is not there\\n' {n}\n\
+                         fi\n"
+                    ))
+                    .command(ManagedCommand::new(
                     format!("firewall {needle} (beszel)"),
                     format!(
                         "ufw status 2>/dev/null | grep -F 'Status: active' >/dev/null \
@@ -523,7 +553,8 @@ impl BeszelModule {
                          fi\n\
                          ufw {spec} >/dev/null"
                     ),
-                )
+                ));
+                (key, part)
             })
             .collect()
     }
@@ -565,7 +596,8 @@ impl BeszelModule {
 
     /// Undo what files cannot, per service: stop/disable it (unless a
     /// pre-anvil unit was restored), and remove the binary and user only
-    /// when anvil created them. Then delete this module's ufw rules.
+    /// when anvil created them. Its ufw rules are items, each with a rollback
+    /// of its own.
     fn rollback_script(&self) -> String {
         let mut r = String::from("\n# rollback (module-authored): beszel\n");
         for s in self.services() {
@@ -613,15 +645,6 @@ impl BeszelModule {
                  fi\n"
             ));
         }
-        for (needle, spec) in self.firewall_rules() {
-            let n = shell_escape(&needle);
-            r.push_str(&format!(
-                "if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -wF {n} >/dev/null; then\n\
-                 \x20 ufw delete {spec} >/dev/null\n\
-                 \x20 printf 'CHANGED: beszel removed firewall rule %s\\n' {n}\n\
-                 fi\n"
-            ));
-        }
         r
     }
 }
@@ -634,6 +657,7 @@ impl Module for BeszelModule {
     fn declaration(&self) -> Declaration {
         let svcs = self.services();
         let mut decl = Declaration::new("beszel")
+            .itemized()
             .secret(&self.cfg.token)
             .secret(&self.cfg.admin_password);
         for s in &svcs {
@@ -650,10 +674,10 @@ impl Module for BeszelModule {
         if self.cfg.agent && self.cfg.smart {
             decl = decl.command(Self::smartctl_command());
         }
-        // Before the service checks and the guard: a refused firewall rule
-        // aborts the run before any service can start.
-        for c in self.firewall_commands() {
-            decl = decl.command(c);
+        // Commands run before any file and the guard: a refused firewall
+        // rule aborts the run before any service can start.
+        for (key, part) in self.firewall_items() {
+            decl = decl.item(key, part);
         }
         for s in &svcs {
             decl = decl.command(self.service_active(s));
@@ -1085,6 +1109,72 @@ mod tests {
         let apply = m.declaration().render_apply();
         assert!(!apply.contains("ufw allow 45876"), "never world-open");
         assert!(!apply.contains("tailscale0"), "explicit addresses win");
+    }
+
+    #[test]
+    fn each_firewall_rule_is_an_item_keyed_by_port_and_source() {
+        // #51: an address or port the config drops leaves the old rule's
+        // record, and that rule alone can be deleted from it.
+        let m = module(true, |c| {
+            c.hub_addresses = vec!["10.0.0.5/24".into(), "192.0.2.7".into()];
+        });
+        let d = m.declaration();
+        assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["hub:45876/10.0.0.5/24", "hub:45876/192.0.2.7"]);
+        assert_eq!(
+            d.items()[0].part.owns,
+            ["ufw:allow from 10.0.0.0/24 to any port 45876 proto tcp"]
+        );
+        let alone = d.render_item_rollback(keys[1]).unwrap();
+        assert!(
+            alone.contains("ufw delete allow from '192.0.2.7' to any port '45876' proto 'tcp'")
+                && alone.contains("grep -wF 'allow from 192.0.2.7 to any port 45876 proto tcp'")
+                && alone.contains("OK: beszel firewall rule %s is not there"),
+            "{alone}"
+        );
+        assert!(
+            !alone.contains("10.0.0.5")
+                && !alone.contains("userdel")
+                && !alone.contains("systemctl"),
+            "{alone}"
+        );
+        // The module's own rollback deletes no rule; the whole one deletes
+        // every rule, before it stops the service.
+        assert!(!d.render_shared_rollback().contains("ufw delete"));
+        let whole = d.render_rollback();
+        assert_eq!(whole.matches("ufw delete").count(), 2, "{whole}");
+        assert!(whole.rfind("ufw delete").unwrap() < whole.find("systemctl stop").unwrap());
+        // A changed port is another rule, so another item.
+        let moved = module(true, |c| {
+            c.hub_addresses = vec!["192.0.2.7".into()];
+            c.listen_port = 45900;
+        })
+        .declaration();
+        assert_eq!(moved.items()[0].key, "hub:45900/192.0.2.7");
+        // The tailnet fallback and the hub's own port are items as well.
+        assert_eq!(
+            module(true, |_| {}).declaration().items()[0].key,
+            "hub:45876/tailscale0"
+        );
+        let hub = module(true, |c| {
+            hub_only(c);
+            c.hub_listen = "0.0.0.0:8090".into();
+            c.hub_allow_from = vec!["10.0.0.9".into()];
+        })
+        .declaration();
+        assert_eq!(hub.items()[0].key, "hub:8090/10.0.0.9");
+        // No rule: still itemized, so the last dropped rule is reported.
+        let none = module(false, |_| {}).declaration();
+        assert!(none.itemized && none.items().is_empty());
+        // The apply still refuses an unfirewalled port before any file.
+        let apply = d.render_apply();
+        assert!(
+            apply
+                .find("refusing to start a service on an unfirewalled port")
+                .unwrap()
+                < apply.find("# file: ").unwrap()
+        );
     }
 
     #[test]

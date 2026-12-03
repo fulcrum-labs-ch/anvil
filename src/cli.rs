@@ -1703,6 +1703,7 @@ fn item_kept(key: &str) -> &'static str {
         "compose" => "its named volumes and images",
         "quadlet" => "its volumes and image",
         "runner" | "slot" => "its work volume",
+        "hub" => "everything else, only that ufw rule is deleted",
         _ => "its data",
     }
 }
@@ -4432,6 +4433,10 @@ mod tests {
         assert_eq!(super::item_kept("runner:a"), super::item_kept("slot:a-1"));
         assert_eq!(super::item_kept("runner:a"), "its work volume");
         assert_eq!(super::item_kept("other:a"), "its data");
+        assert_eq!(
+            super::item_kept("hub:45876/10.0.0.5"),
+            "everything else, only that ufw rule is deleted"
+        );
         assert_eq!(super::item_kept("nokey"), "its data");
         assert_eq!(
             super::item_still("hub:10.0.0.1"),

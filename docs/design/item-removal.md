@@ -382,6 +382,19 @@ Step 3 as built, containers:
   projects' own commands (items follow the shared part); it reads only the
   compose files already on the host, so the result is the same.
 
+Step 3 as built, beszel:
+
+- One item per ufw rule the module adds, keyed `hub:<port>/<source>`
+  (`hub:45876/10.0.0.5`, `hub:45876/tailscale0`), not `hub:<address>`: port
+  and source together are the rule, so moving the port leaves the old rule
+  as a dropped item instead of an open port nobody records.
+- Each item claims its rule (`ufw:<rule>`) for the disjointness gate. The
+  check against another module that declares the same rule comes with the
+  firewall items; until then a rule deleted here that `[firewall]` also
+  allows is added back by the firewall module in the same apply.
+- In a rollback of the whole module the rules are now deleted before the
+  services stop, not after.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.
