@@ -1093,9 +1093,13 @@ fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
     assert!(!fs::read_to_string(format!("{applied}/rollback.sh"))
         .unwrap()
         .contains("CHANGED: a"));
-    assert!(fs::read_to_string(format!("{applied}/meta"))
+    // The stored script commits the layout; meta carries no marker for it.
+    assert!(fs::read_to_string(format!("{applied}/rollback.sh"))
         .unwrap()
-        .contains("\nitems=1\n"));
+        .contains("\n# anvil-items: 1\n"));
+    assert!(!fs::read_to_string(format!("{applied}/meta"))
+        .unwrap()
+        .contains("items=1"));
 
     // An item the config dropped keeps its record; so does the last one.
     rec(&Declaration::new("demo")
@@ -1138,11 +1142,23 @@ fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
     // treated as holding items by delete and forget.
     let dir = format!("{applied}/items");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it anyway: the subcase needs an unprivileged run.
+    if fs::read_dir(&dir).is_err() {
+        let (ok, out) = registry_run(&state, &render_list());
+        assert!(!completed(ok, &out), "{out}");
+        let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
+        assert!(completed(ok, &out) && out.contains(ITEMS_KEPT), "{out}");
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // A committed items path that is a symlink fails the listing.
+    let moved = format!("{}/elsewhere", scratch("items-link"));
+    fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
     let (ok, out) = registry_run(&state, &render_list());
     assert!(!completed(ok, &out), "{out}");
-    let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
-    assert!(completed(ok, &out) && out.contains(ITEMS_KEPT), "{out}");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&moved, &dir).unwrap();
 
     // A first conversion interrupted after meta, before the script with
     // its header: the old script stays in charge and the items are staged.
@@ -1160,6 +1176,44 @@ fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
     meta.push_str("items=1\n");
     fs::write(format!("{e2}/meta"), meta).unwrap();
     let (ok, out) = registry_run(&state2, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).is_empty(), "{out}");
+    // ... and a record that does not write items discards that staging, so
+    // nothing keeps the entry from being deleted.
+    let (ok, _) = registry_run(&state2, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(ok);
+    assert!(!Path::new(&format!("{e2}/items")).exists());
+
+    // A new entry interrupted before its script: meta holds no commit, so
+    // its items stay staged.
+    let state3 = format!("{}/state", scratch("items-new"));
+    let (ok, _) = registry_run(
+        &state3,
+        &render_record(&[&Entry::new(&both, "app")], Path::new("h.toml")),
+    );
+    assert!(ok);
+    fs::remove_file(format!("{state3}/applied/demo/rollback.sh")).unwrap();
+    let (ok, out) = registry_run(&state3, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).is_empty(), "{out}");
+
+    // An entry without a stored script commits through meta; until the old
+    // script is gone, that script is still in charge.
+    let mut marked = both.clone();
+    marked.rollback_not_stored = true;
+    let state4 = format!("{}/state", scratch("items-meta"));
+    let (ok, _) = registry_run(&state4, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(ok);
+    let full = fs::read_to_string(format!("{state4}/applied/demo/rollback.sh")).unwrap();
+    let (ok, _) = registry_run(
+        &state4,
+        &render_record(&[&Entry::new(&marked, "app")], Path::new("h.toml")),
+    );
+    assert!(ok);
+    let (ok, out) = registry_run(&state4, &render_list());
+    assert_eq!(parse_items(&out).len(), 2, "{out}");
+    assert!(completed(ok, &out));
+    // Put the old script back, as an interruption before its removal leaves it.
+    fs::write(format!("{state4}/applied/demo/rollback.sh"), full).unwrap();
+    let (ok, out) = registry_run(&state4, &render_list());
     assert!(completed(ok, &out) && parse_items(&out).is_empty(), "{out}");
 }
 

@@ -23,13 +23,15 @@ pub const ITEMS_HEADER: &str = "# anvil-items: 1";
 
 /// Shell helpers for an entry `$1`. `__committed`: its items count, because
 /// the layout was committed: by the stored script's [`ITEMS_HEADER`], or by
-/// `items=1` in `meta` for an entry without a script. `__has_items`: it has
-/// an `items` directory that is not empty, or that cannot be read.
+/// `items=1` in `meta` for an entry without a script. `__has_items`: its
+/// layout is committed and its `items` directory is not empty, or cannot be
+/// read. Uncommitted (staged) items were never applied and hold nothing.
 const COMMITTED: &str = "__committed() {\n\
   if [ -f \"$1/rollback.sh\" ] && [ ! -L \"$1/rollback.sh\" ]; then grep -qxF '# anvil-items: 1' \"$1/rollback.sh\"\n\
   else grep -qsxF 'items=1' \"$1/meta\"; fi\n\
 }\n\
 __has_items() {\n\
+  __committed \"$1\" || return 1\n\
   [ -e \"$1/items\" ] || [ -L \"$1/items\" ] || return 1\n\
   [ -r \"$1/items\" ] && [ -x \"$1/items\" ] || return 0\n\
   __l=$(ls -A -- \"$1/items\") || return 0\n\
@@ -223,7 +225,8 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
             s.push_str(
                 "if __committed \"$__e\" && __has_items \"$__e\"; then\n\
                  \x20 echo \"anvil: $__e holds item records this anvil does not write; refusing\" >&2; exit 1\n\
-                 fi\n",
+                 fi\n\
+                 __committed \"$__e\" || rm -rf -- \"$__e/items\"\n",
             );
             s.push_str(&script_of("__e", &e.script));
             s.push_str(&meta_of("__e", &e.rollback, "", &class));
@@ -245,16 +248,16 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
                 s.push_str(&meta_of("__i", &i.rollback, "", &class));
             }
         }
-        // The commit is the last rename: the script with its header, or, for
-        // an entry without one, `meta`. Until then the old script, which
-        // covers the items, stays in charge.
-        let meta = meta_of("__e", &e.rollback, "items=1\\n", &class);
+        // The commit is the last change: the rename of the script with its
+        // header, or, for an entry without one, the removal of the old script
+        // once `meta` says `items=1`. Until then the old script, which covers
+        // the items, stays in charge; a new entry has no commit before it.
         if e.script.is_some() {
-            s.push_str(&meta);
+            s.push_str(&meta_of("__e", &e.rollback, "", &class));
             s.push_str(&script_of("__e", &e.script));
         } else {
+            s.push_str(&meta_of("__e", &e.rollback, "items=1\\n", &class));
             s.push_str(&script_of("__e", &e.script));
-            s.push_str(&meta);
         }
     }
     s.push_str(&format!("printf '%s\\n' {}\n", shell_escape(DONE)));
@@ -473,8 +476,9 @@ pub fn render_list() -> String {
          \x20 __en=$__n\n\
          \x20 printf 'entry %s %s %s %s\\n' \"$__n\" \"$__m\" \"$__r\" \"$__h\"\n\
          \x20 # Items count only once their layout was committed (#51).\n\
-         \x20 if [ ! -L \"$__e\" ] && __committed \"$__e\" && [ -d \"$__e/items\" ] && [ ! -L \"$__e/items\" ]; then\n\
-         \x20\x20 {{ [ -r \"$__e/items\" ] && [ -x \"$__e/items\" ] && ls -A -- \"$__e/items\" > /dev/null; }} \\\n\
+         \x20 if [ ! -L \"$__e\" ] && __committed \"$__e\" && {{ [ -e \"$__e/items\" ] || [ -L \"$__e/items\" ]; }}; then\n\
+         \x20\x20 {{ [ -d \"$__e/items\" ] && [ ! -L \"$__e/items\" ] && [ -r \"$__e/items\" ] && [ -x \"$__e/items\" ] \\\n\
+         \x20\x20\x20 && ls -A -- \"$__e/items\" > /dev/null; }} \\\n\
          \x20\x20\x20 || {{ echo \"anvil: cannot read $__e/items\" >&2; exit 1; }}\n\
          \x20\x20 for __i in \"$__e/items\"/* \"$__e/items\"/.[!.]* \"$__e/items\"/..?*; do\n\
          \x20\x20\x20 [ -d \"$__i\" ] || [ -L \"$__i\" ] || continue\n\
@@ -504,6 +508,8 @@ pub struct Listed {
     /// The entry's hash (of `rollback.sh`, or `meta` without one), so a
     /// later step can act on exactly the entry listed; `None` if unreadable.
     pub hash: Option<String>,
+    /// The listing named items under this entry (#51).
+    pub has_items: bool,
 }
 
 /// The entries in [`render_list`]'s output. A malformed `entry` line becomes
@@ -511,6 +517,7 @@ pub struct Listed {
 /// dropped; other lines are ignored. Whether the step completed is
 /// [`completed`]'s question.
 pub fn parse_list(stdout: &str) -> Vec<Listed> {
+    let items = parse_items(stdout);
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
     let decode = |f: &str| {
@@ -529,7 +536,9 @@ pub fn parse_list(stdout: &str) -> Vec<Listed> {
             let Some(id) = decode(name) else {
                 return Listed::default();
             };
-            listed(id, meta, script, hash)
+            let mut e = listed(id, meta, script, hash);
+            e.has_items = items.iter().any(|(m, _)| *m == e.id);
+            e
         })
         .collect()
 }
@@ -659,7 +668,19 @@ mod tests {
         let script = rec.rfind("mv -f \"$__t\" \"$__e/rollback.sh\"").unwrap();
         // The script carrying the header is renamed last: the commit.
         assert!(item < meta && meta < script, "{rec}");
-        assert!(rec.contains("items=1\\n'") && shared.contains(&format!("\n{ITEMS_HEADER}\n")));
+        // A stored script commits by its header; meta says nothing for it.
+        assert!(!rec.contains("items=1\\n'") && shared.contains(&format!("\n{ITEMS_HEADER}\n")));
+        // An entry without a stored script commits through meta, which is
+        // written before the old script is removed.
+        let mut marked = d.clone();
+        marked.rollback_not_stored = true;
+        let rec = render_record(
+            &[&Entry::new(&marked, "access")],
+            std::path::Path::new("c.toml"),
+        );
+        let meta = rec.rfind("items=1\\n'").unwrap();
+        let rm = rec.rfind("rm -f \"$__e/rollback.sh\"").unwrap();
+        assert!(meta < rm, "{rec}");
         // Without items nothing changes.
         let plain = Entry::new(&Declaration::new("users").rollback_script(":\n"), "access");
         assert!(!plain.itemized && plain.items.is_empty());
@@ -829,6 +850,7 @@ mod tests {
                     config: Some("h.toml".into()),
                     has_script: true,
                     hash: Some("c".repeat(64)),
+                    has_items: false,
                 },
                 Listed {
                     id: "bad\nid".into(),
