@@ -327,8 +327,10 @@ impl Declaration {
     }
 
     /// The module as one declaration: the shared part, then each item in
-    /// order. Probe and apply render it in that order; rollback reverses
-    /// it, so items are undone (last first) before the shared part.
+    /// order. Probe and apply render it in that order. Rollback keeps its
+    /// phases (first hooks, files, command files, last hooks) and within
+    /// each phase undoes the items, last first, before the shared part: a
+    /// shared first hook still runs before any item's files are restored.
     pub fn whole(&self) -> Declaration {
         let mut w = self.clone();
         w.items.clear();
