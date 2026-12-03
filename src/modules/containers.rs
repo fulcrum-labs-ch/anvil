@@ -28,6 +28,15 @@ use crate::config::Engine;
 /// Parent of every project directory (Fixed Contract for drift/rollback).
 pub const COMPOSE_ROOT: &str = "/etc/anvil/compose";
 
+/// Bash condition, true while a containerd shim runs (what keeps
+/// live-restored containers alive with the Docker daemon down), and also
+/// when that cannot be checked: `/proc` is read directly, no `pgrep`, and an
+/// unreadable `/proc` counts as "may run" (#39: no record goes unverified).
+/// `ANVIL_PROC` relocates `/proc` for tests.
+pub(crate) fn shim_may_run() -> String {
+    r#"( __p="${ANVIL_PROC:-/proc}"; [ -r "$__p/self/comm" ] || exit 0; for __c in "$__p"/[0-9]*/comm; do [ -r "$__c" ] || continue; __n=$(cat "$__c" 2>/dev/null) || continue; case "$__n" in containerd-shim*) exit 0 ;; esac; done; exit 1 )"#.to_string()
+}
+
 pub fn project_dir(name: &str) -> String {
     format!("{COMPOSE_ROOT}/{name}")
 }
@@ -313,6 +322,8 @@ impl Module for ContainersModule {
                  docker ps -aq --filter label=com.docker.compose.project={project} | xargs -r docker rm -f >/dev/null || true\n\
                  \x20\x20 printf 'CHANGED: compose project %s stopped and removed\\n' {project}\n\
                  \x20 else\n\
+                 \x20\x20 # Compose sees none; containers carrying its label still go.\n\
+                 \x20\x20 if command -v docker >/dev/null 2>&1; then docker ps -aq --filter label=com.docker.compose.project={project} 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1 || true; fi\n\
                  \x20\x20 printf 'OK: compose project %s has no containers\\n' {project}\n\
                  \x20 fi\n\
                  \x20 # Postcondition: the stops above are best effort; a project whose\n\
@@ -326,8 +337,7 @@ impl Module for ContainersModule {
                  \x20\x20\x20 printf 'FAILED: compose project %s still has containers\\n' {project}\n\
                  \x20\x20\x20 exit 1\n\
                  \x20\x20 fi\n\
-                 \x20 elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ] \\\n\
-                 \x20\x20 || pgrep -x containerd-shim-runc-v2 >/dev/null 2>&1 || pgrep -x containerd-shim >/dev/null 2>&1; then\n\
+                 \x20 elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ] || {shim}; then\n\
                  \x20\x20 # A daemon without the CLI, or containers kept by live-restore\n\
                  \x20\x20 # with the daemon down, may still run the project.\n\
                  \x20\x20 printf 'FAILED: compose project %s: containers may still run, but no docker CLI to check them\\n' {project}\n\
@@ -335,7 +345,8 @@ impl Module for ContainersModule {
                  \x20 fi\n\
                  \x20 systemctl reset-failed {unit} >/dev/null 2>&1 || true\n\
                  \x20 rmdir {dir} {root} /etc/anvil 2>/dev/null || true\n\
-                 fi\n"
+                 fi\n",
+                shim = shim_may_run(),
             ));
         }
         // Each project's images as its compose file names them now.
@@ -667,12 +678,60 @@ mod tests {
         ));
         // No CLI to ask, but a daemon socket: unverified, so not finished.
         // ...nor a container shim left running by live-restore.
-        assert!(tail.contains(
-            "elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ] \\\n   || pgrep -x containerd-shim-runc-v2 >/dev/null 2>&1 || pgrep -x containerd-shim >/dev/null 2>&1; then"
+        assert!(tail.contains(&format!(
+            "elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ] || {}; then",
+            shim_may_run()
+        )));
+        // Compose seeing nothing still removes containers by their label.
+        assert!(rb.contains(
+            "if command -v docker >/dev/null 2>&1; then docker ps -aq --filter label=com.docker.compose.project='web' 2>/dev/null | xargs -r docker rm -f"
         ));
         assert!(tail.contains(
             "printf 'FAILED: compose project %s: containers may still run, but no docker CLI to check them\\n' 'web'\n   exit 1"
         ));
+    }
+
+    #[test]
+    fn a_running_shim_or_an_unreadable_proc_means_containers_may_run() {
+        let dir = std::env::temp_dir().join(format!("anvil-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proc_with = |name: &str, procs: &[(&str, &str)], with_self: bool| {
+            let p = dir.join(name);
+            for (pid, comm) in procs {
+                std::fs::create_dir_all(p.join(pid)).unwrap();
+                std::fs::write(p.join(pid).join("comm"), format!("{comm}\n")).unwrap();
+            }
+            if with_self {
+                std::fs::create_dir_all(p.join("self")).unwrap();
+                std::fs::write(p.join("self/comm"), "bash\n").unwrap();
+            }
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let may_run = |proc_dir: &std::path::Path| {
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "if {}; then echo yes; else echo no; fi",
+                    shim_may_run()
+                ))
+                .env("ANVIL_PROC", proc_dir)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let shim = proc_with(
+            "shim",
+            &[("1", "systemd"), ("4242", "containerd-shim")],
+            true,
+        );
+        assert_eq!(may_run(&shim), "yes");
+        let none = proc_with("none", &[("1", "systemd"), ("77", "sshd")], true);
+        assert_eq!(may_run(&none), "no");
+        // /proc cannot be read: no proof, so it may run.
+        let blind = proc_with("blind", &[("1", "systemd")], false);
+        assert_eq!(may_run(&blind), "yes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Runs the real guard clause against a stub `docker` printing `json`.
