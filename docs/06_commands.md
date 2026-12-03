@@ -98,11 +98,12 @@ module (#52). Exit `3` on drift (including an app that
 |---|---|
 | `add` | drifted, and not recorded on this host: apply puts it there for the first time |
 | `change` | drifted and recorded (or the registry could not be read) |
-| `ok` | aligned; apply leaves it alone |
-| `unknown` | the probe failed; if an earlier module is `add` or `change`, apply probes it again after that one |
+| `ok` | aligned; apply changes nothing there (it may still refresh the module's registry record) |
+| `unknown` | the probe failed. Apply probes it again when it gets there; if an earlier module is `add` or `change`, the row says so, since that change may fix it. A forecast, not a promise: an earlier failure can still skip it |
 
 Under each row: the probe's reasons, the packages the module installs, and
-for a changing module with managed files, `anvil diff --only <module>`.
+for a changing module with managed files, `anvil diff --only <module>` with
+the same `-c` and `--host`.
 Modules that left the config are listed above the plan, as described below.
 
 ```json

@@ -1033,6 +1033,12 @@ fn check_prints_the_plan_add_versus_change_from_the_registry() {
                     "{want}: {stdout}"
                 );
                 assert!(!stdout.contains("drifted"), "{stdout}");
+                // The diff hint inspects the same config and host.
+                assert!(
+                    stdout.contains("- file contents: anvil diff --only sshd -c ")
+                        && stdout.contains("plan.toml' --host '10.0.0.9'\n"),
+                    "{stdout}"
+                );
             } else {
                 let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
                 let m = &v[0]["modules"][0];

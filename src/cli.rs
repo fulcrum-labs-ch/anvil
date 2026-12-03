@@ -1675,7 +1675,20 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         .collect();
     let plans: Vec<Vec<PlanRow>> = results
         .iter()
-        .map(|h| plan_rows(&h.modules, h.recorded.as_ref(), &installs, &diffable))
+        .map(|h| {
+            let target = format!(
+                " -c {} --host {}",
+                crate::escape::shell_escape(&args.config.to_string_lossy()),
+                crate::escape::shell_escape(&h.host)
+            );
+            plan_rows(
+                &h.modules,
+                h.recorded.as_ref(),
+                &installs,
+                &diffable,
+                &target,
+            )
+        })
         .collect();
 
     if args.output == OutputFormat::Human {
@@ -1746,12 +1759,14 @@ struct PlanRow {
 /// `recorded` is the host's registry (`None` when it could not be read): a
 /// drifted module it does not hold is `add`, one it holds `change`.
 /// `installs` (on every row) and `diffable` (modules with files `diff` can
-/// show, on a changing row) add hints.
+/// show, on a changing row) add hints; `target` (` -c <config> --host
+/// <host>`, escaped) makes the suggested `diff` inspect what was checked.
 fn plan_rows(
     modules: &[(&'static str, ProbeOutcome)],
     recorded: Option<&BTreeSet<String>>,
     installs: &BTreeMap<String, Vec<String>>,
     diffable: &BTreeSet<&str>,
+    target: &str,
 ) -> Vec<PlanRow> {
     let mut changing: Option<&str> = None;
     modules
@@ -1780,7 +1795,7 @@ fn plan_rows(
             if matches!(action, "add" | "change") {
                 changing = Some(id);
                 if diffable.contains(id) {
-                    details.push(format!("file contents: anvil diff --only {id}"));
+                    details.push(format!("file contents: anvil diff --only {id}{target}"));
                 }
             }
             PlanRow {
@@ -3966,10 +3981,16 @@ mod tests {
             ("kernel".to_string(), vec!["kmod".to_string()]),
         ]);
         let diffable = BTreeSet::from(["sshd"]);
-        plan_rows(modules, recorded.as_ref(), &installs, &diffable)
-            .into_iter()
-            .map(|r| (r.module, r.action, r.details))
-            .collect()
+        plan_rows(
+            modules,
+            recorded.as_ref(),
+            &installs,
+            &diffable,
+            " -c c.toml --host h",
+        )
+        .into_iter()
+        .map(|r| (r.module, r.action, r.details))
+        .collect()
     }
 
     #[test]
@@ -3992,7 +4013,7 @@ mod tests {
                     "change",
                     vec![
                         "port 22 -> 2222".into(),
-                        "file contents: anvil diff --only sshd".into()
+                        "file contents: anvil diff --only sshd -c c.toml --host h".into()
                     ]
                 ),
                 (
