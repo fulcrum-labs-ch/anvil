@@ -325,11 +325,20 @@ impl Declaration {
     pub fn whole(&self) -> Declaration {
         let mut w = self.clone();
         w.items.clear();
+        // Each fragment ends its own line, so two never run together.
+        let push = |to: &mut String, fragment: &Option<String>| {
+            if let Some(f) = fragment.as_deref().filter(|f| !f.is_empty()) {
+                to.push_str(f);
+                if !f.ends_with('\n') {
+                    to.push('\n');
+                }
+            }
+        };
         let mut first = String::new();
         let mut last = String::new();
         for i in self.items.iter().rev() {
-            first.push_str(i.part.rollback_first.as_deref().unwrap_or_default());
-            last.push_str(i.part.rollback.as_deref().unwrap_or_default());
+            push(&mut first, &i.part.rollback_first);
+            push(&mut last, &i.part.rollback);
         }
         for i in &self.items {
             w.files.extend(i.part.files.iter().cloned());
@@ -337,12 +346,10 @@ impl Declaration {
             w.command_files.extend(i.part.command_files.iter().cloned());
             w.owns.extend(i.part.owns.iter().cloned());
         }
-        let join = |items: String, shared: &Option<String>| {
-            let all = items + shared.as_deref().unwrap_or_default();
-            (!all.is_empty()).then_some(all)
-        };
-        w.rollback_first = join(first, &self.rollback_first);
-        w.rollback = join(last, &self.rollback);
+        push(&mut first, &self.rollback_first);
+        push(&mut last, &self.rollback);
+        w.rollback_first = (!first.is_empty()).then_some(first);
+        w.rollback = (!last.is_empty()).then_some(last);
         w
     }
 
@@ -381,9 +388,10 @@ impl Declaration {
                 || p.apply_only_reload.is_some()
                 || p.after_apply.is_some()
                 || p.runs_locally
+                || !p.items.is_empty()
             {
                 out.push(format!(
-                    "item {} has a reload, after_apply or runs locally",
+                    "item {} has a reload, after_apply, items of its own or runs locally",
                     i.key
                 ));
             }
@@ -1147,6 +1155,14 @@ mod tests {
             Some("echo a-last\necho shared-last\n")
         );
         assert!(w.items.is_empty());
+        // A fragment without a final newline still ends its own line.
+        let glued = Declaration::new("demo")
+            .rollback_script("true")
+            .item("x:1", Declaration::new("demo").rollback_script("true"))
+            .item("x:2", Declaration::new("demo").rollback_first("false"));
+        let g = glued.whole();
+        assert_eq!(g.rollback.as_deref(), Some("true\ntrue\n"));
+        assert_eq!(g.rollback_first.as_deref(), Some("false\n"));
         // Sets an item adds are the module's at once, for every reader.
         let d = with_items();
         assert_eq!(d.secrets, ["secret-a"]);
@@ -1206,7 +1222,7 @@ mod tests {
         );
         assert_eq!(
             bad.overlaps(),
-            ["item x:1 has a reload, after_apply or runs locally"]
+            ["item x:1 has a reload, after_apply, items of its own or runs locally"]
         );
         // Each one alone is enough.
         let guard = ReloadGuard {
@@ -1220,6 +1236,7 @@ mod tests {
             Declaration::new("demo").guarded_reload(guard),
             Declaration::new("demo").apply_only_reload("true\n"),
             Declaration::new("demo").after_apply("true\n"),
+            Declaration::new("demo").item("nested:1", Declaration::new("demo")),
             local,
         ] {
             assert_eq!(
