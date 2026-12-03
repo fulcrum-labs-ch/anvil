@@ -180,8 +180,11 @@ when its module is in the plan and its key is not among the module's items.
 == host 203.0.113.7 ==
 no longer in the config:
   containers  compose:old-wiki   app     will be removed; keeps volumes wiki-data
-  users       account:bob        access  still on the host: can log in, has sudo;
+  users       account:bob        access  still on the host: has sudo;
                                          to undo: anvil rollback --only users --item account:bob
+  users       keys:bob           access  still on the host: can log in with its keys;
+                                         to undo (restores the earlier file, if any):
+                                         anvil rollback --only users --item keys:bob
 ```
 
 | Command | Left item of an app | Left item of an access or hardening module |
@@ -190,7 +193,7 @@ no longer in the config:
 | `check` | drift (exit 1), like a left app | reported; exit code unchanged (see Decisions to take) |
 | `status`, `diff` | listed | listed |
 | `rollback --only <module>` (module in the plan) | runs the rendered script, which covers the configured items only; left items are named in the output with their `--item` command | same |
-| `rollback --only <module> --item <key>` | runs that item's stored script (or the rendered part when the item is configured) | same; with the module out of the config (below), this is the only way an access item is removed |
+| `rollback --only <module> --item <key>` | runs that item's stored script (or the rendered part when the item is configured) | same: while the module is in the config, this is the only way an access item is removed. Once the whole module left the config, `rollback --only <module>` removes all its recorded items too (below) |
 | left item recorded `meta` only (a runner with a `remove_token`) | reported, not removed: put the runner back in the config, then `rollback --only github_runner --item runner:<n>` renders and runs it | — |
 | JSON / NDJSON | `left_config` rows gain `"item": "<key>"` | same |
 
