@@ -145,6 +145,15 @@ string — `"443"` or a range), `proto`, `from`, `comment`. The effective SSH
 port is always permitted *before* `ufw enable`; that rule is built in, never
 listed.
 
+Deleting a rule from `allow` or `deny` does **not** delete it from ufw: anvil
+never changes access because the config stopped naming it. `apply` and
+`check` list the rule as no longer in the config, with the command that
+deletes it: `anvil rollback --only firewall --item rule:allow:443/tcp` (the
+key is `rule:<allow|deny>:<port>[/<proto>][@<from>]`). That keeps the rule
+when another module on the host still needs it (Caddy's ports, a beszel hub
+address) or when sshd listens on its port. `rollback --only firewall` with
+the section still in the config deletes no rule, as before.
+
 ### `[fail2ban]`
 
 | Field | Default |

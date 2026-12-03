@@ -232,6 +232,13 @@ pub struct Declaration {
 pub struct Item {
     pub key: String,
     pub part: Declaration,
+    /// Its rollback is not part of the module's (#51): rolling the module
+    /// back, while the config names the item, leaves what it owns in
+    /// place. Only the item's own rollback undoes it: by name, or from the
+    /// host's record once the config dropped it or the module left. For a
+    /// firewall rule, which a module rollback must never delete. See
+    /// [`Declaration::detached_item`].
+    pub detached: bool,
 }
 
 impl Declaration {
@@ -322,8 +329,20 @@ impl Declaration {
         self.items.push(Item {
             key: key.into(),
             part,
+            detached: false,
         });
         self
+    }
+
+    /// [`Declaration::item`], with a rollback that only runs on its own:
+    /// see [`Item::detached`]. Such an item holds no file: the engine would
+    /// restore it with the module.
+    pub fn detached_item(self, key: impl Into<String>, part: Declaration) -> Self {
+        let mut decl = self.item(key, part);
+        if let Some(i) = decl.items.last_mut() {
+            i.detached = true;
+        }
+        decl
     }
 
     /// The module's items, in the order they were added.
@@ -348,7 +367,19 @@ impl Declaration {
         w.items.clear();
         // An item's own items, if any, are flattened into it first, so the
         // whole module always covers what an item's rollback covers.
-        let parts: Vec<Declaration> = self.items.iter().map(|i| i.part.whole()).collect();
+        // A detached item's rollback runs only on its own.
+        let parts: Vec<Declaration> = self
+            .items
+            .iter()
+            .map(|i| {
+                let mut p = i.part.whole();
+                if i.detached {
+                    p.rollback = None;
+                    p.rollback_first = None;
+                }
+                p
+            })
+            .collect();
         // Each fragment ends its own line, so two never run together.
         let push = |to: &mut String, fragment: &Option<String>| {
             if let Some(f) = fragment.as_deref().filter(|f| !f.is_empty()) {
@@ -416,6 +447,14 @@ impl Declaration {
             {
                 out.push(format!(
                     "item {} has a reload, after_apply, items of its own or runs locally",
+                    i.key
+                ));
+            }
+        }
+        for i in self.items.iter().filter(|i| i.detached) {
+            if !i.part.files.is_empty() || !i.part.command_files.is_empty() {
+                out.push(format!(
+                    "detached item {} has files, which the module's rollback would restore",
                     i.key
                 ));
             }
@@ -1205,6 +1244,50 @@ mod tests {
         let marked = Declaration::new("demo").file(f("/etc/demo/x")).itemized();
         assert!(marked.itemized && marked.files.len() == 1);
         assert!(with_items().itemized && !Declaration::new("demo").itemized);
+        // A detached item's rollback is its own only: the module's leaves
+        // what it owns in place.
+        let rule = |n: &str| {
+            Declaration::new("demo")
+                .owns(format!("ufw:{n}"))
+                .rollback_first(format!("echo first-{n}\n"))
+                .rollback_script(format!("echo delete-{n}\n"))
+        };
+        let fw = Declaration::new("demo")
+            .rollback_script("echo shared\n")
+            .detached_item("rule:a", rule("a"))
+            .item("x:b", rule("b"));
+        assert!(fw.itemized && fw.items()[0].detached && !fw.items()[1].detached);
+        let whole = fw.render_rollback();
+        assert!(
+            !whole.contains("delete-a") && !whole.contains("first-a"),
+            "{whole}"
+        );
+        assert!(
+            whole.contains("delete-b")
+                && whole.contains("first-b")
+                && whole.contains("echo shared")
+        );
+        let alone = fw.render_item_rollback("rule:a").unwrap();
+        assert!(
+            alone.contains("delete-a") && alone.contains("first-a"),
+            "{alone}"
+        );
+        // What it owns still counts for the module, and it must hold no file.
+        assert_eq!(fw.whole().owns, ["ufw:a", "ufw:b"]);
+        assert!(fw.overlaps().is_empty(), "{:?}", fw.overlaps());
+        let bad = Declaration::new("demo")
+            .detached_item("rule:f", Declaration::new("demo").file(f("/etc/demo/f")))
+            .detached_item(
+                "rule:c",
+                Declaration::new("demo").command_file("/etc/demo/c"),
+            );
+        assert_eq!(
+            bad.overlaps(),
+            [
+                "detached item rule:f has files, which the module's rollback would restore",
+                "detached item rule:c has files, which the module's rollback would restore"
+            ]
+        );
         let d = with_items();
         let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
         assert_eq!(keys, ["project:a", "project:b"]);

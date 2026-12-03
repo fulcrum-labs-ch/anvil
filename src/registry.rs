@@ -52,6 +52,8 @@ pub struct Entry {
     /// is its shared part only.
     pub itemized: bool,
     pub items: Vec<ItemEntry>,
+    /// What the shared part owns that is not a file, kept in `meta`.
+    pub owns: Vec<String>,
 }
 
 /// One item's record under its module's entry (#51).
@@ -60,6 +62,9 @@ pub struct ItemEntry {
     pub key: String,
     pub script: Option<String>,
     pub rollback: String,
+    /// What the item owns that is not a file ([`Declaration::owns`]), kept
+    /// in its `meta` so a rollback on the host can see who else needs it.
+    pub owns: Vec<String>,
 }
 
 impl Entry {
@@ -75,6 +80,7 @@ impl Entry {
                     key: i.key.clone(),
                     script: storable(&part).then(|| stored_rollback(&part)),
                     rollback: fingerprinted(&part),
+                    owns: part.owns.clone(),
                 }
             })
             .collect();
@@ -85,8 +91,25 @@ impl Entry {
             rollback: fingerprinted(decl),
             itemized: decl.itemized,
             items,
+            owns: decl.owns.clone(),
         }
     }
+}
+
+/// Environment variable naming the record directory of the item whose
+/// rollback runs, so the script can leave its own record out when it asks
+/// who else owns something (#51). Unset, a script must assume it cannot tell.
+pub const ITEM_RECORD: &str = "ANVIL_ITEM_RECORD";
+
+/// Bash that sets [`ITEM_RECORD`] for the item `key` of `id`: sent ahead of
+/// an item's rollback rendered from the config, as [`render_run_item`] does
+/// for a stored one.
+pub fn item_record_env(id: &str, key: &str) -> String {
+    format!(
+        "export {ITEM_RECORD}=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"/{}/items/{}\n",
+        shell_escape(id),
+        item_dir(key)
+    )
 }
 
 /// The longest item key: its directory name, twice as long, must fit the
@@ -209,10 +232,17 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
         ),
         None => format!("rm -f \"${var}/rollback.sh\"\n"),
     };
-    let meta_of = |var: &str, rollback: &str, extra: &str, class: &str| {
+    // `owns`: one `owns=<claim>` line each, for a rollback on the host that
+    // must know who else needs what it would delete (a ufw rule).
+    let meta_of = |var: &str, rollback: &str, extra: &str, class: &str, owns: &[String]| {
+        let owned: String = owns
+            .iter()
+            .map(|o| format!("printf 'owns=%s\\n' {} >> \"$__t\"\n", shell_escape(o)))
+            .collect();
         format!(
             "__t=$(mktemp \"${var}/.meta.XXXXXX\")\n\
              printf 'version=%s\\napplied_at=%s\\nclass=%s\\nconfig=%s\\nrollback_sha256=%s\\n{extra}' {version} \"$__at\" {class} {config} \"{sum}\" > \"$__t\"\n\
+             {owned}\
              chmod 0600 \"$__t\"\n\
              mv -f \"$__t\" \"${var}/meta\"\n",
             sum = fingerprint(rollback),
@@ -250,7 +280,7 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
                  __committed \"$__e\" || rm -rf -- \"$__e/items\"\n",
             );
             s.push_str(&script_of("__e", &e.script));
-            s.push_str(&meta_of("__e", &e.rollback, "", &class));
+            s.push_str(&meta_of("__e", &e.rollback, "", &class, &e.owns));
             continue;
         }
         {
@@ -270,7 +300,7 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
                 s.push_str(&refuse("__i"));
                 s.push_str("mkdir -p \"$__i\"\n");
                 s.push_str(&script_of("__i", &i.script));
-                s.push_str(&meta_of("__i", &i.rollback, "", &class));
+                s.push_str(&meta_of("__i", &i.rollback, "", &class, &i.owns));
             }
         }
         // The commit is the last change: the rename of the script with its
@@ -278,14 +308,16 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
         // once `meta` says `items=1`. Until then the old script, which covers
         // the items, stays in charge; a new entry has no commit before it.
         if e.script.is_some() {
-            s.push_str(&meta_of("__e", &e.rollback, "%s", &class).replacen(
-                "> \"$__t\"",
-                "\"$__mk\" > \"$__t\"",
-                1,
-            ));
+            s.push_str(
+                &meta_of("__e", &e.rollback, "%s", &class, &e.owns).replacen(
+                    "> \"$__t\"",
+                    "\"$__mk\" > \"$__t\"",
+                    1,
+                ),
+            );
             s.push_str(&script_of("__e", &e.script));
         } else {
-            s.push_str(&meta_of("__e", &e.rollback, "items=1\\n", &class));
+            s.push_str(&meta_of("__e", &e.rollback, "items=1\\n", &class, &e.owns));
             s.push_str(&script_of("__e", &e.script));
         }
     }
@@ -543,12 +575,19 @@ fn run(id: &str, item: Option<&str>, hash: &str) -> String {
          flock -u 9\n\
          [ \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" = {hash} ] || __refuse 'it changed since it was listed'\n\
          [ -z \"${{ANVIL_STATE_DIR:-}}\" ] || export ANVIL_STATE_DIR\n\
+         {record}\
          set +e\n\
          bash \"$__t\" < /dev/null\n\
          __rc=$?\n\
          [ \"$__rc\" -ne 0 ] || printf '\\n%s\\n' {done}\n\
          exit \"$__rc\"\n",
         name = shell_escape(&name),
+        // An item's script may ask who else owns what it would delete.
+        record = if item.is_some() {
+            format!("export {ITEM_RECORD}=\"$__e\"\n")
+        } else {
+            String::new()
+        },
         plain = plain(item),
         hash = shell_escape(hash),
         done = shell_escape(DONE),
@@ -785,6 +824,47 @@ pub fn rollback_completed(exit_ok: bool, stdout: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn what_a_part_owns_is_kept_in_its_meta_and_an_item_is_told_its_record() {
+        // #51: a ufw rule's rollback asks the host who else owns the rule.
+        let d = Declaration::new("demo")
+            .owns("ufw:allow 80/tcp")
+            .item(
+                "rule:a",
+                Declaration::new("demo")
+                    .owns("ufw:allow from 10.0.0.0/8 to any port 22 proto tcp")
+                    .owns("it's"),
+            )
+            .item("x:b", Declaration::new("demo"));
+        let e = Entry::new(&d, "access");
+        assert_eq!(e.owns, ["ufw:allow 80/tcp"]);
+        assert_eq!(
+            e.items[0].owns,
+            ["ufw:allow from 10.0.0.0/8 to any port 22 proto tcp", "it's"]
+        );
+        assert!(e.items[1].owns.is_empty());
+        let s = render_record(&[&e], std::path::Path::new("h.toml"));
+        for line in [
+            "printf 'owns=%s\\n' 'ufw:allow 80/tcp' >> \"$__t\"\n",
+            "printf 'owns=%s\\n' 'ufw:allow from 10.0.0.0/8 to any port 22 proto tcp' >> \"$__t\"\n",
+            "printf 'owns=%s\\n' 'it'\\''s' >> \"$__t\"\n",
+        ] {
+            assert_eq!(s.matches(line).count(), 1, "{line}\n{s}");
+        }
+        // Written before the rename, into the temp file.
+        let own = s.find("printf 'owns=%s\\n' 'ufw:allow 80/tcp'").unwrap();
+        assert!(own < s[own..].find("mv -f \"$__t\" \"$__e/meta\"").unwrap() + own);
+        // A stored item script is told its record; a module's is not.
+        let run = render_run_item("demo", "rule:a", &"a".repeat(64));
+        assert!(run.contains("export ANVIL_ITEM_RECORD=\"$__e\"\n"), "{run}");
+        assert!(!render_run("demo", &"a".repeat(64)).contains("ANVIL_ITEM_RECORD"));
+        // So is one rendered from the config, by the same path.
+        assert_eq!(
+            item_record_env("de'mo", "rule:a"),
+            "export ANVIL_ITEM_RECORD=\"${ANVIL_STATE_DIR:-/var/lib/anvil}/applied\"/'de'\\''mo'/items/72756c653a61\n"
+        );
+    }
 
     #[test]
     fn an_item_key_too_long_for_a_directory_name_is_refused_by_name() {

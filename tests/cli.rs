@@ -5276,3 +5276,66 @@ fn item_records_are_written_and_cleared_as_the_commands_send_them() {
         shim_log(t)
     );
 }
+
+#[test]
+fn a_firewall_rule_is_only_deleted_by_its_own_rollback() {
+    // #51: rules are detached items. Rolling the module back deletes none,
+    // so their records stay; one rule is undone by name.
+    let cfg = tmpdir().join("items-firewall.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+            [host]
+            address = "10.0.0.9"
+            user = "admin"
+            [sshd]
+            [firewall]
+            [[firewall.allow]]
+            port = "8443"
+            proto = "tcp"
+        "#,
+    )
+    .unwrap();
+    let key = "rule:allow:8443/tcp";
+    let (code, out, _, log) = items_run(
+        "items-fw-module",
+        &cfg,
+        &["rollback", "--only", "firewall"],
+        &[],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        !log.contains("forget-items"),
+        "its rules were not undone: {log}"
+    );
+    // By name: rendered from the config, told its own record, and then
+    // only that record is forgotten.
+    let told = format!(
+        "case \"$__in\" in *'export ANVIL_ITEM_RECORD=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"/'\"'firewall'\"'/items/{}'*) \
+         echo 'CHANGED: x'; echo; echo 'anvil-registry: done' ;; *) echo 'FAILED: not told its record'; exit 1 ;; esac",
+        hex(key)
+    );
+    let (code, out, _, log) = items_run(
+        "items-fw-rule",
+        &cfg,
+        &["rollback", "--only", "firewall", "--item", key],
+        &[("FAKE_ROLLBACK", told.as_str())],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(
+        log,
+        format!("rollback firewall\nforget-items {}\n", hex(key))
+    );
+    // --dry-run shows the rule's rollback, not the path it is sent with.
+    let (_, shown, _, _) = items_run(
+        "items-fw-dry",
+        &cfg,
+        &["rollback", "--only", "firewall", "--item", key, "--dry-run"],
+        &[],
+    );
+    assert!(
+        shown.contains("ufw delete allow '8443'/'tcp'")
+            && !shown.contains("export ANVIL_ITEM_RECORD"),
+        "{shown}"
+    );
+}

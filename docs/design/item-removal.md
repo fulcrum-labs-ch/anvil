@@ -395,6 +395,30 @@ Step 3 as built, beszel:
 - In a rollback of the whole module the rules are now deleted before the
   services stop, not after.
 
+Step 3 as built, firewall:
+
+- `rule:<action>:<port>[/<proto>][@<source>]` per `allow`/`deny` rule, the
+  source as ufw stores it. The item holds only the rule's rollback: its
+  command stays in the shared part, in the order that keeps SSH open.
+- The items are **detached** (`Declaration::detached_item`): their rollback
+  is not part of the module's. `rollback --only firewall` with the section
+  in the config deletes no rule, as before, and keeps the rule records. A
+  rule is deleted by `rollback --only firewall --item <key>`, or with the
+  module once the whole section left the config.
+- Who else needs a rule is asked on the host. Every part's `owns` claims
+  are written to its `meta` (`owns=ufw:<rule>`); a rule's rollback reads the
+  registry and keeps the rule while another record owns it: a module still
+  applied (caddy claims its ports), or another item (a beszel `hub:` rule
+  with the same source and port). The script is told its own record
+  (`ANVIL_ITEM_RECORD`) to leave it out; without that it keeps the rule.
+  beszel's `hub:` items use the same rollback.
+- An allow that covers a port sshd listens on is never deleted, whatever
+  the records say. A port list or service name cannot be compared and is
+  kept too.
+- The control plane does not check owners itself (the design had it
+  there): the host's registry is the only place that knows every record,
+  including those of modules this config no longer has.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.

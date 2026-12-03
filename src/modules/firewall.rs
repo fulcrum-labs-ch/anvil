@@ -272,6 +272,40 @@ fn rule_command(action: &str, rule: &WallRule) -> ManagedCommand {
     )
 }
 
+/// The item of a user rule (#51): its key and the part that owns the rule
+/// and deletes it. The key is the rule as ufw stores it,
+/// `rule:<action>:<port>[/<proto>][@<source>]`, so two spellings of one
+/// source are one item. An allow that covers a port sshd listens on is
+/// never deleted; nor is a rule another anvil record still owns.
+fn rule_item(action: &str, rule: &WallRule) -> (String, Declaration) {
+    let needle = rule_needle(action, rule);
+    let mut key = format!("rule:{action}:{}", rule.port);
+    if let Some(proto) = rule.proto.as_deref() {
+        key.push_str(&format!("/{proto}"));
+    }
+    if let Some(from) = rule.from.as_deref() {
+        key.push_str(&format!("@{}", canonical_from(from)));
+    }
+    // ufw deletes a rule by its spec; the comment is not part of it.
+    let bare = WallRule {
+        comment: None,
+        ..rule.clone()
+    };
+    let converge = rule_converge(action, &bare);
+    let spec = converge.strip_prefix("ufw ").unwrap_or(&converge);
+    // Only a rule that lets TCP in can be what keeps SSH reachable.
+    let lets_ssh_in = action == "allow" && rule.proto.as_deref() != Some("udp");
+    let part = Declaration::new("firewall")
+        .owns(format!("ufw:{needle}"))
+        .rollback_script(super::ufw_rule_rollback(
+            "firewall",
+            &needle,
+            spec,
+            lets_ssh_in.then_some(rule.port.as_str()),
+        ));
+    (key, part)
+}
+
 /// Enable the firewall. Declared **last** so every allow rule (including SSH) is
 /// already in place (R56).
 fn enable_cmd() -> ManagedCommand {
@@ -290,6 +324,7 @@ impl Module for FirewallModule {
     fn declaration(&self) -> Declaration {
         let c = &self.cfg;
         let mut decl = Declaration::new("firewall")
+            .itemized()
             .command(ensure_ufw())
             .command(default_policy("incoming", &c.default_incoming))
             .command(default_policy("outgoing", &c.default_outgoing))
@@ -307,6 +342,20 @@ impl Module for FirewallModule {
         }
         for rule in &c.deny {
             decl = decl.command(rule_command("deny", rule));
+        }
+        // Each user rule is also an item (#51), so one the config drops
+        // stays on record and can be deleted by name. The item holds the
+        // rule's rollback only: its command stays above, in the order that
+        // keeps SSH open, and the module's own rollback still deletes no
+        // rule (the item is detached).
+        let mut seen = std::collections::BTreeSet::new();
+        for (action, rules) in [("allow", &c.allow), ("deny", &c.deny)] {
+            for rule in rules {
+                let (key, part) = rule_item(action, rule);
+                if seen.insert(key.clone()) {
+                    decl = decl.detached_item(key, part);
+                }
+            }
         }
         // Enable is the final command so the box is never firewalled before SSH
         // is permitted.
@@ -342,6 +391,90 @@ mod tests {
             from: from.map(Into::into),
             comment: comment.map(Into::into),
         }
+    }
+
+    #[test]
+    fn each_user_rule_is_a_detached_item() {
+        // #51: a rule the config drops stays on record and can be deleted
+        // by name; the module's own rollback still deletes none.
+        let mut c = base();
+        let rule = |port: &str, proto: Option<&str>, from: Option<&str>| WallRule {
+            port: port.into(),
+            proto: proto.map(str::to_string),
+            from: from.map(str::to_string),
+            comment: Some("o'ps".into()),
+        };
+        c.allow = vec![
+            rule("443", Some("tcp"), None),
+            rule("5432", Some("tcp"), Some("10.0.0.5/24")),
+            rule("53", Some("udp"), None),
+            rule("8000:8100", None, None),
+            // The same rule spelled again is one item.
+            rule("443", Some("tcp"), None),
+        ];
+        c.deny = vec![rule("23", None, None)];
+        let d = FirewallModule::new(c, 22, false, Vec::new()).declaration();
+        assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "rule:allow:443/tcp",
+                "rule:allow:5432/tcp@10.0.0.0/24",
+                "rule:allow:53/udp",
+                "rule:allow:8000:8100",
+                "rule:deny:23"
+            ]
+        );
+        assert!(d.items().iter().all(|i| i.detached));
+        assert_eq!(
+            d.items()[1].part.owns,
+            ["ufw:allow from 10.0.0.0/24 to any port 5432 proto tcp"]
+        );
+        // The commands stay the module's, in the order that keeps SSH open:
+        // an item adds none, and enable is still last.
+        assert!(d
+            .items()
+            .iter()
+            .all(|i| i.part.commands.is_empty() && i.part.files.is_empty()));
+        assert_eq!(d.commands.last().unwrap().converge, "ufw --force enable");
+        assert_eq!(d.render_apply(), d.whole().render_apply());
+        // The module's rollback deletes no rule, with or without its items.
+        let whole = d.render_rollback();
+        assert!(
+            !whole.contains("ufw delete") && whole.contains("rules stay"),
+            "{whole}"
+        );
+        assert_eq!(whole, d.render_shared_rollback());
+        // One rule's own rollback deletes that rule, without its comment,
+        // unless sshd listens on its port.
+        let one = d
+            .render_item_rollback("rule:allow:5432/tcp@10.0.0.0/24")
+            .unwrap();
+        assert!(
+            one.contains(
+                "ufw delete allow from '10.0.0.5/24' to any port '5432' proto 'tcp' >/dev/null"
+            ) && one.contains("__n='allow from 10.0.0.0/24 to any port 5432 proto tcp'")
+                && one.contains("__ufw_ssh '5432'")
+                && !one.contains("o'\\''ps")
+                && !one.contains("443"),
+            "{one}"
+        );
+        // A rule that lets no TCP in cannot be the way in: no SSH check.
+        for key in ["rule:allow:53/udp", "rule:deny:23"] {
+            let r = d.render_item_rollback(key).unwrap();
+            assert!(
+                !r.contains("__ufw_ssh") && r.contains("ufw delete"),
+                "{key}\n{r}"
+            );
+        }
+        assert!(d
+            .render_item_rollback("rule:allow:8000:8100")
+            .unwrap()
+            .contains("__ufw_ssh '8000:8100'"));
+        // No rule: still itemized, so the last dropped rule is reported.
+        let none = FirewallModule::new(base(), 22, false, Vec::new()).declaration();
+        assert!(none.itemized && none.items().is_empty());
     }
 
     #[test]

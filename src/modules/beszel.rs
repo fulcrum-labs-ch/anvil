@@ -527,18 +527,11 @@ impl BeszelModule {
         self.rules()
             .into_iter()
             .map(|(key, needle, spec)| {
-                let n = shell_escape(&needle);
+                // Deleted only while no other anvil record owns the same
+                // rule (a `[[firewall.allow]]` with the same source and port).
                 let part = Declaration::new("beszel")
                     .owns(format!("ufw:{needle}"))
-                    .rollback_script(format!(
-                        "\n# rollback (module-authored): beszel firewall rule\n\
-                         if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -wF {n} >/dev/null; then\n\
-                         \x20 ufw delete {spec} >/dev/null\n\
-                         \x20 printf 'CHANGED: beszel removed firewall rule %s\\n' {n}\n\
-                         else\n\
-                         \x20 printf 'OK: beszel firewall rule %s is not there\\n' {n}\n\
-                         fi\n"
-                    ))
+                    .rollback_script(super::ufw_rule_rollback("beszel", &needle, &spec, None))
                     .command(ManagedCommand::new(
                     format!("firewall {needle} (beszel)"),
                     format!(
@@ -1129,8 +1122,9 @@ mod tests {
         let alone = d.render_item_rollback(keys[1]).unwrap();
         assert!(
             alone.contains("ufw delete allow from '192.0.2.7' to any port '45876' proto 'tcp'")
-                && alone.contains("grep -wF 'allow from 192.0.2.7 to any port 45876 proto tcp'")
-                && alone.contains("OK: beszel firewall rule %s is not there"),
+                && alone.contains("__n='allow from 192.0.2.7 to any port 45876 proto tcp'")
+                && alone.contains("OK: beszel firewall rule %s is not there")
+                && alone.contains("still needs it"),
             "{alone}"
         );
         assert!(
