@@ -394,13 +394,18 @@ Step 3 as built, users:
 - Each item guards its own account; the module's guard still names every
   created account, each once.
 - Shared homes: the module's record step first resolves every key item's
-  `authorized_keys` on the host and refuses the record, before anything
-  changes, when two are one file (`Declaration::record_check`). Compared
+  `authorized_keys` on the host and refuses the record when two are one
+  file (`Declaration::record_check`). A refusal writes none of that record
+  step's entries and keeps `users` from converging; what the same apply did
+  before it (an app it removed, an earlier module) stays done. Compared
   are the accounts the config gives keys and every `keys:` item the host
   still records for an account it no longer does (the record step hands
   the check those keys): that item's stored rollback is still there to
   run. An account that does not exist yet counts with the home `useradd`
   will give it.
+- A home can also change between applies. So a key item's rollback first
+  checks, on the host, that no other account has the same `authorized_keys`
+  now, and refuses before it touches anything if one does.
 
 ## Decisions
 

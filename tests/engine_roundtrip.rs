@@ -1436,6 +1436,8 @@ fn a_failing_record_check_refuses_the_whole_record_step() {
     // the config dropped included, and nothing staged or malformed.
     let items = format!("{state}/applied/demo/items");
     fs::create_dir_all(format!("{items}/not-hex")).unwrap();
+    // An odd number of hex digits is no key (the listing rejects it too).
+    fs::create_dir_all(format!("{items}/{}f", hex("keys:alice"))).unwrap();
     let seen = format!("{state}/seen");
     let report = format!("printf '%s' \"$__recorded\" > '{seen}'");
     let dropped = Entry::new(

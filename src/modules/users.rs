@@ -121,6 +121,7 @@ impl Module for UsersModule {
                         .guard_account(&acct.name)
                         // The file's path is resolved from the account.
                         .owns(format!("keys of {}", acct.name))
+                        .rollback_first(keys_are_its_own(&acct.name))
                         .command(ssh_dir_command(acct))
                         .file(authorized_keys_file(acct, keys)),
                 );
@@ -150,6 +151,34 @@ impl Module for UsersModule {
     }
 }
 
+/// Runs before the key item of `name` is undone: refuses when another
+/// account on the host now has the same `authorized_keys` file. The file's
+/// path is resolved from the account's home when the rollback runs, so a
+/// home changed since the last apply could point it at another account's
+/// keys, which this rollback would then restore over or delete. Nothing is
+/// touched in that case.
+fn keys_are_its_own(name: &str) -> String {
+    let n = shell_escape(name);
+    format!(
+        "\n# rollback (before files): the authorized_keys of {name} must be its own\n\
+         __h=$(getent passwd {n} | cut -d: -f6) || true\n\
+         if [ -n \"$__h\" ]; then\n\
+         \x20 if ! __p=$(readlink -m -- \"$__h/.ssh/authorized_keys\") || [ -z \"$__p\" ]; then\n\
+         \x20\x20 printf 'FAILED: users: cannot resolve the authorized_keys of %s; nothing was removed\\n' {n}\n\
+         \x20\x20 exit 1\n\
+         \x20 fi\n\
+         \x20 while IFS=: read -r __o _ _ _ _ __oh _; do\n\
+         \x20\x20 [ \"$__o\" != {n} ] || continue\n\
+         \x20\x20 [ -n \"$__oh\" ] || continue\n\
+         \x20\x20 if [ \"$(readlink -m -- \"$__oh/.ssh/authorized_keys\" 2>/dev/null)\" = \"$__p\" ]; then\n\
+         \x20\x20\x20 printf 'FAILED: users: %s now shares its authorized_keys (%s) with %s; nothing was removed. Give each account its own home, then run this again\\n' {n} \"$__p\" \"$__o\"\n\
+         \x20\x20\x20 exit 1\n\
+         \x20\x20 fi\n\
+         \x20 done < <(getent passwd)\n\
+         fi\n"
+    )
+}
+
 /// Bash for the record step: fails when two key items would own one
 /// `authorized_keys` file (a shared home). Each key item's rollback restores
 /// or deletes that file, so two items over one file could undo each other;
@@ -172,13 +201,16 @@ fn distinct_key_files(accounts: &[&str]) -> String {
          \x20\x20 b=$(useradd -D 2>/dev/null | sed -n 's/^HOME=//p') || true\n\
          \x20\x20 h=\"${{b:-/home}}/$1\"\n\
          \x20 fi\n\
-         \x20 p=$(readlink -m -- \"$h/.ssh/authorized_keys\")\n\
-         \x20 case \"$__seen\" in\n\
-         \x20 *\"|$p|\"*)\n\
+         \x20 if ! p=$(readlink -m -- \"$h/.ssh/authorized_keys\") || [ -z \"$p\" ]; then\n\
+         \x20\x20 echo \"anvil: users: cannot resolve the authorized_keys of $2\" >&2\n\
+         \x20\x20 exit 1\n\
+         \x20 fi\n\
+         \x20 # One path a line, compared whole.\n\
+         \x20 if printf '%s' \"$__seen\" | grep -qxF -- \"$p\"; then\n\
          \x20\x20 echo \"anvil: users: $2 would share its authorized_keys ($p) with another account's keys; give each account its own home, or first undo the recorded one (anvil rollback --only users --item keys:<name>)\" >&2\n\
-         \x20\x20 exit 1 ;;\n\
-         \x20 esac\n\
-         \x20 __seen=\"$__seen|$p|\"\n\
+         \x20\x20 exit 1\n\
+         \x20 fi\n\
+         \x20 __seen=\"$__seen$p\n\"\n\
          }}\n\
          for __a in {accounts}; do __claim \"$__a\" \"$__a\"; done\n\
          while IFS= read -r __k; do\n\
@@ -470,6 +502,137 @@ mod tests {
             &run(&none, &team, "$'keys:alice\\nkeys:bob\\n'", None).unwrap(),
             "bob (keys still recorded on this host)",
             "/home/team/.ssh/authorized_keys",
+        );
+        // Paths are compared whole: a home whose name holds the separator of
+        // another list does not make two files one.
+        let odd = [
+            ("alice", "/srv/a|/srv/b"),
+            ("bo'b", "/srv/b"),
+            ("carol", "/srv/c"),
+        ];
+        let out = run(&check, &odd, "''", None).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // A path that cannot be resolved is no distinct path: refused.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("readlink");
+            std::fs::write(&p, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = run(&check, &homes, "''", None).unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("anvil: users: cannot resolve the authorized_keys of alice"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_rollback_refuses_a_file_another_account_shares_by_now() {
+        // The key file is found from the account's home when the rollback
+        // runs. A home changed since the last apply could make it another
+        // account's: then nothing is touched.
+        let decl = module(vec![with_keys("al'ice", &["k"])]).declaration();
+        let ak = decl.render_item_rollback("keys:al'ice").unwrap();
+        let guard = ak.find("must be its own").expect("guard");
+        assert!(
+            guard < ak.find("# rollback: <home>/.ssh/authorized_keys").unwrap(),
+            "{ak}"
+        );
+        // In a rollback of the whole module too.
+        assert!(decl.render_rollback().contains("must be its own"));
+
+        let dir = std::env::temp_dir().join(format!("anvil-users-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |passwd: &[(&str, &str)], readlink_fails: bool| {
+            use std::os::unix::fs::PermissionsExt;
+            let stub = |name: &str, body: String| {
+                let p = dir.join(name);
+                std::fs::write(&p, body).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            let lines: String = passwd
+                .iter()
+                .map(|(n, h)| format!("{n}:x:1:1::{h}:/bin/sh\n"))
+                .collect();
+            // `getent passwd` lists every account, `getent passwd NAME` one.
+            stub(
+                "getent",
+                format!(
+                    "#!/bin/sh\nif [ -z \"${{2:-}}\" ]; then cat <<'EOF'\n{lines}EOF\nexit 0; fi\n\
+                     grep \"^$2:\" <<'EOF' || exit 2\n{lines}EOF\n"
+                ),
+            );
+            let _ = std::fs::remove_file(dir.join("readlink"));
+            if readlink_fails {
+                stub("readlink", "#!/bin/sh\nexit 1\n".to_string());
+            }
+            let path = format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!(
+                        "set -euo pipefail\n{}\necho reached",
+                        keys_are_its_own("al'ice")
+                    ),
+                ])
+                .env("PATH", path)
+                .output()
+        };
+        let Ok(out) = run(
+            &[
+                ("root", "/root"),
+                ("al'ice", "/home/alice"),
+                ("bob", "/home/bob"),
+            ],
+            false,
+        ) else {
+            return; // no bash on this machine
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "reached\n");
+        // Another account has the same home now (spelled differently).
+        let out = run(
+            &[
+                ("al'ice", "/home/team"),
+                ("daemon", ""),
+                ("bob", "/home/team/"),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "FAILED: users: al'ice now shares its authorized_keys (/home/team/.ssh/authorized_keys) with bob; nothing was removed. Give each account its own home, then run this again\n"
+        );
+        // The account is gone: there is no file of its to mistake.
+        let out = run(&[("bob", "/home/bob")], false).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "reached\n");
+        // Its path cannot be resolved: nothing is removed.
+        let out = run(&[("al'ice", "/home/alice")], true).unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .starts_with("FAILED: users: cannot resolve the authorized_keys of al'ice"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

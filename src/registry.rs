@@ -254,6 +254,7 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
                  \x20\x20 [ -d \"$__i\" ] || continue\n\
                  \x20\x20 __h=${{__i##*/}}\n\
                  \x20\x20 case \"$__h\" in *[!0-9a-f]*|'') continue ;; esac\n\
+                 \x20\x20 [ $(( ${{#__h}} % 2 )) -eq 0 ] || continue\n\
                  \x20\x20 __recorded=\"$__recorded$(printf '%b' \"$(printf '%s' \"$__h\" | sed 's/../\\\\x&/g')\")\n\"\n\
                  \x20 done\n\
                  fi\n",
