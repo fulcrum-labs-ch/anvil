@@ -733,9 +733,11 @@ impl Declaration {
     /// Render the read-only probe script. It prints `OK:`/`DRIFTED:` marker
     /// lines and never mutates the host.
     pub fn render_probe(&self) -> String {
-        if !self.items.is_empty() {
-            return self.whole().render_probe();
-        }
+        // Always the whole module: a copy of itself when it has no items.
+        self.whole().render_probe_flat()
+    }
+
+    fn render_probe_flat(&self) -> String {
         let mut s = header(&self.module_id);
         // Commands (prerequisites) precede files, matching apply order.
         for c in &self.commands {
@@ -753,9 +755,11 @@ impl Declaration {
     /// [`ReloadGuard`] is present) validates before reloading with auto-revert
     /// on failure.
     pub fn render_apply(&self) -> String {
-        if !self.items.is_empty() {
-            return self.whole().render_apply();
-        }
+        // Always the whole module: a copy of itself when it has no items.
+        self.whole().render_apply_flat()
+    }
+
+    fn render_apply_flat(&self) -> String {
         let mut s = header(&self.module_id);
         s.push_str(&format!(
             "__ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)\n\
@@ -804,9 +808,11 @@ impl Declaration {
     /// [`parse_apply`] can classify the outcome. A module that owns no files has
     /// nothing to roll back.
     pub fn render_rollback(&self) -> String {
-        if !self.items.is_empty() {
-            return self.whole().render_rollback();
-        }
+        // Always the whole module: a copy of itself when it has no items.
+        self.whole().render_rollback_flat()
+    }
+
+    fn render_rollback_flat(&self) -> String {
         let mut s = header(&self.module_id);
         s.push_str(&created_list_fns());
         if self.files.is_empty()
