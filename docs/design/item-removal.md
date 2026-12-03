@@ -395,8 +395,10 @@ Step 3 as built, runners:
 - forgejo_runner, ephemeral: `slot:<i>`. The persistent mode has no items
   (its capacity is a line in `config.yml`) but is marked itemized, so a
   switch to it can take over an entry that holds slots; those slots are
-  then listed as dropped. Its own converge still retires them, and their
-  rollback finds nothing left to do.
+  then listed as dropped. Its own converge still retires them, keeping a
+  copy of each unit to bring the slot back on rollback. Removing a retired
+  slot deletes that copy first, so nothing restores a unit whose volume and
+  user are gone.
 - Rootless sandboxes: a slot's user (account, home, ids, linger, CPU
   weight) belongs to the slot, so a dropped slot takes its user with it.
   What the slots share (engine, helper packages, the user unit, the image

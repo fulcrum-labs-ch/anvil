@@ -477,9 +477,14 @@ impl ForgejoEphemeral<'_> {
              systemctl disable --now {unit} 2>/dev/null || true\n\
              rm -f /etc/systemd/system/multi-user.target.wants/{unit}\n\
              docker rm -fv {ctr} >/dev/null 2>&1 || true\n\
-             ! mountpoint -q {mnt} || umount {mnt}\n",
+             ! mountpoint -q {mnt} || umount {mnt}\n\
+             # A switch to mode = \"persistent\" keeps a copy of the unit to bring\n\
+             # the slot back. This removes the slot: the copy must not restore a\n\
+             # unit whose volume and user are about to go.\n\
+             if __anvil_created {file}; then rm -f {file}{BACKUP_SUFFIX}; fi\n",
             ctr = shell_escape(&container(i)),
             mnt = shell_escape(&mount_dir(i)),
+            file = shell_escape(&unit_path(i)),
         );
         if self.cfg.docker_rootless() {
             s.push_str(&rootless_sandbox::umount(&slot_user(i)));
@@ -1148,6 +1153,16 @@ pub(crate) mod tests {
             "{two}"
         );
         assert!(!two.contains(NETWORK) && !two.contains(MINTER), "{two}");
+        // A retired slot (mode = "persistent" kept a copy of its unit) is
+        // removed for good: the copy goes before the engine could restore it.
+        let copy = two
+            .find("if __anvil_created '/etc/systemd/system/anvil-forgejo-runner-2.service'; then rm -f '/etc/systemd/system/anvil-forgejo-runner-2.service'.anvil.bak; fi\n")
+            .expect("drops the retired copy");
+        assert!(
+            copy < two
+                .find("# rollback: /etc/systemd/system/anvil-forgejo-runner-2.service")
+                .unwrap()
+        );
         // What the slots share stays shared: image, minter, token, network.
         let shared = d.render_shared_rollback();
         assert!(shared.contains("image ls") && shared.contains(MINTER) && shared.contains(NETWORK));
