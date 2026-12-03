@@ -1208,6 +1208,43 @@ mod tests {
             bad.overlaps(),
             ["item x:1 has a reload, after_apply or runs locally"]
         );
+        // Each one alone is enough.
+        let guard = ReloadGuard {
+            describe: "d".into(),
+            validate: "true".into(),
+            reload: "true".into(),
+        };
+        let mut local = Declaration::new("demo");
+        local.runs_locally = true;
+        for part in [
+            Declaration::new("demo").guarded_reload(guard),
+            Declaration::new("demo").apply_only_reload("true\n"),
+            Declaration::new("demo").after_apply("true\n"),
+            local,
+        ] {
+            assert_eq!(
+                Declaration::new("demo").item("x:1", part).overlaps().len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn an_item_that_must_not_be_stored_marks_the_module() {
+        let mut part = Declaration::new("demo");
+        part.rollback_not_stored = true;
+        assert!(
+            Declaration::new("demo")
+                .item("runner:a", part)
+                .rollback_not_stored
+        );
+        // And an unmarked item does not clear a marked module.
+        let mut d = Declaration::new("demo");
+        d.rollback_not_stored = true;
+        assert!(
+            d.item("runner:b", Declaration::new("demo"))
+                .rollback_not_stored
+        );
     }
     use super::*;
 
