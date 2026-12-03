@@ -1,6 +1,7 @@
 # A plan before apply acts (#52)
 
-Status: **accepted by the owner on 2026-12-03.** No code yet. Follows
+Status: **accepted by the owner on 2026-12-03. Step 1 (the plan in `check`)
+is implemented.** Follows
 [`section-removal.md`](section-removal.md) (#39) and
 [`item-removal.md`](item-removal.md) (#51).
 
@@ -172,6 +173,15 @@ One row per module in the selection, plus every left module and left item:
    `action`. No change to `apply`.
 2. **`apply` at a terminal.** The probe pass, the single question replacing
    the removal question, `--yes`, plan-versus-result reporting.
+
+Step 1 as built:
+
+- Modules that left the config keep #39's block above the plan, with its
+  per-module text; the plan rows cover the modules in the selection.
+- Every row lists the packages its module installs, as `check` did before,
+  not only `add` and `change` rows.
+- Reasons are always shown; `check --verbose` is kept as a no-op so scripts
+  that pass it keep working.
 
 ## Decisions
 

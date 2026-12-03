@@ -1003,6 +1003,47 @@ fn check_exits_3_on_drift_and_deprecated_status_exits_0() {
 }
 
 #[test]
+fn check_prints_the_plan_add_versus_change_from_the_registry() {
+    // #52: check says what apply would do. A drifted module not recorded on
+    // the host is `add`, a recorded one `change`; the reason follows.
+    let cfg = one_host_cfg(&tmpdir(), "plan.toml");
+    for (ids, want) in [(&[][..], "add"), (&["sshd"][..], "change")] {
+        let test = format!("plan-{want}");
+        let path = listing_shim(
+            &test,
+            &listing(ids),
+            "echo 'DRIFTED: forced'",
+            REC_OK,
+            REC_OK,
+            "echo 'OK: x'",
+        );
+        for output in ["human", "json"] {
+            let out = Command::new(bin())
+                .env("PATH", &path)
+                .env("FAKE_REGISTRY", "body")
+                .args(["check", "--output", output, "-c"])
+                .arg(&cfg)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(3), "{want}: drift exits 3");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if output == "human" {
+                assert!(
+                    stdout.contains(&format!("  sshd           {want}\n      - forced\n")),
+                    "{want}: {stdout}"
+                );
+                assert!(!stdout.contains("drifted"), "{stdout}");
+            } else {
+                let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                let m = &v[0]["modules"][0];
+                assert_eq!(m["status"], "drifted", "status kept");
+                assert_eq!(m["action"], want);
+            }
+        }
+    }
+}
+
+#[test]
 fn apply_converges_a_drifted_host_and_reports_changed() {
     // End-to-end two-phase apply against a drifted host: the first ssh call
     // (probe) reports drift, the second (converge) reports the change; the
@@ -2513,10 +2554,10 @@ fn check_names_what_the_v2_runner_installs_on_the_host() {
     };
     let human = String::from_utf8(run("human").stdout).unwrap();
     assert!(
-        human.contains("github_runner  aligned\n      installs: Docker (rootless)\n"),
+        human.contains("github_runner  ok\n      - installs Docker (rootless)\n"),
         "{human}"
     );
-    assert_eq!(human.matches("installs:").count(), 1, "{human}");
+    assert_eq!(human.matches("installs ").count(), 1, "{human}");
     let v: serde_json::Value = serde_json::from_slice(&run("json").stdout).unwrap();
     let m = |id: &str| {
         v[0]["modules"]
@@ -2563,7 +2604,7 @@ fn v2_runner_on_a_podman_host_installs_podman_and_sysbox_is_refused() {
         .unwrap();
     let human = String::from_utf8(out.stdout).unwrap();
     assert!(
-        human.contains("github_runner  aligned\n      installs: Podman\n"),
+        human.contains("github_runner  ok\n      - installs Podman\n"),
         "{human}"
     );
     std::fs::write(
