@@ -146,8 +146,9 @@ except coding_agents and tls, see Out of scope):
 - **Never forgotten by the record step.** An item recorded earlier and not
   in this plan keeps its entry. This is the whole answer to "also when the
   apply that dropped it was interrupted": nothing but a verified removal
-  deletes an item entry, so there is no window in which the item is on the
-  host and off the record.
+  deletes a committed item entry, so there is no window in which the item
+  is on the host and off the record. The one exception is a staged entry
+  that was never committed (below), which was never applied.
 - **Deleted** only by the control plane after a removal whose markers show no
   failure, and only while the item's hash is the one listed before the
   question (the KEPT rule of #39, per item).
@@ -260,7 +261,8 @@ and removes them.
   and after the split into items (probe, apply, rollback); an item's rollback
   touches only its own paths.
 - **Registry:** the record step writes every configured item and never
-  deletes an unlisted one; an item entry is deleted only after a clean
+  deletes an unlisted committed one, but does delete staged entries under a
+  script without the header; an item entry is deleted only after a clean
   removal and only for the listed hash; a module entry is not deleted while
   it has items.
 - **CLI:** the left-item list as a pure function of plan and listing; the
