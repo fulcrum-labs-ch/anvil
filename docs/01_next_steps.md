@@ -182,7 +182,9 @@ content:
 $ ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 \
     sudo chmod 600 /etc/fail2ban/jail.d/99-anvil.conf
 $ anvil check -c fresh-vps-cis.toml --only fail2ban
-  fail2ban       drifted
+  fail2ban       change
+      - /etc/fail2ban/jail.d/99-anvil.conf content, mode, or owner differs
+      - file contents: anvil diff --only fail2ban -c fresh-vps-cis.toml --host 203.0.113.10
 $ anvil diff -c fresh-vps-cis.toml --only fail2ban
   /etc/fail2ban/jail.d/99-anvil.conf (fail2ban):
       mode: 600 -> 644

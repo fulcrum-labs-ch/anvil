@@ -89,18 +89,32 @@ you want it gone. `--dry-run` connects nowhere: removals are decided when
 
 ## `check`
 
-Read-only drift probe. Exit `3` on drift (including an app that
+Read-only drift probe that prints the plan: what `apply` would do with each
+module (#52). Exit `3` on drift (including an app that
 [left the config](#modules-that-left-the-config) and is waiting for removal),
 `1` on any probe failure (failure wins when both occur).
 
+| Action | Meaning |
+|---|---|
+| `add` | drifted, and this host holds no record of it: new to the host, or applied by an anvil that kept no records |
+| `change` | drifted and recorded (or the registry could not be read) |
+| `ok` | aligned; apply changes nothing there (it may still refresh the module's registry record) |
+| `unknown` | the probe failed. If an earlier module is `add` or `change`, the row names it, since that change may fix it. A forecast, not a promise: apply probes the module again only if no earlier failure or safety gate skips it |
+
+Under each row: the probe's reasons, the packages the module installs, and
+for a changing module with managed files, `anvil diff --only <module>` with
+the same `-c` and `--host`.
+Modules that left the config are listed above the plan, as described below.
+
 ```json
 [{ "host": "10.0.0.9", "modules": [
-  { "module": "sshd", "status": "drifted", "reasons": ["…"] }
+  { "module": "sshd", "status": "drifted", "action": "change", "reasons": ["…"] }
 ]}]
 ```
 
 `status` vocabulary (stable, for machines): `aligned`, `drifted`, `failed`. A
-`drifted` entry carries `reasons`; a `failed` entry carries `error`. This
+`drifted` entry carries `reasons`; a `failed` entry carries `error`. `action`
+is the plan's word for the same row (`add`, `change`, `ok`, `unknown`). This
 matches `apply`/`rollback` in always emitting `status` — the one field a
 consumer reads for the outcome.
 

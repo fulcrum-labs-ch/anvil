@@ -1,6 +1,6 @@
 //! CLI surface. Command and flag names are a Fixed Contract.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -213,7 +213,8 @@ pub struct CheckArgs {
     /// Config file to read (TOML).
     #[arg(short, long, default_value = DEFAULT_CONFIG)]
     pub config: PathBuf,
-    /// Also print each module's remote output.
+    /// No effect: the plan always shows each module's reasons. Kept so
+    /// scripts that pass it keep working.
     #[arg(short, long)]
     pub verbose: bool,
     /// Output format: human, json, or ndjson (one object per line).
@@ -1507,17 +1508,28 @@ fn read_left(
     config: &Path,
     timeout: Option<Duration>,
 ) -> std::result::Result<Vec<Left>, String> {
+    read_registry(host, plan, config, timeout).map(|(left, _)| left)
+}
+
+/// [`read_left`], plus the ids of every entry the host holds (#52: a module
+/// in the plan that is not recorded is new to the host).
+fn read_registry(
+    host: &HostSpec,
+    plan: &[String],
+    config: &Path,
+    timeout: Option<Duration>,
+) -> std::result::Result<(Vec<Left>, BTreeSet<String>), String> {
     let target = format!(
         " -c {} --host {}",
         crate::escape::shell_escape(&config.to_string_lossy()),
         crate::escape::shell_escape(&host.address)
     );
     match exec_script(host, &registry::render_list(), false, timeout) {
-        Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(left_config(
-            plan,
-            &registry::parse_list(&out.stdout),
-            &target,
-        )),
+        Ok(out) if registry::completed(out.success(), &out.stdout) => {
+            let listed = registry::parse_list(&out.stdout);
+            let recorded = listed.iter().map(|e| e.id.clone()).collect();
+            Ok((left_config(plan, &listed, &target), recorded))
+        }
         Ok(out) if out.success() => Err("the registry listing did not complete".into()),
         Ok(out) => Err(remote_error(&out)),
         Err(e) => Err(e.to_string()),
@@ -1655,27 +1667,41 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         }
     }
 
+    // Modules with files `diff` can show: a changing one points there.
+    let diffable: BTreeSet<&str> = collect_diff_targets(&modules)
+        .iter()
+        .filter(|t| t.desired.is_some())
+        .map(|t| t.module)
+        .collect();
+    let plans: Vec<Vec<PlanRow>> = results
+        .iter()
+        .map(|h| {
+            let target = format!(
+                " -c {} --host {}",
+                crate::escape::shell_escape(&args.config.to_string_lossy()),
+                crate::escape::shell_escape(&h.host)
+            );
+            plan_rows(
+                &h.modules,
+                h.recorded.as_ref(),
+                &installs,
+                &diffable,
+                &target,
+            )
+        })
+        .collect();
+
     if args.output == OutputFormat::Human {
-        for h in &results {
+        for (h, rows) in results.iter().zip(&plans) {
             println!("== host {} ==", h.host);
             if let Some(l) = &h.left {
                 print_left(l);
             }
-            for (id, outcome) in &h.modules {
-                match outcome {
-                    ProbeOutcome::Aligned => println!("  {id:<14} aligned"),
-                    ProbeOutcome::Drifted(reasons) => {
-                        println!("  {id:<14} drifted");
-                        if args.verbose {
-                            for r in reasons {
-                                println!("      - {r}");
-                            }
-                        }
-                    }
-                    ProbeOutcome::Failed(e) => println!("  {id:<14} failed: {e}"),
-                }
-                if let Some(i) = installs.get(*id) {
-                    println!("      installs: {}", i.join(", "));
+            // What apply would do with each module (#52).
+            for row in rows {
+                println!("  {:<14} {}", row.module, row.action);
+                for d in &row.details {
+                    println!("      - {d}");
                 }
             }
             if h.modules.is_empty() {
@@ -1685,11 +1711,13 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
     } else {
         let docs: Vec<serde_json::Value> = results
             .iter()
-            .map(|h| {
+            .zip(&plans)
+            .map(|(h, rows)| {
                 let modules: Vec<serde_json::Value> = h
                     .modules
                     .iter()
-                    .map(|(id, o)| {
+                    .zip(rows)
+                    .map(|((id, o), row)| {
                         let mut v = match o {
                             // Unified schema: `status` is always present so a
                             // consumer needs one accessor (apply/rollback match);
@@ -1705,6 +1733,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
                         if let Some(i) = installs.get(*id) {
                             v["installs"] = json!(i);
                         }
+                        v["action"] = json!(row.action);
                         v
                     })
                     .collect();
@@ -1715,6 +1744,68 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
     }
 
     Ok(check_exit_code(drifted, failures))
+}
+
+/// One module's row of the plan (#52): what `apply` would do with it.
+struct PlanRow {
+    module: String,
+    /// `add`, `change`, `ok` or `unknown`.
+    action: &'static str,
+    /// Lines shown under the row: the probe's reasons, then hints.
+    details: Vec<String>,
+}
+
+/// The plan for the modules in the selection, from their probe outcomes.
+/// `recorded` is the host's registry (`None` when it could not be read): a
+/// drifted module it does not hold is `add`, one it holds `change`.
+/// `installs` (on every row) and `diffable` (modules with files `diff` can
+/// show, on a changing row) add hints; `target` (` -c <config> --host
+/// <host>`, escaped) makes the suggested `diff` inspect what was checked.
+fn plan_rows(
+    modules: &[(&'static str, ProbeOutcome)],
+    recorded: Option<&BTreeSet<String>>,
+    installs: &BTreeMap<String, Vec<String>>,
+    diffable: &BTreeSet<&str>,
+    target: &str,
+) -> Vec<PlanRow> {
+    let mut changing: Option<&str> = None;
+    modules
+        .iter()
+        .map(|(id, outcome)| {
+            let (action, mut details) = match outcome {
+                ProbeOutcome::Aligned => ("ok", Vec::new()),
+                ProbeOutcome::Drifted(reasons) => {
+                    let added = recorded.is_some_and(|r| !r.contains(*id));
+                    let reasons = reasons.iter().map(|r| inert(r, 200)).collect();
+                    (if added { "add" } else { "change" }, reasons)
+                }
+                ProbeOutcome::Failed(e) => {
+                    // Its probe may depend on a module that apply changes first.
+                    let after = changing.map_or(String::new(), |c| {
+                        format!("; apply changes {c} first, which may fix it")
+                    });
+                    (
+                        "unknown",
+                        vec![format!("probe failed: {}{after}", inert(e, 200))],
+                    )
+                }
+            };
+            if let Some(i) = installs.get(*id) {
+                details.push(format!("installs {}", i.join(", ")));
+            }
+            if matches!(action, "add" | "change") {
+                changing = Some(id);
+                if diffable.contains(id) {
+                    details.push(format!("file contents: anvil diff --only {id}{target}"));
+                }
+            }
+            PlanRow {
+                module: id.to_string(),
+                action,
+                details,
+            }
+        })
+        .collect()
 }
 
 /// `check` exit code: a probe failure (1) outranks drift (3), so callers can
@@ -1842,6 +1933,8 @@ struct HostStatus {
     host: String,
     /// Modules recorded on the host that left the plan (#39), when asked.
     left: Option<std::result::Result<Vec<Left>, String>>,
+    /// Ids recorded on the host, when the registry was read.
+    recorded: Option<BTreeSet<String>>,
     modules: Vec<(&'static str, ProbeOutcome)>,
 }
 
@@ -1864,16 +1957,24 @@ fn probe_fleet(
             (m.id(), decl.render_probe(), decl.runs_locally)
         })
         .collect();
-    fanout(hosts, parallel, |host| HostStatus {
-        host: host.address.clone(),
-        left: plan.map(|(p, c)| read_left(host, p, c, timeout.map(Duration::from_secs))),
-        modules: probes
-            .iter()
-            .map(|(id, script, local)| {
-                let run = exec_script(host, script, *local, timeout.map(Duration::from_secs));
-                (*id, ProbeOutcome::from_run(run))
-            })
-            .collect(),
+    fanout(hosts, parallel, |host| {
+        let registry =
+            plan.map(|(p, c)| read_registry(host, p, c, timeout.map(Duration::from_secs)));
+        HostStatus {
+            host: host.address.clone(),
+            recorded: registry
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|(_, ids)| ids.clone()),
+            left: registry.map(|r| r.map(|(left, _)| left)),
+            modules: probes
+                .iter()
+                .map(|(id, script, local)| {
+                    let run = exec_script(host, script, *local, timeout.map(Duration::from_secs));
+                    (*id, ProbeOutcome::from_run(run))
+                })
+                .collect(),
+        }
     })
 }
 
@@ -3868,5 +3969,89 @@ mod tests {
         let s = plan.order.iter().position(|m| m == "sshd").unwrap();
         let f = plan.order.iter().position(|m| m == "firewall").unwrap();
         assert!(s < f);
+    }
+
+    fn rows(
+        modules: &[(&'static str, ProbeOutcome)],
+        recorded: Option<&[&str]>,
+    ) -> Vec<(String, &'static str, Vec<String>)> {
+        let recorded: Option<BTreeSet<String>> =
+            recorded.map(|r| r.iter().map(|s| s.to_string()).collect());
+        let installs = BTreeMap::from([
+            ("docker".to_string(), vec!["docker.io".to_string()]),
+            ("kernel".to_string(), vec!["kmod".to_string()]),
+        ]);
+        let diffable = BTreeSet::from(["sshd"]);
+        plan_rows(
+            modules,
+            recorded.as_ref(),
+            &installs,
+            &diffable,
+            " -c c.toml --host h",
+        )
+        .into_iter()
+        .map(|r| (r.module, r.action, r.details))
+        .collect()
+    }
+
+    #[test]
+    fn plan_rows_say_what_apply_would_do() {
+        use ProbeOutcome::*;
+        let got = rows(
+            &[
+                ("sshd", Drifted(vec!["port 22 -> 2222".into()])),
+                ("docker", Drifted(vec!["not installed".into()])),
+                ("kernel", Aligned),
+                ("vector", Failed("vector: not found".into())),
+            ],
+            Some(&["sshd", "kernel"]),
+        );
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "sshd".into(),
+                    "change",
+                    vec![
+                        "port 22 -> 2222".into(),
+                        "file contents: anvil diff --only sshd -c c.toml --host h".into()
+                    ]
+                ),
+                (
+                    "docker".into(),
+                    "add",
+                    vec!["not installed".into(), "installs docker.io".into()]
+                ),
+                ("kernel".into(), "ok", vec!["installs kmod".into()]),
+                (
+                    "vector".into(),
+                    "unknown",
+                    vec!["probe failed: vector: not found; apply changes docker first, which may fix it".into()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_rows_without_a_registry_or_earlier_change() {
+        use ProbeOutcome::*;
+        // An unreadable registry cannot tell add from change: say change.
+        let got = rows(
+            &[
+                ("vector", Failed("x".into())),
+                ("sshd", Drifted(vec!["a\x1bb".into()])),
+            ],
+            None,
+        );
+        assert_eq!(
+            got[0],
+            ("vector".into(), "unknown", vec!["probe failed: x".into()])
+        );
+        assert_eq!(got[1].1, "change");
+        // Host text is made inert.
+        assert_eq!(got[1].2[0], "a?b");
+        // Not recorded and drifted, no installs, not diffable: add, reasons only.
+        let got = rows(&[("lynis", Drifted(vec!["r".into()]))], Some(&[]));
+        assert_eq!(got, vec![("lynis".into(), "add", vec!["r".into()])]);
     }
 }

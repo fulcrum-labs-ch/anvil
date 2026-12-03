@@ -1,6 +1,7 @@
 # A plan before apply acts (#52)
 
-Status: **accepted by the owner on 2026-12-03.** No code yet. Follows
+Status: **accepted by the owner on 2026-12-03. Step 1 (the plan in `check`)
+is implemented.** Follows
 [`section-removal.md`](section-removal.md) (#39) and
 [`item-removal.md`](item-removal.md) (#51).
 
@@ -78,7 +79,7 @@ One row per module in the selection, plus every left module and left item:
   docker       add       installs the packages check lists today
   forgejo      change    <the probe's DRIFTED: reasons>
   sshd         ok
-  vector       unknown   probe failed: <reason>; probed again after docker
+  vector       unknown   probe failed: <reason>; apply changes docker first, which may fix it
   itsaplan     remove    no longer in the config; keeps volumes postgres-data
   containers   remove    compose:old-wiki; keeps volumes wiki-data
   ssh_crypto   keep      no longer in the config; to undo: anvil rollback --only ssh_crypto
@@ -90,7 +91,7 @@ One row per module in the selection, plus every left module and left item:
 | `add` | in the plan, drifted, not recorded on the host |
 | `change` | in the plan, drifted, recorded; the `DRIFTED:` reasons follow |
 | `ok` | in the plan, aligned |
-| `unknown` | the probe failed. When a module earlier in the order is `add` or `change`, the row says it is probed again after that one |
+| `unknown` | the probe failed. When a module earlier in the order is `add` or `change`, the row names it, since that change may fix it |
 | `remove` | a left app or app item that this apply removes once confirmed (#39, #51) |
 | `pending` | a left app or app item this run will not remove: `--only` is given, or it is recorded `meta` only. The row says why and what removes it (a run without `--only`; the section put back and `rollback --only`). Counts as drift, as #39's pending removals do |
 | `keep` | a left baseline/engine module or access item: reported, never touched by `apply` |
@@ -172,6 +173,15 @@ One row per module in the selection, plus every left module and left item:
    `action`. No change to `apply`.
 2. **`apply` at a terminal.** The probe pass, the single question replacing
    the removal question, `--yes`, plan-versus-result reporting.
+
+Step 1 as built:
+
+- Modules that left the config keep #39's block above the plan, with its
+  per-module text; the plan rows cover the modules in the selection.
+- Every row lists the packages its module installs, as `check` did before,
+  not only `add` and `change` rows.
+- Reasons are always shown; `check --verbose` is kept as a no-op so scripts
+  that pass it keep working.
 
 ## Decisions
 
