@@ -451,7 +451,13 @@ impl CaddyModule {
                 patterns.join("|")
             )
         };
-        let each = format!("for __f in {d}/*.caddy; do [ -f \"$__f\" ] || continue; {kept}");
+        // A file and its backup are one entry, named by the file: a backup
+        // left alone (the removal stopped between the two) is found too.
+        let bak = shell_escape(BACKUP_SUFFIX);
+        let each = format!(
+            "for __f in {d}/*.caddy {d}/*.caddy{bak}; do \
+             [ -f \"$__f\" ] || continue; __f=${{__f%{bak}}}; {kept}"
+        );
         (
             format!("( {each}exit 1; done; exit 0 )"),
             format!(
@@ -459,7 +465,6 @@ impl CaddyModule {
                  {each}rm -f \"$__f\" \"$__f\"{bak}; __anvil_forget \"$__f\"; \
                  printf 'CHANGED: %s removed (its site has no basic auth any more)\\n' \"$__f\"; done\n\
                  rmdir {d} 2>/dev/null || true\n",
-                bak = shell_escape(BACKUP_SUFFIX),
             ),
         )
     }
@@ -533,7 +538,8 @@ impl CaddyModule {
         // Last and --no-block: over the tailnet the restart drops anvil's SSH
         // session, which must not cut off the caddy reload before it.
         format!(
-            "; if {}; then systemctl daemon-reload && systemctl --no-block try-restart tailscaled; fi",
+            "; if {}; then systemctl daemon-reload && systemctl --no-block try-restart tailscaled \
+             || __caddy_fail=1; fi",
             changed_or_rollback(&[TAILSCALED_DROPIN])
         )
     }
@@ -583,9 +589,10 @@ impl CaddyModule {
                 // Once rollback removed our Caddyfile and restored none (#53),
                 // the packaged unit cannot start: stop it, like vector.
                 // The guard runs this in an `if`, where errexit is off and
-                // only the last command counts: a failed (re)start is kept in
-                // `__caddy_fail` and fails the reload at its end, so the guard
-                // reverts and nothing after it runs.
+                // only the last command counts: a failed (re)start, of caddy
+                // or of tailscaled after it, is kept in `__caddy_fail` and
+                // fails the reload at its end, so the guard reverts and
+                // nothing after it runs.
                 + &format!("__caddy_fail=0; if [ -f {CADDYFILE} ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
                      if ! systemctl is-active --quiet caddy || [ \"${{__caddy_restart:-0}}\" = 1 ]; \
                      then systemctl restart caddy || __caddy_fail=1; \
@@ -597,7 +604,8 @@ impl CaddyModule {
                     Self::tailscaled_restart()
                 } else {
                     "; if [ \"${__caddy_ts_gone:-0}\" = 1 ]; then \
-                     systemctl daemon-reload && systemctl --no-block try-restart tailscaled; fi"
+                     systemctl daemon-reload && systemctl --no-block try-restart tailscaled \
+                     || __caddy_fail=1; fi"
                         .to_string()
                 })
                 + "; [ \"$__caddy_fail\" = 0 ]",
@@ -899,7 +907,7 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         // clean-up of a site that had basic auth looks there.
         let apply = decl.render_apply();
         assert!(!apply.contains("install -d -m 0750 -o root -g caddy"));
-        assert!(!apply.contains(".caddy'"), "no auth file is kept");
+        assert!(!apply.contains("case \"$__f\" in"), "no auth file is kept");
         assert!(decl.rollback.is_none());
     }
 
@@ -984,6 +992,35 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         // Run again: nothing to do, and a directory still in use stays.
         let out = run(&remove).unwrap();
         assert!(out.status.success() && out.stdout.is_empty() && dir.exists());
+        // A backup left alone is stale too, and reported once with its file;
+        // the backup of a site that keeps basic auth is not touched.
+        touch("gone.example.com.caddy.anvil.bak");
+        touch("keep.example.com.caddy.anvil.bak");
+        let out = run(&format!(
+            "if {detect}; then echo clean; else echo stale; fi"
+        ))
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "stale\n");
+        let out = run(&remove).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .matches("CHANGED: ")
+                .count(),
+            1
+        );
+        assert!(!exists("gone.example.com.caddy.anvil.bak"));
+        assert!(exists("keep.example.com.caddy.anvil.bak") && exists("keep.example.com.caddy"));
+        touch("both.example.com.caddy");
+        touch("both.example.com.caddy.anvil.bak");
+        let out = run(&remove).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .matches("CHANGED: ")
+                .count(),
+            1,
+            "a file and its backup are one entry"
+        );
+        std::fs::remove_file(file("keep.example.com.caddy.anvil.bak")).unwrap();
         // No site keeps a file: all go, and the emptied directory with them.
         std::fs::remove_file(file("note.txt")).unwrap();
         let (detect, remove) = CaddyModule::stale_auth(d, &[]);
@@ -1224,10 +1261,12 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
     /// Runs the reload as the guard does, as the condition of an `if`
     /// (errexit off), and returns whether it held and the calls it made.
     fn reload_outcome(reload: &str, prelude: &str, active: bool) -> Option<(bool, String)> {
+        // One directory per call: tests in one process run side by side.
+        static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "anvil-caddy-reload-{}-{}",
             std::process::id(),
-            prelude.len() + reload.len() + active as usize
+            CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).ok()?;
         let log = dir.join("log");
@@ -1294,6 +1333,13 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
                 reload_outcome(&reload, &format!("{changed}\n{}", fails("restart")), false)
                     .unwrap();
             assert!(!ok && calls.contains("restart caddy"), "{calls}");
+            // tailscaled's own restart failing fails it as well.
+            let ts = format!("__creates=({TAILSCALED_DROPIN}); __reverts=(); __caddy_ts_gone=1");
+            let (ok, calls) =
+                reload_outcome(&reload, &format!("{ts}\n{}", fails("--no-block")), true).unwrap();
+            assert!(!ok && calls.contains("try-restart tailscaled"), "{calls}");
+            let (ok, calls) = reload_outcome(&reload, &ts, true).unwrap();
+            assert!(ok && calls.contains("try-restart tailscaled"), "{calls}");
             // Nothing to do, or done: the guard holds.
             assert!(
                 reload_outcome(&reload, "__creates=(); __reverts=()", true)
