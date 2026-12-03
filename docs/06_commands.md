@@ -22,14 +22,13 @@ aborts the others; the exit code reflects the aggregate.
 | Code | Meaning |
 |---|---|
 | `0` | Success — nothing failed (and for `check`: nothing drifted) |
-| `1` | Any module/host failed (including a host registry that cannot be read); `validate` found an invalid config; `check` found drift or an app that left the config; `score --threshold` not met |
+| `1` | Any module/host failed (including a host registry that cannot be read); `validate` found an invalid config; `score --threshold` not met |
 | `2` | Command-line usage error (clap) |
+| `3` | `check` found drift and no probe failed |
 
-Note the deliberate asymmetry between the two probe commands: **`check`
-treats drift as actionable** (exit `1`), **`status` treats it as
-informational** (exit `0`; only probe *failures* are non-zero). The same holds
-for [modules that left the config](#modules-that-left-the-config): only
-`check` fails, and only for an app.
+`check` also counts an app that [left the config](#modules-that-left-the-config)
+and is waiting for removal as drift. A failure outranks drift: a `check` run
+with both exits `1`.
 
 ## `validate`
 
@@ -90,8 +89,9 @@ you want it gone. `--dry-run` connects nowhere: removals are decided when
 
 ## `check`
 
-Read-only drift probe. Exit `1` on any drift or probe failure, or when an app
-that [left the config](#modules-that-left-the-config) is waiting for removal.
+Read-only drift probe. Exit `3` on drift (including an app that
+[left the config](#modules-that-left-the-config) and is waiting for removal),
+`1` on any probe failure (failure wins when both occur).
 
 ```json
 [{ "host": "10.0.0.9", "modules": [
@@ -106,8 +106,9 @@ consumer reads for the outcome.
 
 ## `status`
 
-The same probe, presented as an informational summary: exit `0` unless a
-probe *fails* (unreachable host, remote error). Same JSON shape as `check`.
+Deprecated; use `check`. The same probe and JSON as `check`, but exit `0` on
+drift (non-zero only when a probe fails). Prints a deprecation warning to
+stderr and will be removed in a later release.
 
 ## `diff`
 
@@ -149,7 +150,7 @@ Nothing is removed:
 
 | Class | `action` | Exit code |
 |---|---|---|
-| `app` (a service with data) | `remove` | `check` exits `1`; `apply` removes it (see above) |
+| `app` (a service with data) | `remove` | `check` exits `3`; `apply` removes it (see above) |
 | `access`, `hardening`, `engine` | `keep` | unchanged; undo with `rollback --only` |
 | `no-rollback` (`packages`, `lynis`, `hetzner`, plugins), `netcup` (class `access`), `unknown` | `clean-up` | unchanged; clean up, then acknowledge with `rollback --only` |
 | `unreadable` | `clean-up` | unchanged |

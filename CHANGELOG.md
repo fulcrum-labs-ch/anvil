@@ -7,6 +7,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Breaking
 
+- `check` exits `3` on drift (was `1`). Exit `1` now means only that a probe
+  failed (unreachable host, remote error), and it wins when both occur.
+  Scripts that test for any non-zero exit keep working; ones that test
+  `$? -eq 1` for drift must test `3`. `status` is deprecated: it prints a
+  warning and will be removed; use `check` instead (#66).
+
 - `[headscale]`: the default `version` is now 0.29.8 (was 0.23.0). headscale
   migrates its database one minor release at a time, so an existing 0.23
   host must step through each minor in between (latest patch of each, with

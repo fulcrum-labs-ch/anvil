@@ -158,7 +158,7 @@ pub enum Commands {
     Diff(DiffArgs),
     /// Restore modules to pre-hardening state from backups.
     Rollback(RollbackArgs),
-    /// Per-host module summary.
+    /// Deprecated: use `check` (drift exits 3, probe failures exit 1).
     Status(FanoutArgs),
     /// Run a Lynis audit and print the hardening index.
     Score(ScoreArgs),
@@ -1714,8 +1714,17 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         print_machine(args.output, &docs)?;
     }
 
-    // Drift is this command's finding: it participates in the exit code (R100).
-    Ok(if failures == 0 && drifted == 0 { 0 } else { 1 })
+    Ok(check_exit_code(drifted, failures))
+}
+
+/// `check` exit code: a probe failure (1) outranks drift (3), so callers can
+/// tell "host needs converging" from "could not look" (#66).
+fn check_exit_code(drifted: usize, failures: usize) -> i32 {
+    match (failures, drifted) {
+        (0, 0) => 0,
+        (0, _) => 3,
+        _ => 1,
+    }
 }
 
 // --- host fan-out (R19/R53) -------------------------------------------------
@@ -1869,6 +1878,10 @@ fn probe_fleet(
 }
 
 fn cmd_status(args: FanoutArgs) -> Result<i32> {
+    eprintln!(
+        "warning: `anvil status` is deprecated and will be removed; use `anvil check` \
+         (drift exits 3, probe failures exit 1)"
+    );
     let (cfg, plugins) = load_config(&args.config)?;
     let plan = build_plan(&cfg, &plugins)?;
 
@@ -3613,6 +3626,14 @@ mod tests {
     fn fanout_empty_is_empty() {
         let got = fanout(&[], 4, |h: &HostSpec| h.address.clone());
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn check_exit_code_separates_drift_from_failure() {
+        assert_eq!(check_exit_code(0, 0), 0);
+        assert_eq!(check_exit_code(2, 0), 3);
+        assert_eq!(check_exit_code(0, 1), 1);
+        assert_eq!(check_exit_code(2, 1), 1, "failure outranks drift");
     }
 
     #[test]

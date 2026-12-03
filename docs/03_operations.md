@@ -38,8 +38,9 @@ no drift, and reports every module `ok` without touching anything.
 
 ## Watching for drift
 
-`check` exits `1` on any drift or probe failure, so it slots directly into
-cron/systemd timers or CI:
+`check` exits `3` on drift and `1` when a probe fails (unreachable host,
+remote error); both are non-zero, so it slots directly into cron/systemd
+timers or CI:
 
 ```bash
 anvil check -c harden.toml --output json > drift.json || notify …
@@ -56,8 +57,13 @@ two-phase behavior). When the drift is *intentional* — someone changed a
 value on purpose — change the config to match instead, so the config stays
 the single source of truth.
 
-`status` is the same probe with informational semantics (exit `0` on drift,
-`1` only when a probe fails) — use it for dashboards, and `check` for gates.
+To alert only when a host cannot be probed, ignore drift's exit code
+(`status` did this before and is deprecated). Capture the code with `||` so a
+`set -e` shell does not stop on drift first:
+
+```bash
+rc=0; anvil check -c harden.toml || rc=$?; [ "$rc" -ne 1 ]
+```
 
 ## Rolling out to a fleet
 

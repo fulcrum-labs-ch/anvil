@@ -962,10 +962,10 @@ fn check_and_apply_succeed_against_a_converged_host() {
 }
 
 #[test]
-fn status_and_check_disagree_on_drift_exit_codes_by_design() {
-    // A drifted-but-reachable host: `check` treats drift as actionable
-    // (exit 1), `status` as informational (exit 0 — only probe *failures*
-    // go non-zero there). Both must name the drift and its reason in JSON.
+fn check_exits_3_on_drift_and_deprecated_status_exits_0() {
+    // A drifted-but-reachable host: `check` gives drift its own code (3,
+    // distinct from probe failure 1, #66); deprecated `status` keeps exit 0
+    // and warns. Both must name the drift and its reason in JSON.
     let dir = tmpdir();
     let cfg = dir.join("drift-status.toml");
     std::fs::write(
@@ -979,7 +979,7 @@ fn status_and_check_disagree_on_drift_exit_codes_by_design() {
     )
     .unwrap();
 
-    for (cmd, want_exit) in [("check", 1), ("status", 0)] {
+    for (cmd, want_exit) in [("check", 3), ("status", 0)] {
         let path = fake_ssh(&format!("drift-{cmd}"), "echo 'DRIFTED: forced'\nexit 0");
         let out = Command::new(bin())
             .env("PATH", &path)
@@ -988,6 +988,12 @@ fn status_and_check_disagree_on_drift_exit_codes_by_design() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(want_exit), "{cmd} exit code");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            cmd == "status",
+            stderr.contains("deprecated"),
+            "{cmd} stderr: {stderr}"
+        );
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         let module = &v[0]["modules"][0];
         assert_eq!(module["module"], "sshd");
@@ -3115,7 +3121,7 @@ fn every_connecting_command_lists_what_left_the_config() {
 fn check_and_undecided_apply_fail_for_an_app_that_left_the_config() {
     let cfg = one_host_cfg(&tmpdir(), "left-exit.toml");
     for (cmd, app, baseline) in [
-        ("check", 1, 0),
+        ("check", 3, 0),
         ("status", 0, 0),
         ("diff", 0, 0),
         // No terminal and no --remove-apps: a removal nobody decided.
@@ -3177,10 +3183,10 @@ fn an_empty_plan_still_reads_the_registry() {
         let (code, out, _) = run_left(&format!("empty-app-{cmd}"), &cfg, &["itsaplan"], &[cmd]);
         assert_eq!(
             code,
-            Some(if cmd == "check" || cmd == "apply" {
-                1
-            } else {
-                0
+            Some(match cmd {
+                "check" => 3,
+                "apply" => 1,
+                _ => 0,
             }),
             "{cmd}\n{out}"
         );
