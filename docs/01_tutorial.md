@@ -59,10 +59,17 @@ $ anvil diff -c fresh-vps.toml
 
 anvil does not edit your main `sshd_config`. It writes its own drop-in, a
 small extra file that the main config loads. Add `--dry-run` to `apply` to
-read the exact bash. Then apply:
+read the exact bash. Then apply. At a terminal anvil first shows what it
+will do to each module and asks once; answer `y`:
 
 ```console
 $ anvil apply -c fresh-vps.toml
+== host 203.0.113.10 ==
+  users          add
+  sshd           add
+  firewall       add
+  updates        add
+Apply this plan to 1 host? [y/N] y
 == host 203.0.113.10 ==
   users          changed
   sshd           changed

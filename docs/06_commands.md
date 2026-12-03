@@ -17,6 +17,7 @@ aborts the others; the exit code reflects the aggregate.
 | `--timeout SECONDS` | apply, check, status, diff, rollback, score, report, doctor | kill and report a stalled remote or local call instead of hanging |
 | `--dry-run` | apply, rollback | print the exact scripts; nothing connects (`rollback --only` a module that left the config connects to show what its host stored) |
 | `--remove-apps` | apply | remove apps that left the config without asking (CI) |
+| `--yes`, `-y` | apply | at a terminal: skip the plan and its question. Never removes an app; that stays `--remove-apps` |
 
 ## Exit codes
 
@@ -46,6 +47,16 @@ Two-phase converge:
 2. **Converge** only the modules that reported drift; aligned modules are
    reported `ok` untouched.
 
+**At a terminal**, `apply` first shows the plan `check` prints (one more
+read-only probe pass) and asks once, for all hosts:
+`Apply this plan to 2 hosts? [y/N]`. Only an explicit yes applies; a no
+changes nothing and exits `0` (narrow with `--only` and run again). A plan
+that changes nothing is not asked about. The plan is a forecast: each module
+is probed again right before it is converged, and one that drifted since is
+converged and reported as `drifted after the plan`. `--yes` skips the plan
+and the question. Without a terminal (CI, pipes) nothing is asked and nothing
+is probed twice.
+
 Flags: `--dry-run` prints the exact scripts instead of connecting;
 `--no-check` skips the probe and converges everything (results then carry no
 `drift` field — nothing was probed); `--only mod1,mod2` narrows selection;
@@ -73,10 +84,10 @@ their host stored:
 
 | Situation | What happens | Exit code |
 |---|---|---|
-| Terminal, you answer yes | Apps are removed, then the normal apply runs | as the apply |
-| Terminal, you answer no | Nothing is removed; the normal apply runs | as the apply |
+| Terminal, you answer yes to the plan | Apps are removed, then the normal apply runs. The question names them | as the apply |
+| Terminal, you answer no | Nothing is removed and nothing applied | `0` |
 | `--remove-apps` (CI) | Removed without asking | as the apply |
-| No terminal, no `--remove-apps` | Nothing removed; the pending removals go to stderr | `1` |
+| No terminal, or `--yes`, without `--remove-apps` | Nothing removed; the pending removals go to stderr | `1` |
 | `--only` | No removal: `--only` narrows, it never removes; the list is still printed | as the apply |
 | An app with `meta` only | Listed, not removed; see the manual way out | `1` |
 | A removal fails | `failed`; the record stays; `updates` is skipped | `1` |

@@ -29,15 +29,25 @@ use crate::ssh;
 /// once per fleet — the first host to reach it runs it (holding the lock, so
 /// `--parallel` never races `hcloud`) and every other host reuses its output.
 /// Each host still decides for itself whether to reach it (safety skips).
+/// What each local script returned, by its text. Process-wide: one process
+/// runs one command, and within it one pass over the fleet at a time
+/// ([`forget_local_runs`] separates two).
+static LOCAL_RUNS: Mutex<BTreeMap<String, std::result::Result<ssh::RemoteOutput, String>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Forget what local scripts returned so far. Between `apply`'s plan pass
+/// and the apply itself (#52): the plan is a forecast, and a probe it ran
+/// must not answer for the probe that decides whether to converge.
+fn forget_local_runs() {
+    LOCAL_RUNS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
 fn exec_script(
     host: &HostSpec,
     script: &str,
     local: bool,
     timeout: Option<Duration>,
 ) -> crate::error::Result<ssh::RemoteOutput> {
-    // shortcut: process-wide memo, correct because one process runs one command.
-    static LOCAL_RUNS: Mutex<BTreeMap<String, std::result::Result<ssh::RemoteOutput, String>>> =
-        Mutex::new(BTreeMap::new());
     if !local {
         return ssh::run(host, script, timeout);
     }
@@ -201,6 +211,10 @@ pub struct ApplyArgs {
     /// Remove apps that left the config without asking (for CI).
     #[arg(long)]
     pub remove_apps: bool,
+    /// At a terminal: apply without showing the plan and asking. Does not
+    /// remove apps; that stays `--remove-apps`.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// Per-call timeout in seconds; kills a stalled ssh/local child.
     #[arg(long)]
     pub timeout: Option<u64>,
@@ -763,32 +777,35 @@ struct Removed {
 enum Removal {
     /// No app to remove, or `--only`: `--only` narrows, it never removes.
     Nothing,
-    /// `--remove-apps`, or the operator answered yes.
+    /// `--remove-apps`, or the operator answered yes to the plan.
     Remove,
-    /// The operator answered no at the terminal.
+    /// The operator answered no to the plan: nothing runs at all (#52).
     Declined,
-    /// No terminal and no `--remove-apps`: nobody decided.
+    /// No plan was shown and no `--remove-apps`: nobody decided.
     Undecided,
 }
 
-/// Decide once for all hosts. `ask` is only called when an answer is
-/// needed; `None` means there is no terminal to ask at.
-fn removal_decision(
+/// Decide once for all hosts whether `apply` runs and what happens to the
+/// apps it could remove (#39, #52). `changes` is the number of plan rows
+/// that are not `ok`, or `None` when no plan was made (no terminal, or
+/// `--yes`): then nothing is asked, and only `--remove-apps` removes. With a
+/// plan, `ask` puts the one question, unless the plan changes nothing.
+fn apply_decision(
+    changes: Option<usize>,
     removable: usize,
     only: bool,
     remove_apps: bool,
-    ask: impl FnOnce() -> Option<bool>,
-) -> Removal {
-    if removable == 0 || only {
-        return Removal::Nothing;
-    }
-    if remove_apps {
-        return Removal::Remove;
-    }
-    match ask() {
-        Some(true) => Removal::Remove,
-        Some(false) => Removal::Declined,
-        None => Removal::Undecided,
+    ask: impl FnOnce() -> bool,
+) -> (bool, Removal) {
+    // `--only` narrows, it never removes.
+    let removes = removable > 0 && !only;
+    match changes {
+        Some(0) if !removes => (true, Removal::Nothing),
+        Some(_) if !ask() => (false, Removal::Declined),
+        Some(_) | None if !removes => (true, Removal::Nothing),
+        Some(_) => (true, Removal::Remove),
+        None if remove_apps => (true, Removal::Remove),
+        None => (true, Removal::Undecided),
     }
 }
 
@@ -828,25 +845,39 @@ fn removal_order(mut rows: Vec<&Left>) -> Vec<&Left> {
         .collect()
 }
 
-/// Ask once, on stderr, whether to remove `pending` (host, apps). `None`
-/// when stdin is no terminal.
-fn ask_removal(pending: &[(String, Vec<String>)]) -> Option<bool> {
-    use std::io::{BufRead, IsTerminal, Write};
-    if !std::io::stdin().is_terminal() {
-        return None;
+/// The one question of an interactive `apply` (#52): the plan for `hosts`
+/// hosts, naming what it removes (`removes`: host, apps; empty under
+/// `--only`).
+fn plan_question(hosts: usize, removes: &[(String, Vec<String>)]) -> String {
+    let n = if hosts == 1 {
+        "1 host".to_string()
+    } else {
+        format!("{hosts} hosts")
+    };
+    if removes.is_empty() {
+        return format!("Apply this plan to {n}? [y/N] ");
     }
-    let list: Vec<String> = pending
+    let list: Vec<String> = removes
         .iter()
         .map(|(h, a)| format!("{} from {h}", a.join(", ")))
         .collect();
-    eprint!(
-        "Remove apps that left the config ({})? Their data is kept. [y/N] ",
+    format!(
+        "Apply this plan to {n}? It removes {}; their data is kept. [y/N] ",
         list.join("; ")
-    );
+    )
+}
+
+/// Put `question` on stderr and read the answer from the terminal: only an
+/// explicit yes is a yes.
+fn ask(question: &str) -> bool {
+    use std::io::{BufRead, Write};
+    eprint!("{question}");
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer).ok()?;
-    Some(matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
+    if std::io::stdin().lock().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes")
 }
 
 /// Failure propagation within one run: a module whose action could compound
@@ -935,6 +966,16 @@ fn step_skip_reason(
 /// host's registry (#39): a converging module in a step before its apply
 /// script, fail closed; aligned ones ride along with that step, or with one
 /// final step. Once a record fails, nothing more is converged.
+/// What was decided for one host before its apply starts.
+struct Decided<'a> {
+    /// What its registry listed beyond the config (#39).
+    left: std::result::Result<Vec<Left>, String>,
+    /// Remove the apps among them.
+    remove_apps: bool,
+    /// The plan shown for it, when one was (#52).
+    planned: Option<&'a [PlanRow]>,
+}
+
 fn apply_host(
     host: &HostSpec,
     steps: &[ApplyStep],
@@ -942,8 +983,13 @@ fn apply_host(
     timeout: Option<Duration>,
     closes_public_ssh: &[&str],
     config: &Path,
-    (left, remove_apps): (std::result::Result<Vec<Left>, String>, bool),
+    decided: Decided,
 ) -> HostApplyReport {
+    let Decided {
+        left,
+        remove_apps,
+        planned,
+    } = decided;
     // Only apps with a stored rollback, and only when that was decided.
     let remove = if remove_apps {
         removable(&left)
@@ -1081,7 +1127,15 @@ fn apply_host(
                 if status == ApplyStatus::Failed {
                     failed.push(step.id);
                 }
-                let detail = (status == ApplyStatus::Failed).then(|| remote_error(&out));
+                // The plan is a forecast (#52): say where the host moved since.
+                let late = planned.is_some_and(|rows| {
+                    rows.iter().any(|r| r.module == step.id && r.action == "ok")
+                });
+                let detail = if status == ApplyStatus::Failed {
+                    Some(remote_error(&out))
+                } else {
+                    late.then(|| "drifted after the plan".to_string())
+                };
                 outcomes.push(ApplyOutcome {
                     id: step.id,
                     status,
@@ -1216,9 +1270,54 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
     // Every host's registry first (#39): the apps to remove are decided once,
     // for all hosts, before anything changes.
     let in_config = InConfig::of(&plan, &args.config);
-    let lefts = fanout(&hosts, args.parallel, |host| {
-        read_left(host, &in_config, timeout)
-    });
+    // At a terminal, the plan comes first (#52): one read-only probe pass
+    // over the selection, shown before the one question. `--yes` skips it,
+    // and without a terminal nothing is asked or probed twice.
+    let interactive = !args.yes && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let modules = selected(&plan, &only);
+    let (lefts, plans): (Vec<_>, Option<Vec<Vec<PlanRow>>>) = if !interactive {
+        let lefts = fanout(&hosts, args.parallel, |host| {
+            read_left(host, &in_config, timeout)
+        });
+        (lefts, None)
+    } else if args.no_check {
+        // No probes at all: every module is applied.
+        let lefts = fanout(&hosts, args.parallel, |host| {
+            read_left(host, &in_config, timeout)
+        });
+        let rows = || modules.iter().map(|m| unprobed_row(m.id())).collect();
+        let plans = hosts.iter().map(|_| rows()).collect();
+        (lefts, Some(plans))
+    } else {
+        let results = probe_fleet(
+            &hosts,
+            &modules,
+            args.parallel,
+            args.timeout,
+            Some(&in_config),
+        );
+        let installs = installs_of(&modules);
+        let diffable = diffable(&modules);
+        let plans = results
+            .iter()
+            .map(|h| {
+                plan_rows(
+                    &h.modules,
+                    h.recorded.as_ref(),
+                    &installs,
+                    &diffable,
+                    &diff_target(&args.config, &h.host),
+                )
+            })
+            .collect();
+        let lefts = results
+            .into_iter()
+            .map(|h| h.left.unwrap_or_else(|| Ok(Vec::new())))
+            .collect();
+        // The apply probes again: a local module's plan probe is not reused.
+        forget_local_runs();
+        (lefts, Some(plans))
+    };
     nothing_to_do(&plan, lefts.iter())?;
     // For the question: each app, named with the anvil version of its stored
     // rollback when that is not this one (it lacks later fixes).
@@ -1251,18 +1350,40 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
         .flatten()
         .filter(|e| e.class == "app" && (!e.has_script || e.stuck))
         .count();
-    let decision = removal_decision(
-        pending.iter().map(|(_, a)| a.len()).sum(),
+    if let Some(plans) = &plans {
+        for ((host, left), rows) in hosts.iter().zip(&lefts).zip(plans) {
+            eprint!("{}", plan_text(&host.address, Some(left), rows));
+        }
+    }
+    let removable_apps: usize = pending.iter().map(|(_, a)| a.len()).sum();
+    let (go, decision) = apply_decision(
+        plans
+            .as_ref()
+            .map(|p| p.iter().flatten().filter(|r| r.action != "ok").count()),
+        removable_apps,
         !only.is_empty(),
         args.remove_apps,
-        || ask_removal(&pending),
+        || {
+            let removes = if only.is_empty() { &pending[..] } else { &[] };
+            ask(&plan_question(hosts.len(), removes))
+        },
     );
+    if !go {
+        // One question for the whole plan: a no runs nothing (#52).
+        eprintln!("anvil: nothing applied");
+        if args.output != OutputFormat::Human {
+            print_machine(args.output, &[])?;
+        }
+        return Ok(0);
+    }
     if decision == Removal::Undecided {
+        let why = if args.yes {
+            "--yes does not remove apps; add --remove-apps"
+        } else {
+            "no terminal to ask, no --remove-apps"
+        };
         for (h, apps) in &pending {
-            eprintln!(
-                "anvil: not removed from {h} (no terminal to ask, no --remove-apps): {}",
-                apps.join(", ")
-            );
+            eprintln!("anvil: not removed from {h} ({why}): {}", apps.join(", "));
         }
     }
     let reports = fanout(&hosts, args.parallel, |host| {
@@ -1277,7 +1398,11 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             timeout,
             &closes_public_ssh,
             &args.config,
-            (lefts[at].clone(), decision == Removal::Remove),
+            Decided {
+                left: lefts[at].clone(),
+                remove_apps: decision == Removal::Remove,
+                planned: plans.as_ref().map(|p| &p[at][..]),
+            },
         )
     });
 
@@ -1299,7 +1424,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
     if args.output == OutputFormat::Human {
         for h in &reports {
             println!("== host {} ==", h.host);
-            print_left(&h.left);
+            print!("{}", left_text(&h.left));
             for r in &h.removals {
                 let name = match &r.item {
                     Some(key) => format!("{} {}", r.id, inert(key, ITEM_KEY_SHOWN)),
@@ -1799,22 +1924,87 @@ fn read_registry(
 }
 
 /// The human block for one host's [`read_left`] result.
-fn print_left(left: &std::result::Result<Vec<Left>, String>) {
+fn left_text(left: &std::result::Result<Vec<Left>, String>) -> String {
+    let mut s = String::new();
     match left {
         Ok(l) if l.is_empty() => {}
         Ok(l) => {
-            println!("  no longer in the config:");
+            s.push_str("  no longer in the config:\n");
             for e in l {
-                println!("    {:<14} {:<11} {}", e.module, e.class, e.origin);
-                println!("    {:<26} {}", "", e.todo);
+                s.push_str(&format!(
+                    "    {:<14} {:<11} {}\n    {:<26} {}\n",
+                    e.module, e.class, e.origin, "", e.todo
+                ));
             }
         }
-        Err(e) => println!(
-            "  {:<14} failed: could not read the registry: {}",
+        Err(e) => s.push_str(&format!(
+            "  {:<14} failed: could not read the registry: {}\n",
             "registry",
             inert(e, 200)
-        ),
+        )),
     }
+    s
+}
+
+/// One host's plan as `check` prints it and an interactive `apply` shows it
+/// before its question (#52): what left the config, then one row per module.
+fn plan_text(
+    host: &str,
+    left: Option<&std::result::Result<Vec<Left>, String>>,
+    rows: &[PlanRow],
+) -> String {
+    let mut s = format!("== host {host} ==\n");
+    if let Some(l) = left {
+        s.push_str(&left_text(l));
+    }
+    for row in rows {
+        s.push_str(&format!("  {:<14} {}\n", row.module, row.action));
+        for d in &row.details {
+            s.push_str(&format!("      - {d}\n"));
+        }
+    }
+    if rows.is_empty() {
+        s.push_str("  (no implemented modules selected)\n");
+    }
+    s
+}
+
+/// The packages each module installs, for those that install any: named
+/// on its plan row.
+fn installs_of(modules: &[&dyn Module]) -> BTreeMap<String, Vec<String>> {
+    modules
+        .iter()
+        .map(|m| (m.id().to_string(), m.declaration().installs))
+        .filter(|(_, i)| !i.is_empty())
+        .collect()
+}
+
+/// The row of a module `apply --no-check` converges without probing.
+fn unprobed_row(id: &str) -> PlanRow {
+    PlanRow {
+        module: id.to_string(),
+        action: "apply",
+        details: vec!["not probed (--no-check)".into()],
+    }
+}
+
+/// Modules with files `diff` can show: a changing plan row points there.
+fn diffable<'a>(modules: &[&'a dyn Module]) -> BTreeSet<&'a str> {
+    collect_diff_targets(modules)
+        .iter()
+        .filter(|t| t.desired.is_some())
+        .map(|t| t.module)
+        .collect()
+}
+
+/// ` -c <config> --host <host>`, escaped: makes a suggested command act on
+/// what was inspected.
+fn diff_target(config: &Path, host: &str) -> String {
+    format!(
+        " -c {} --host {}",
+        crate::escape::shell_escape(&config.to_string_lossy()),
+        crate::escape::shell_escape(host)
+    )
 }
 
 /// The `left_config` JSON array, or `None` when the listing failed.
@@ -1901,11 +2091,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
     let modules = selected(&plan, &only);
-    let installs: BTreeMap<String, Vec<String>> = modules
-        .iter()
-        .map(|m| (m.id().to_string(), m.declaration().installs))
-        .filter(|(_, i)| !i.is_empty())
-        .collect();
+    let installs = installs_of(&modules);
     let results = probe_fleet(
         &hosts,
         &modules,
@@ -1933,46 +2119,24 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         }
     }
 
-    // Modules with files `diff` can show: a changing one points there.
-    let diffable: BTreeSet<&str> = collect_diff_targets(&modules)
-        .iter()
-        .filter(|t| t.desired.is_some())
-        .map(|t| t.module)
-        .collect();
+    let diffable = diffable(&modules);
     let plans: Vec<Vec<PlanRow>> = results
         .iter()
         .map(|h| {
-            let target = format!(
-                " -c {} --host {}",
-                crate::escape::shell_escape(&args.config.to_string_lossy()),
-                crate::escape::shell_escape(&h.host)
-            );
             plan_rows(
                 &h.modules,
                 h.recorded.as_ref(),
                 &installs,
                 &diffable,
-                &target,
+                &diff_target(&args.config, &h.host),
             )
         })
         .collect();
 
     if args.output == OutputFormat::Human {
         for (h, rows) in results.iter().zip(&plans) {
-            println!("== host {} ==", h.host);
-            if let Some(l) = &h.left {
-                print_left(l);
-            }
             // What apply would do with each module (#52).
-            for row in rows {
-                println!("  {:<14} {}", row.module, row.action);
-                for d in &row.details {
-                    println!("      - {d}");
-                }
-            }
-            if h.modules.is_empty() {
-                println!("  (no implemented modules selected)");
-            }
+            print!("{}", plan_text(&h.host, h.left.as_ref(), rows));
         }
     } else {
         let docs: Vec<serde_json::Value> = results
@@ -2015,7 +2179,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
 /// One module's row of the plan (#52): what `apply` would do with it.
 struct PlanRow {
     module: String,
-    /// `add`, `change`, `ok` or `unknown`.
+    /// `add`, `change`, `ok` or `unknown`; `apply` for one not probed.
     action: &'static str,
     /// Lines shown under the row: the probe's reasons, then hints.
     details: Vec<String>,
@@ -2277,7 +2441,7 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
         for h in &results {
             println!("== host {} ==", h.host);
             if let Some(l) = &h.left {
-                print_left(l);
+                print!("{}", left_text(l));
             }
             for (id, outcome) in &h.modules {
                 match outcome {
@@ -2432,7 +2596,7 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
 
         if args.output == OutputFormat::Human {
             println!("== host {} ==", host.address);
-            print_left(left);
+            print!("{}", left_text(left));
             if targets.is_empty() {
                 println!("  no managed files to diff");
             }
@@ -2492,7 +2656,7 @@ fn diff_read_failed(
 ) {
     if output == OutputFormat::Human {
         println!("== host {} ==", host.address);
-        print_left(left);
+        print!("{}", left_text(left));
         println!("  failed to read files: {error}");
     } else {
         let mut doc = json!({ "host": host.address, "error": error });
@@ -4628,14 +4792,45 @@ mod tests {
 
     #[test]
     fn apply_removes_only_what_was_decided_and_only_apps() {
-        use super::{removal_decision as d, removal_pending as p, Removal::*};
-        let never = || -> Option<bool> { panic!("asked without need") };
-        assert_eq!(d(0, false, false, never), Nothing);
-        assert_eq!(d(2, true, true, never), Nothing, "--only never removes");
-        assert_eq!(d(2, false, true, never), Remove);
-        assert_eq!(d(2, false, false, || Some(true)), Remove);
-        assert_eq!(d(2, false, false, || Some(false)), Declined);
-        assert_eq!(d(2, false, false, || None), Undecided);
+        use super::{apply_decision as d, removal_pending as p, Removal::*};
+        let never = || -> bool { panic!("asked without need") };
+        // No plan (no terminal, or --yes): nothing is asked, and only
+        // --remove-apps removes.
+        assert_eq!(d(None, 0, false, false, never), (true, Nothing));
+        assert_eq!(d(None, 0, false, true, never), (true, Nothing));
+        assert_eq!(
+            d(None, 2, true, true, never),
+            (true, Nothing),
+            "--only never removes"
+        );
+        assert_eq!(d(None, 2, false, true, never), (true, Remove));
+        assert_eq!(d(None, 2, false, false, never), (true, Undecided));
+        // A plan (#52): one question for all of it, unless it changes
+        // nothing; a no runs nothing, a yes also removes.
+        assert_eq!(d(Some(0), 0, false, false, never), (true, Nothing));
+        assert_eq!(d(Some(0), 2, true, false, never), (true, Nothing));
+        assert_eq!(d(Some(1), 0, false, false, || true), (true, Nothing));
+        assert_eq!(d(Some(1), 0, false, false, || false), (false, Declined));
+        assert_eq!(d(Some(0), 2, false, false, || true), (true, Remove));
+        assert_eq!(d(Some(0), 2, false, false, || false), (false, Declined));
+        assert_eq!(d(Some(3), 2, true, true, || true), (true, Nothing));
+        assert_eq!(d(Some(3), 2, true, true, || false), (false, Declined));
+        assert_eq!(d(Some(3), 2, false, true, || true), (true, Remove));
+        // The question names the hosts and what a yes removes.
+        use super::plan_question as q;
+        assert_eq!(q(1, &[]), "Apply this plan to 1 host? [y/N] ");
+        assert_eq!(q(3, &[]), "Apply this plan to 3 hosts? [y/N] ");
+        assert_eq!(
+            q(
+                2,
+                &[
+                    ("h1".into(), vec!["itsaplan".into(), "caddy auth:x".into()]),
+                    ("h2".into(), vec!["vector".into()])
+                ]
+            ),
+            "Apply this plan to 2 hosts? It removes itsaplan, caddy auth:x from h1; vector \
+             from h2; their data is kept. [y/N] "
+        );
         assert!(p(Undecided, 0, false));
         assert!(!p(Declined, 0, false) && !p(Remove, 0, false) && !p(Nothing, 0, false));
         assert!(
@@ -5121,6 +5316,41 @@ mod tests {
                     vec!["probe failed: vector: not found; apply changes docker first, which may fix it".into()]
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn the_plan_reads_the_same_in_check_and_apply() {
+        let rows = vec![
+            PlanRow {
+                module: "sshd".into(),
+                action: "change",
+                details: vec!["a".into(), "b".into()],
+            },
+            super::unprobed_row("kernel"),
+        ];
+        let left: std::result::Result<Vec<Left>, String> = Err("no\u{7}pe".into());
+        assert_eq!(
+            super::plan_text("h1", Some(&left), &rows),
+            "== host h1 ==\n  registry       failed: could not read the registry: no?pe\n  \
+             sshd           change\n      - a\n      - b\n  kernel         apply\n      \
+             - not probed (--no-check)\n"
+        );
+        assert_eq!(
+            super::plan_text("h1", None, &[]),
+            "== host h1 ==\n  (no implemented modules selected)\n"
+        );
+        let one = Ok(lc(&[], &[listed("kernel")], ""));
+        let text = super::left_text(&one);
+        assert!(
+            text.starts_with("  no longer in the config:\n    kernel         hardening   applied ")
+                && text.ends_with("anvil rollback --only kernel`\n"),
+            "{text}"
+        );
+        assert_eq!(super::left_text(&Ok(Vec::new())), "");
+        assert_eq!(
+            super::diff_target(Path::new("my c.toml"), "h'1"),
+            " -c 'my c.toml' --host 'h'\\''1'"
         );
     }
 
