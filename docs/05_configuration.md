@@ -641,6 +641,12 @@ yourself, e.g.
 `TAILSCALE_AUTH_KEY=$(ssh admin@headscale-host sudo cat /var/lib/headscale/preauth-servers.key)`,
 then `anvil apply` there with `[tailscale] auth_key = "${TAILSCALE_AUTH_KEY}"`.
 
+Deleting a key from `auth_keys` does not revoke it: the key stays valid until
+it expires, and `apply` and `check` list it as no longer in the config
+(`check` exits `3`). Revoke it with
+`anvil rollback --only headscale --item authkey:<name>`: that expires the key
+in headscale and deletes its file. Nodes that already joined with it stay.
+
 Tailscale clients need `https://` on `server_url` (`validate` warns about
 `http://`). Either front headscale with `[caddy]`, keep it on loopback, and
 open only 80/tcp and 443/tcp (`[caddy]` does that in ufw; add them in the

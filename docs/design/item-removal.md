@@ -382,6 +382,22 @@ Step 3 as built, containers:
   projects' own commands (items follow the shared part); it reads only the
   compose files already on the host, so the result is the same.
 
+Step 3 as built, headscale:
+
+- `authkey:<name>` per pre-auth key. Its rollback expires the key in
+  headscale's database and then deletes its files; the key file goes last,
+  so a failed run is retried with the key still at hand.
+- The expire syntax is found on the host, not at render time, because a
+  stored rollback may run against a later headscale: from 0.28 `preauthkeys
+  expire --id`, with the id taken from `preauthkeys list -o json` by the
+  key's masked prefix; before, `expire --user <id or name> <key>`.
+- It fails closed: headscale not answering, a key list that cannot be read,
+  or an expiry that fails keeps the record. A key headscale no longer lists
+  has nothing to expire. Deleting the key file by hand is the way to give
+  up on expiring one.
+- A rollback of the whole module now expires its keys too (it did not
+  touch them before), while headscale still answers, before its reload.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.
