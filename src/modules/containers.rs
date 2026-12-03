@@ -326,9 +326,11 @@ impl Module for ContainersModule {
                  \x20\x20\x20 printf 'FAILED: compose project %s still has containers\\n' {project}\n\
                  \x20\x20\x20 exit 1\n\
                  \x20\x20 fi\n\
-                 \x20 elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ]; then\n\
-                 \x20\x20 # A daemon without the CLI may still run the project.\n\
-                 \x20\x20 printf 'FAILED: compose project %s: a Docker daemon runs, but no docker CLI to check it\\n' {project}\n\
+                 \x20 elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ] \\\n\
+                 \x20\x20 || pgrep -x containerd-shim-runc-v2 >/dev/null 2>&1 || pgrep -x containerd-shim >/dev/null 2>&1; then\n\
+                 \x20\x20 # A daemon without the CLI, or containers kept by live-restore\n\
+                 \x20\x20 # with the daemon down, may still run the project.\n\
+                 \x20\x20 printf 'FAILED: compose project %s: containers may still run, but no docker CLI to check them\\n' {project}\n\
                  \x20\x20 exit 1\n\
                  \x20 fi\n\
                  \x20 systemctl reset-failed {unit} >/dev/null 2>&1 || true\n\
@@ -664,9 +666,12 @@ mod tests {
             "elif [ -n \"$__cp\" ]; then\n    printf 'FAILED: compose project %s still has containers\\n' 'web'\n    exit 1"
         ));
         // No CLI to ask, but a daemon socket: unverified, so not finished.
-        assert!(tail.contains("elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ]; then"));
+        // ...nor a container shim left running by live-restore.
         assert!(tail.contains(
-            "printf 'FAILED: compose project %s: a Docker daemon runs, but no docker CLI to check it\\n' 'web'\n   exit 1"
+            "elif [ -S /run/docker.sock ] || [ -S /var/run/docker.sock ] \\\n   || pgrep -x containerd-shim-runc-v2 >/dev/null 2>&1 || pgrep -x containerd-shim >/dev/null 2>&1; then"
+        ));
+        assert!(tail.contains(
+            "printf 'FAILED: compose project %s: containers may still run, but no docker CLI to check them\\n' 'web'\n   exit 1"
         ));
     }
 
