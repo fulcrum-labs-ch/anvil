@@ -109,19 +109,46 @@ Two different wishes, two different ways:
   after its section is deleted, and leaves it only when the profile no longer
   enables it.
 
-  Until anvil removes modules itself, the way out is:
+  What happens to it depends on its class:
+
+  - **An app** (a service with data, such as `[containers]`, `[forgejo]`,
+    `[restic]`) is removed by the next `apply`: at a terminal it asks first;
+    in CI it needs `--remove-apps`, and without it `apply` exits `1` while
+    the removal is pending. Removal runs the rollback the host stored when the
+    app was applied: units and files go, **secrets go**, data (volumes,
+    databases, repositories) is kept. `check` exits `1` until it is gone.
+  - **Access, hardening and engine modules** (`sshd`, `firewall`, `users`,
+    `kernel`, `docker`, …) are listed as left in place: anvil never takes
+    those off a host because a section is missing. Undo one by name:
+    `anvil rollback --only <module>` (with the same `-c` and `--host`). The
+    rollback comes from where the module is: while its section (or a
+    profile) still enables it, it is rendered from the config as it is now;
+    once the module has left the config, the host runs the rollback it
+    stored. So an account dropped from a `[users]` section that stays is
+    not rolled back by either (that is #51).
+  - **Nothing to undo** (`packages`, `lynis`, `hetzner`, plugins, `netcup`, or
+    a module this anvil does not know): clean up by hand what the list names,
+    then acknowledge it with `anvil rollback --only <module>`, which clears
+    the record and changes nothing else.
+
+  For `users`, the lockout guard still applies: a stored `users` rollback is
+  refused on a host that logs in as one of the accounts it would remove.
+
+  Only a module that needs a script and was recorded with `meta` alone (a
+  `[github_runner]` with a `remove_token`, or one applied by an older anvil)
+  needs the manual way out; `apply` cannot remove such an app, and keeps
+  exiting `1` until it is gone. (`netcup` and the modules without a rollback
+  are acknowledged as above, with or without a script.)
 
   1. Put the config back as it was when the module was applied: its section,
      unchanged, plus every section it depends on or that selects its engine
      (for example `[podman]`, or `[containers]` with `runtime = "podman"`),
      even where the config would validate without it.
   2. Run `anvil rollback --only <module>` with the same `-c` and `--host`.
-     For `users`, the lockout guard checks every host in the config, before
-     `--host` narrows them: if any host logs in as an account from
-     `[users] create`, the rollback is refused for all of them. To roll back
-     `users` on one host anyway, use a separate config holding only that host
-     and the `[users]` section as it was applied, logging in as an account
-     the rollback does not remove.
+     For `users` from the config, the lockout guard checks every host in the
+     config before `--host` narrows them; to roll it back on one host anyway,
+     use a separate config holding only that host and the `[users]` section
+     as it was applied, logging in as an account the rollback does not remove.
   3. Delete those sections again, except any that a remaining module still
      needs.
 
@@ -129,11 +156,6 @@ Two different wishes, two different ways:
   runner left out) would replace the record, and what it left out would stay
   on the host with nothing tracking it. A rollback from a config that differs
   keeps the record, so the module stays listed rather than lost.
-
-  `check` exits `1` while an app (a service with data) is in that list.
-  Access and hardening modules are listed as left in place: anvil never takes
-  those off a host because a section is missing. `packages`, `lynis`,
-  `hetzner` and plugins have nothing to roll back; clean them up by hand.
 - **"Last good value": a setting should be what it was.** Change the value in
   the config and run `apply`. `rollback` is not the tool: it returns a module
   to how the host was before anvil first touched it, not to an earlier anvil

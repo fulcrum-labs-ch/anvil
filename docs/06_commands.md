@@ -14,7 +14,8 @@ aborts the others; the exit code reflects the aggregate.
 | `--host a,b` / `--exclude a,b` | every fleet command | select hosts by address, in config order; an unknown address or an empty selection is a hard error |
 | `--only mod1,mod2` | apply, check, diff, rollback | narrow to these modules; an unknown or disabled id is a hard error |
 | `--timeout SECONDS` | apply, check, status, diff, rollback, score, report, doctor | kill and report a stalled remote or local call instead of hanging |
-| `--dry-run` | apply, rollback | print the exact scripts; nothing connects |
+| `--dry-run` | apply, rollback | print the exact scripts; nothing connects (`rollback --only` a module that left the config connects to show what its host stored) |
+| `--remove-apps` | apply | remove apps that left the config without asking (CI) |
 
 ## Exit codes
 
@@ -66,13 +67,31 @@ provider firewalls. `updates` only runs after a clean run.
 `status` vocabulary (stable, for machines): `changed`, `ok`, `failed`,
 `skipped`, `dry-run`. A `failed` entry carries a `reason`.
 
-`apply` also prints the [modules that left the config](#modules-that-left-the-config).
-They do not change its exit code yet: `apply` cannot remove them yet.
+`apply` also prints the [modules that left the config](#modules-that-left-the-config),
+and removes the apps among them before the normal apply, from the rollback
+their host stored:
+
+| Situation | What happens | Exit code |
+|---|---|---|
+| Terminal, you answer yes | Apps are removed, then the normal apply runs | as the apply |
+| Terminal, you answer no | Nothing is removed; the normal apply runs | as the apply |
+| `--remove-apps` (CI) | Removed without asking | as the apply |
+| No terminal, no `--remove-apps` | Nothing removed; the pending removals go to stderr | `1` |
+| `--only` | No removal: `--only` narrows, it never removes; the list is still printed | as the apply |
+| An app with `meta` only | Listed, not removed; see the manual way out | `1` |
+| A removal fails | `failed`; the record stays; `updates` is skipped | `1` |
+| Nothing left in the config | Removals, then "nothing left to apply" | as the removals |
+
+With `--parallel`, every host's list is read first and you are asked once.
+A removed app is a `"removal": true` entry in `modules`. Data is always kept;
+the line names what (volumes, databases, repositories) to delete by hand if
+you want it gone. `--dry-run` connects nowhere: removals are decided when
+`apply` connects.
 
 ## `check`
 
 Read-only drift probe. Exit `1` on any drift or probe failure, or when an app
-has [left the config](#modules-that-left-the-config).
+that [left the config](#modules-that-left-the-config) is waiting for removal.
 
 ```json
 [{ "host": "10.0.0.9", "modules": [
@@ -130,10 +149,10 @@ Nothing is removed:
 
 | Class | `action` | Exit code |
 |---|---|---|
-| `app` (a service with data) | `remove` | `check` exits `1` |
-| `access`, `hardening`, `engine` | `keep` | unchanged |
-| `no-rollback` (`packages`, `lynis`, `hetzner`, plugins) | `clean-up` | unchanged |
-| `unknown` (a module this anvil does not have), `unreadable` | `clean-up` | unchanged |
+| `app` (a service with data) | `remove` | `check` exits `1`; `apply` removes it (see above) |
+| `access`, `hardening`, `engine` | `keep` | unchanged; undo with `rollback --only` |
+| `no-rollback` (`packages`, `lynis`, `hetzner`, plugins), `netcup` (class `access`), `unknown` | `clean-up` | unchanged; clean up, then acknowledge with `rollback --only` |
+| `unreadable` | `clean-up` | unchanged |
 
 JSON and NDJSON documents carry a `left_config` array per host
 (`module`, `class`, `applied_at`, `action`). A registry that cannot be read is
@@ -155,7 +174,18 @@ can remove service users. Details: [02_concepts.md](02_concepts.md).
 
 - `--only a,b` rolls back just those modules; `--dry-run` prints the scripts
   without connecting.
-- Refused (exit 1) when it would remove `users` the host logs in as.
+- `--only` may name a module that [left the config](#modules-that-left-the-config):
+  its host runs the rollback it stored when the module was applied, after
+  checking the file (regular, root-owned, not group- or world-writable, not a
+  symlink, unchanged since listed). For a module anvil cannot undo
+  (`packages`, `lynis`, `hetzner`, plugins, `netcup`, an unknown id) nothing
+  runs: the record is cleared as an acknowledgement, and the reason names what
+  to clean up by hand, with or without a stored script. Any other module
+  recorded with `meta` only is refused: put its section back first. Such
+  modules join the order by their default wave.
+- Refused (exit 1) when it would remove `users` the host logs in as; for a
+  `users` that left the config, per host, from the accounts stored with its
+  rollback.
 
 ```json
 [{ "host": "10.0.0.9", "modules": [ { "module": "sshd", "status": "changed" } ]}]

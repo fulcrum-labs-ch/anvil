@@ -949,3 +949,89 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
         assert!(!completed(ok, &out), "{name}: {out}");
     }
 }
+
+#[test]
+fn stored_rollbacks_run_only_when_trusted_and_unchanged() {
+    use fulcrum_anvil::registry::{
+        completed, parse_hashes, parse_show, render_forget, render_hashes, render_record,
+        render_run, render_show, rollback_completed, Entry, KEPT,
+    };
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    let dir = scratch("run");
+    let state = format!("{dir}/state");
+    let marker = format!("{dir}/ran");
+    let decl = Declaration::new("demo").rollback_script(format!(
+        "echo x >> '{marker}'\nprintf 'CHANGED: undone\\n'\n"
+    ));
+    let entry = Entry::new(&decl, "app");
+    let (ok, _) = registry_run(&state, &render_record(&[&entry], Path::new("h.toml")));
+    assert!(ok);
+    let (_, out) = registry_run(&state, &render_hashes(&["demo"]));
+    let hash = parse_hashes(&out, &["demo"])[0].1.clone();
+    let script = format!("{state}/applied/demo/rollback.sh");
+
+    // show returns exactly the stored script.
+    let (ok, out) = registry_run(&state, &render_show("demo"));
+    assert!(completed(ok, &out));
+    assert_eq!(
+        parse_show(&out),
+        Some((hash.clone(), entry.script.clone().unwrap()))
+    );
+    let (_, out) = registry_run(&state, &render_show("absent"));
+    assert_eq!(parse_show(&out), None);
+
+    // Each trust check refuses before anything runs.
+    let refused = |what: &str| {
+        let (ok, out) = registry_run(&state, &render_run("demo", &hash));
+        assert!(!rollback_completed(ok, &out), "{what}: {out}");
+        assert!(
+            out.contains("FAILED: stored rollback of demo refused"),
+            "{what}: {out}"
+        );
+        assert!(!Path::new(&marker).exists(), "{what}: the script ran");
+    };
+    set_mode(&script, 0o620);
+    refused("group-writable");
+    set_mode(&script, 0o600);
+    let (ok, out) = registry_run(&state, &render_run("demo", &"0".repeat(64)));
+    assert!(
+        !rollback_completed(ok, &out) && out.contains("changed since"),
+        "{out}"
+    );
+    fs::rename(&script, format!("{script}.real")).unwrap();
+    std::os::unix::fs::symlink(format!("{script}.real"), &script).unwrap();
+    refused("symlink");
+    fs::remove_file(&script).unwrap();
+    fs::rename(format!("{script}.real"), &script).unwrap();
+
+    // Trusted and unchanged: it runs once and proves it finished.
+    let (ok, out) = registry_run(&state, &render_run("demo", &hash));
+    assert!(rollback_completed(ok, &out), "{out}");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "x\n");
+
+    // A failing stored script never proves completion.
+    let bad = Entry::new(&Declaration::new("bad").rollback_script("false\n"), "app");
+    let (ok, _) = registry_run(&state, &render_record(&[&bad], Path::new("h.toml")));
+    assert!(ok);
+    let (_, out) = registry_run(&state, &render_hashes(&["bad"]));
+    let bad_hash = parse_hashes(&out, &["bad"])[0].1.clone();
+    let (ok, out) = registry_run(&state, &render_run("bad", &bad_hash));
+    assert!(!rollback_completed(ok, &out), "{out}");
+
+    // forget needs the same hash; the entry goes only then, and a kept
+    // entry says so.
+    let (ok, out) = registry_run(&state, &render_forget("demo", &"0".repeat(64)));
+    assert!(completed(ok, &out) && out.contains(KEPT), "{out}");
+    assert!(Path::new(&format!("{state}/applied/demo")).exists());
+    let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
+    assert!(completed(ok, &out) && !out.contains(KEPT), "{out}");
+    assert!(!Path::new(&format!("{state}/applied/demo")).exists());
+    let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
+    assert!(
+        completed(ok, &out) && !out.contains(KEPT),
+        "absent: a no-op: {out}"
+    );
+}

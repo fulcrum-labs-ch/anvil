@@ -60,7 +60,9 @@ the environment.
 | `step1.toml` | Tutorial step 1 (`examples/fresh-vps.toml`): `[users]` `ops` (sudo, your key), `[sshd] port = 22`, `[firewall] restrict_ssh = false`, `[updates] auto_reboot = false` |
 | `cis.toml` | Tutorial step 2 (`examples/fresh-vps-cis.toml`): `profile = "cis-level1"`, the same `ops`, `restrict_ssh = false`, `auto_reboot = false`, `[lynis]` |
 | `port.toml` | `cis.toml` plus `[sshd] port = 2222`. A full copy, because `profile` only works in the top-level file |
-| `containers.toml` | `--containers` only: `[docker]` (default `iptables_off = true`) and one compose project, `accept`: `nginx:alpine` on `127.0.0.1:18080` and `0.0.0.0:18081` |
+| `step1-no-sshd.toml` | `step1.toml` with its `[sshd]` section deleted (#39 section removal) |
+| `containers.toml` | `--containers` only: `[docker]` (default `iptables_off = true`) and one compose project, `accept`: `nginx:alpine` on `127.0.0.1:18080` and `0.0.0.0:18081`, with a named volume `data` |
+| `containers-gone.toml` | `--containers` only: `containers.toml` with the `accept` project's section deleted (#39 section removal) |
 | `beszel.toml` | `--beszel` only: `[beszel] hub = true` (hub and agent on one host) |
 | `podman.toml` | `--podman` only: `[podman]`, `[containers] runtime = "podman"` and one Quadlet, `accept`: `docker.io/library/nginx:alpine` on `127.0.0.1:18090` |
 | `podman-docker.toml` | `--podman` only: `[docker]` + `[podman]`; `validate` must refuse it, it is never applied |
@@ -159,6 +161,24 @@ moment sshd reloads. **Guard:** `users` runs before `sshd` in the same apply,
 the lifeline is open, and the `ops@22` doctor gate stops the run if the new
 account cannot log in and `sudo -n`. From here on, every step logs in as
 `ops`.
+
+**Then, a deleted `[sshd]` section (#39):**
+
+```bash
+anvil check -c $WORK/step1-no-sshd.toml --output json            # exit 0; sshd listed, action "keep"
+ssh ops@<host> sudo -n test -e /etc/ssh/sshd_config.d/05-anvil.conf
+anvil rollback -c $WORK/step1-no-sshd.toml --only sshd           # runs the stored script
+ssh ops@<host> 'sudo -n test ! -e …/05-anvil.conf && sudo -n test ! -e /var/lib/anvil/applied/sshd'
+anvil apply -c $WORK/step1.toml                                  # sshd back
+```
+
+**Host:** the rollback deletes `05-anvil.conf` and reloads sshd behind
+`sshd -t`, then deletes `/var/lib/anvil/applied/sshd`; for the moment until
+the re-apply, sshd runs on its distro defaults (port 22, root and password
+login as the image ships them). **Reverted?** Yes: the next apply writes the
+drop-in and the record again. **Lockout risk:** none for `ops`, whose key and
+sudo rule stay (`users` is not rolled back); port 22 does not move, and the
+lifeline is open.
 
 ### 4. CIS Level 1, score, status, report
 
@@ -265,6 +285,15 @@ anvil apply/check/diff -c $WORK/containers.toml
 ssh ops@<host> curl -fsS http://127.0.0.1:18080             # must answer
 curl --max-time 5 http://<host>:18081                       # from YOUR machine: must fail (ufw filters it)
 ssh ops@<host> 'sudo -n docker run --rm alpine wget -T 5 http://deb.debian.org'   # informational only
+anvil apply -c $WORK/containers-gone.toml < /dev/null      # exit 1: removal pending, nobody decided
+anvil apply -c $WORK/containers-gone.toml --remove-apps    # removes the accept project
+ssh ops@<host> 'sudo -n test ! -e /etc/systemd/system/anvil-compose-accept.service'
+ssh ops@<host> 'sudo -n test ! -e /etc/anvil/compose/accept/compose.yaml'
+ssh ops@<host> 'sudo -n test ! -e /var/lib/anvil/applied/containers'
+ssh ops@<host> 'sudo -n docker volume ls -q' | grep -x accept_data              # the volume stays
+ssh ops@<host> 'sudo -n docker ps -aq --filter label=com.docker.compose.project=accept'   # must print nothing
+anvil apply -c $WORK/containers-gone.toml                  # exit 0, no app listed (baseline modules stay listed)
+anvil apply -c $WORK/containers.toml                       # the project back, for the rollback
 anvil rollback -c $WORK/containers.toml --only containers,docker
 ```
 
@@ -278,6 +307,10 @@ no rule for it. **Reverted?** Partly. Rollback removes daemon.json, the compose
 files and the unit, and restarts dockerd. The Docker packages, the apt source
 written by a command, and the images stay. **Whether the `accept` container
 keeps running after its unit is gone is to be confirmed on the first run.**
+The section-removal steps (#39) take the project down through its stored
+rollback (unit and compose file deleted, the container stopped), keep the
+`accept_data` volume, and bring the project back before the rollback; the
+volume stays on the host afterwards (anvil never deletes data).
 **Lockout risk:** none for SSH. The real risk is that 18081 is reachable
 from the internet; that is what the check tests. Note: on a host that already
 has `curl` the remote check works. On a minimal image without curl it fails

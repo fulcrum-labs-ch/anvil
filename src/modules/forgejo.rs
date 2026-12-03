@@ -642,7 +642,9 @@ impl ForgejoModule {
                  [ -n \"$(docker ps -aq --filter label=com.docker.compose.project={CONTAINER} 2>/dev/null)\" ]; then\n\
                  \x20 docker compose -p {CONTAINER} down >/dev/null 2>&1 || true\n\
                  \x20 printf 'CHANGED: forgejo container removed; image and %s kept\\n' {DATA_DIR}\n\
-                 fi\n"
+                 fi\n{gone}",
+                // Its stop is best effort: unverified, the record (#39) stays.
+                gone = super::containers::compose_gone(&shell_escape(CONTAINER)),
             )
         } else {
             String::new()
@@ -1914,6 +1916,21 @@ mod tests {
         let down = nr.find("docker compose -p forgejo down").unwrap();
         assert!(down < nr.find("systemctl restart forgejo").unwrap());
         assert!(!r.reload.contains("[ ! -f /etc/forgejo/compose.yaml ]"));
+    }
+
+    #[test]
+    fn compose_rollback_verifies_the_container_is_gone() {
+        // #39: its down is best effort; unverified, the record stays.
+        let rb = compose(|_| {}).declaration().render_rollback();
+        let down = rb.find("docker compose -p forgejo down").unwrap();
+        let gone = rb
+            .find(&super::super::containers::compose_gone("'forgejo'"))
+            .expect("teardown check");
+        assert!(down < gone);
+        // The native mode has no compose project to check.
+        assert!(!decl(true)
+            .render_rollback()
+            .contains("postcondition: compose project"));
     }
 
     #[test]

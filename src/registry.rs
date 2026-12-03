@@ -214,7 +214,115 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     s
 }
 
-/// Read-only: one `entry <name> <meta> <script>` line per entry directory,
+/// Delete `id`'s entry if it still has `hash`, with no rollback to match:
+/// after its stored script ran ([`render_run`] checked that same hash) or as
+/// the acknowledgement of an entry anvil cannot undo.
+pub fn render_forget(id: &str, hash: &str) -> String {
+    let mut s = prologue("forget");
+    s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
+    s.push_str("if [ -d \"$__e\" ] && [ ! -L \"$__e\" ]; then\n");
+    s.push_str(LOCK);
+    s.push_str(ENTRY_HASH);
+    s.push_str(&format!(
+        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ]; then rm -rf -- \"$__e\"\n\
+         else printf '%s\\n' {kept}; fi\n\
+         fi\n\
+         printf '%s\\n' {done}\n",
+        hash = shell_escape(hash),
+        kept = shell_escape(KEPT),
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
+/// Printed by [`render_forget`] when the entry is there but no longer has the
+/// hash it was read with: it was kept, not deleted.
+pub const KEPT: &str = "anvil-registry: kept, changed since it was read";
+
+/// Read-only: `script <sha256> <base64>` for `id`'s stored rollback, or
+/// `none` when the entry has no regular, non-symlinked `rollback.sh`.
+pub fn render_show(id: &str) -> String {
+    let mut s = prologue("show");
+    s.push_str(&format!(
+        "__f=\"$__d\"/{id}/rollback.sh\n\
+         if [ ! -L \"$__d\"/{id} ] && [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then\n\
+         \x20 # One read: hash and text describe the same bytes.\n\
+         \x20 __t=$(mktemp)\n\
+         \x20 trap 'rm -f \"$__t\"' EXIT\n\
+         \x20 cat \"$__f\" > \"$__t\"\n\
+         \x20 printf 'script %s %s\\n' \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" \"$(base64 -w0 < \"$__t\")\"\n\
+         else\n\
+         \x20 echo none\n\
+         fi\n\
+         printf '%s\\n' {done}\n",
+        id = shell_escape(id),
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
+/// The stored script [`render_show`] printed: its hash and text, or `None`
+/// when the entry has none or the output is malformed.
+pub fn parse_show(stdout: &str) -> Option<(String, String)> {
+    use base64::Engine as _;
+    let line = stdout.lines().find(|l| l.starts_with("script "))?;
+    let mut f = line.split(' ').skip(1);
+    let (hash, body) = (f.next()?, f.next()?);
+    let ok = hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let text = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?;
+    ok.then(|| {
+        (
+            hash.to_string(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    })
+}
+
+/// The accounts in a stored rollback's [`GUARD_HEADER`] (its second line), or
+/// `None` when the header is missing: then the `users` guard refuses.
+pub fn guard_accounts(script: &str) -> Option<Vec<String>> {
+    let line = script.lines().nth(1)?.strip_prefix(GUARD_HEADER)?;
+    Some(line.split_whitespace().map(str::to_string).collect())
+}
+
+/// Run `id`'s stored rollback on the host, from a copy, only if it passes
+/// the plugin trust checks (a regular file, not a symlink, owned by the user
+/// running it, which is root on a host, not group- or world-writable) and
+/// still has `hash`, the one listed and checked before. Prints [`DONE`]
+/// after the script returned 0, as [`wrap_rollback`] does.
+pub fn render_run(id: &str, hash: &str) -> String {
+    let mut s = prologue("run");
+    s.push_str(&format!(
+        "__e=\"$__d\"/{id}\n\
+         __f=\"$__e/rollback.sh\"\n\
+         __refuse() {{ printf 'FAILED: stored rollback of %s refused: %s\\n' {id} \"$1\"; exit 1; }}\n\
+         [ ! -L \"$__d\" ] && [ ! -L \"$__e\" ] || __refuse 'its registry entry is a symlink'\n\
+         [ -f \"$__f\" ] && [ ! -L \"$__f\" ] || __refuse 'no regular rollback.sh'\n\
+         [ \"$(stat -c %u \"$__f\")\" = \"$(id -u)\" ] || __refuse 'not owned by root'\n\
+         [ $(( 8#$(stat -c %a \"$__f\") & 8#022 )) -eq 0 ] || __refuse 'group- or world-writable'\n\
+         __t=$(mktemp)\n\
+         trap 'rm -f \"$__t\"' EXIT\n\
+         cat \"$__f\" > \"$__t\"\n\
+         [ \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" = {hash} ] || __refuse 'it changed since it was listed'\n\
+         [ -z \"${{ANVIL_STATE_DIR:-}}\" ] || export ANVIL_STATE_DIR\n\
+         set +e\n\
+         bash \"$__t\" < /dev/null\n\
+         __rc=$?\n\
+         [ \"$__rc\" -ne 0 ] || printf '\\n%s\\n' {done}\n\
+         exit \"$__rc\"\n",
+        id = shell_escape(id),
+        hash = shell_escape(hash),
+        done = shell_escape(DONE),
+    ));
+    s
+}
+
+/// Read-only: one `entry <name> <meta> <script> <hash>` line per entry directory,
 /// hidden ones included, name and `meta` base64-encoded (`-` when missing or
 /// empty) so no byte from the host can start a line of its own; `<script>`
 /// is 1 when `rollback.sh` exists. Ends with [`DONE`]. A registry path that
@@ -237,11 +345,16 @@ pub fn render_list() -> String {
          \x20 __n=$(printf '%s' \"${{__e##*/}}\" | base64 -w0)\n\
          \x20 __m=-\n\
          \x20 __r=0\n\
+         \x20 __h=-\n\
          \x20 if [ ! -L \"$__e\" ]; then\n\
          \x20\x20 if [ -f \"$__e/meta\" ] && [ ! -L \"$__e/meta\" ] && [ -s \"$__e/meta\" ]; then __m=$(base64 -w0 < \"$__e/meta\"); fi\n\
          \x20\x20 if [ -f \"$__e/rollback.sh\" ] && [ ! -L \"$__e/rollback.sh\" ]; then __r=1; fi\n\
+         \x20\x20 # The entry's hash, as the delete and forget steps take it.\n\
+         \x20\x20 __f=\"$__e/rollback.sh\"\n\
+         \x20\x20 if [ ! -f \"$__f\" ] || [ -L \"$__f\" ]; then __f=\"$__e/meta\"; fi\n\
+         \x20\x20 if [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then __h=$(sha256sum < \"$__f\" | cut -d' ' -f1); fi\n\
          \x20 fi\n\
-         \x20 printf 'entry %s %s %s\\n' \"$__n\" \"$__m\" \"$__r\"\n\
+         \x20 printf 'entry %s %s %s %s\\n' \"$__n\" \"$__m\" \"$__r\" \"$__h\"\n\
          done\n\
          fi\n\
          printf '%s\\n' {done}\n",
@@ -261,6 +374,9 @@ pub struct Listed {
     pub class: Option<String>,
     pub config: Option<String>,
     pub has_script: bool,
+    /// The entry's hash (of `rollback.sh`, or `meta` without one), so a
+    /// later step can act on exactly the entry listed; `None` if unreadable.
+    pub hash: Option<String>,
 }
 
 /// The entries in [`render_list`]'s output. A malformed `entry` line becomes
@@ -280,15 +396,21 @@ pub fn parse_list(stdout: &str) -> Vec<Listed> {
         .filter_map(|l| l.strip_prefix("entry "))
         .map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
-            let [name, meta, script] = f[..] else {
+            let [name, meta, script, hash] = f[..] else {
                 return Listed::default();
             };
             let Some(id) = decode(name) else {
                 return Listed::default();
             };
+            let hex = |h: &str| {
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
             let mut e = Listed {
                 id,
                 has_script: script == "1",
+                hash: hex(hash).then(|| hash.to_string()),
                 ..Listed::default()
             };
             for line in decode(meta).unwrap_or_default().lines() {
@@ -436,11 +558,13 @@ mod tests {
         use base64::Engine as _;
         let e = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
         let out = format!(
-            "entry {} {} 1\nentry {} - 0\nentry !!! - 0\nentry {} - 0 extra\nnoise\n{DONE}\n",
+            "entry {} {} 1 {h}\nentry {} - 0 -\nentry !!! - 0 -\nentry {} - 0 - extra\nentry {} - 0\nnoise\n{DONE}\n",
             e("sshd"),
             e("version=0.1.0\napplied_at=2026-12-01T10:00:00Z\nclass=access\nconfig=h.toml\nother=x\nbroken\n"),
             e("bad\nid"),
             e("x"),
+            e("three-fields"),
+            h = "c".repeat(64),
         );
         assert_eq!(
             parse_list(&out),
@@ -452,17 +576,56 @@ mod tests {
                     class: Some("access".into()),
                     config: Some("h.toml".into()),
                     has_script: true,
+                    hash: Some("c".repeat(64)),
                 },
                 Listed {
                     id: "bad\nid".into(),
                     ..Listed::default()
                 },
-                // Undecodable, and one field too many: unreadable, not lost.
+                // Undecodable, a field too many or too few: unreadable, not lost.
+                Listed::default(),
                 Listed::default(),
                 Listed::default(),
             ]
         );
         assert!(render_list().ends_with("printf '%s\\n' 'anvil-registry: done'\n"));
+        // A hash is 64 lowercase hex digits, or none.
+        for bad in ["abc".to_string(), "z".repeat(64), "-".to_string()] {
+            let line = format!("entry {} - 1 {bad}\n", e("sshd"));
+            assert_eq!(parse_list(&line)[0].hash, None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn show_and_guard_header_parse_only_what_is_well_formed() {
+        use base64::Engine as _;
+        let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let h = "a".repeat(64);
+        let script = "#!/usr/bin/env bash\n# anvil-guard-accounts: alice ops\nset -e\n";
+        let out = format!("script {h} {}\n{DONE}\n", b(script));
+        assert_eq!(parse_show(&out), Some((h.clone(), script.to_string())));
+        assert_eq!(parse_show(&format!("none\n{DONE}\n")), None);
+        assert_eq!(
+            parse_show(&format!("script {} {}\n", "A".repeat(64), b(script))),
+            None
+        );
+        assert_eq!(parse_show(&format!("script {h} !!!\n")), None);
+        assert_eq!(
+            guard_accounts(script),
+            Some(vec!["alice".into(), "ops".into()])
+        );
+        assert_eq!(
+            guard_accounts("#!/x\n# anvil-guard-accounts: \n"),
+            Some(vec![])
+        );
+        assert_eq!(guard_accounts("#!/x\nset -e\n"), None, "missing header");
+        assert_eq!(guard_accounts("#!/x"), None);
+        // The header the record step writes is the one the guard reads.
+        let d = Declaration::new("users").guard_account("admin");
+        assert_eq!(
+            guard_accounts(&stored_rollback(&d)),
+            Some(vec!["admin".into()])
+        );
     }
 
     #[test]

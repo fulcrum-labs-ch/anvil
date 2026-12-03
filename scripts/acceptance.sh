@@ -989,7 +989,7 @@ prep() {
 }
 gate "connect, open lifeline session, wait for cloud-init" prep
 
-validate_all() { local f; for f in step1 cis port containers beszel podman podman-services podman-v2; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
+validate_all() { local f; for f in step1 step1-no-sshd cis port containers containers-gone beszel podman podman-services podman-v2; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
 step "validate fixtures (local)" validate_all
 gate "doctor ($LOGIN@22)" ff doctor -c "$WORK/step1.toml" --timeout 60
 
@@ -998,6 +998,28 @@ gate "step-1 apply as $LOGIN (creates $OPS, sshd, firewall, updates)" apply_ok s
 host "$OPS" 22
 gate "doctor ($OPS@22: user created, key login, sudo -n)" ff doctor -c "$WORK/step1.toml" --timeout 60
 step "step-1 idempotent: re-apply ok, check 0, diff empty" converged step1.toml step1
+
+# 1b. A section deleted from the config (#39): sshd, a baseline module, is
+# listed and left in place; rollback --only runs the script its host stored.
+sshd_left() {
+  local rc=0
+  ff check -c "$WORK/step1-no-sshd.toml" --output json --timeout "$TIMEOUT" > "$WORK/left-sshd.json" || rc=$?
+  want_rc 0 "$rc" || return 1
+  [[ $DRY == 1 ]] && return 0
+  jq -e '.[0].left_config[] | select(.module == "sshd" and .action == "keep")' "$WORK/left-sshd.json" >/dev/null \
+    || { note "sshd is not listed as left in place"; return 1; }
+  rssh "$OPS" 22 sudo -n test -e /etc/ssh/sshd_config.d/05-anvil.conf || { note "the sshd drop-in is already gone"; return 1; }
+}
+step "section removal: [sshd] deleted -> listed, left in place, check 0" sshd_left
+sshd_rolled_back() {
+  ff rollback -c "$WORK/step1-no-sshd.toml" --only sshd --output json --timeout "$TIMEOUT" > "$WORK/left-sshd-rollback.json" || true
+  show_modules "$WORK/left-sshd-rollback.json"; assert_no_failures "$WORK/left-sshd-rollback.json" || return 1
+  [[ $DRY == 1 ]] && return 0
+  rssh "$OPS" 22 'sudo -n test ! -e /etc/ssh/sshd_config.d/05-anvil.conf && sudo -n test ! -e /var/lib/anvil/applied/sshd' \
+    || { note "the sshd drop-in or its record is still there"; return 1; }
+}
+step "section removal: rollback --only sshd runs its stored script" sshd_rolled_back
+step "section removal: re-apply step 1 (sshd back)" apply_ok step1.toml step1-back
 
 # 2. CIS Level 1, idempotency, score, report.
 step "CIS apply" apply_ok cis.toml cis
@@ -1096,6 +1118,41 @@ if [[ $CONTAINERS == 1 ]]; then
     rssh "$OPS" 22 'sudo -n docker run --rm alpine wget -q -T 5 -O /dev/null http://deb.debian.org && echo "  container outbound: works" || echo "  container outbound: none"'
   }
   step "containers: container outbound (informational)" outbound
+  # Section removal (#39): the deleted project is an app; apply removes it
+  # only when told to, and keeps its named volume.
+  containers_removed() {
+    local rc=0
+    # No terminal on stdin, or apply would ask instead of deciding nothing.
+    ff apply -c "$WORK/containers-gone.toml" --output json --timeout "$TIMEOUT" > "$WORK/rm-pending.json" < /dev/null || rc=$?
+    want_rc 1 "$rc" || { note "apply without --remove-apps and a terminal must not be green"; return 1; }
+    ff apply -c "$WORK/containers-gone.toml" --remove-apps --output json --timeout "$TIMEOUT" > "$WORK/rm-apps.json" || true
+    show_modules "$WORK/rm-apps.json"; assert_no_failures "$WORK/rm-apps.json" || return 1
+    [[ $DRY == 1 ]] && return 0
+    jq -e '.[0].modules[] | select(.module == "containers" and .removal == true and .status == "changed")' "$WORK/rm-apps.json" >/dev/null \
+      || { note "containers was not removed"; return 1; }
+    rssh "$OPS" 22 'sudo -n test ! -e /etc/systemd/system/anvil-compose-accept.service \
+      && sudo -n test ! -e /etc/anvil/compose/accept/compose.yaml \
+      && sudo -n test ! -e /var/lib/anvil/applied/containers \
+      && sudo -n docker volume ls -q | grep -x accept_data >/dev/null' \
+      || { note "unit, compose file or record still there, or the named volume is gone"; return 1; }
+    # The workload itself is gone, not just its files; a failed query fails.
+    local left
+    left=$(rssh "$OPS" 22 sudo -n docker ps -aq --filter label=com.docker.compose.project=accept) \
+      || { note "docker could not be asked for the accept containers"; return 1; }
+    [[ -z $left ]] || { note "accept containers still there: $left"; return 1; }
+  }
+  step "containers: section deleted -> apply --remove-apps removes it, keeps the volume" containers_removed
+  nothing_left() {
+    local rc=0
+    ff apply -c "$WORK/containers-gone.toml" --output json --timeout "$TIMEOUT" > "$WORK/rm-after.json" || rc=$?
+    want_rc 0 "$rc" || return 1
+    [[ $DRY == 1 ]] && return 0
+    # The earlier stages' baseline modules stay listed, left in place.
+    jq -e '[.[0].left_config[] | select(.class == "app")] == []' "$WORK/rm-after.json" >/dev/null \
+      || { note "an app is still listed"; return 1; }
+  }
+  step "containers: the next apply lists no app and exits 0" nothing_left
+  step "containers: re-apply the project for the rollback below" apply_ok containers.toml containers-back
   step "containers: rollback --only containers,docker" rollback_only containers.toml containers-rollback containers,docker
 fi
 if [[ $BESZEL == 1 ]]; then

@@ -1,0 +1,15 @@
+# Acceptance fixture: step1.toml with its [sshd] section deleted (#39): sshd
+# is listed as left in place, and rollback --only sshd runs its stored script.
+include = ["host.toml"]
+
+[[users.create]]
+name = "ops"
+sudo = true
+shell = "/bin/bash"
+ssh_authorized_keys = ["${ANVIL_ACCEPT_PUBKEY}"]
+
+[firewall]
+restrict_ssh = false
+
+[updates]
+auto_reboot = false          # the script reboots on purpose, once
