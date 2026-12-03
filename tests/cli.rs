@@ -3979,65 +3979,287 @@ fn rollback_dry_run_says_when_it_cannot_read_the_host() {
     }
 }
 
-#[test]
-fn apply_asks_once_at_a_terminal() {
-    // `script` gives anvil a terminal; the answer arrives on it.
+/// `anvil apply <args> -c <cfg>` at a terminal (`script` provides one),
+/// answering `answer` to whatever it asks. `None` when there is no
+/// `script(1)`. Returns the exit code and everything the terminal showed.
+fn apply_at_a_terminal(
+    path: &std::ffi::OsStr,
+    cfg: &Path,
+    args: &str,
+    answer: &str,
+    env: &[(&str, &str)],
+) -> Option<(Option<i32>, String)> {
     if Command::new("script").arg("--version").output().is_err() {
         eprintln!("skipping: no script(1)");
-        return;
+        return None;
     }
+    // Paths travel in the environment: `script -c` runs a shell.
+    let mut c = Command::new("script");
+    c.args([
+        "-q",
+        "-e",
+        "-c",
+        &format!("\"$ANVIL_BIN\" apply {args} -c \"$ANVIL_CFG\""),
+        "/dev/null",
+    ])
+    .env("ANVIL_BIN", bin())
+    .env("ANVIL_CFG", cfg)
+    .env("PATH", path)
+    .env("FAKE_REGISTRY", "body")
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let mut child = c.spawn().unwrap();
+    use std::io::Write as _;
+    // Give the prompt time to appear before answering it.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // A run that asks nothing may have ended already: then nobody reads.
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{answer}\n").as_bytes());
+    let out = child.wait_with_output().unwrap();
+    Some((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
+#[test]
+fn apply_asks_once_at_a_terminal() {
     let cfg = one_host_cfg(&tmpdir(), "rm-tty.toml");
     // The second app's stored rollback is from an older anvil: the question
     // says so before anything runs.
-    for (answer, removed, code, version) in [
-        ("y", true, 0, "0.0.9"),
-        ("n", false, 0, env!("CARGO_PKG_VERSION")),
+    for (answer, removed, version) in [
+        ("y", true, "0.0.9"),
+        ("n", false, env!("CARGO_PKG_VERSION")),
     ] {
         let t = format!("rm-tty-{answer}");
         let path = left_rollback_shim_v(&t, &[("itsaplan", true)], SCRIPT, DONE_RUN, version);
-        // Paths travel in the environment: `script -c` runs a shell.
-        let mut child = Command::new("script")
-            .args([
-                "-q",
-                "-e",
-                "-c",
-                "\"$ANVIL_BIN\" apply -c \"$ANVIL_CFG\"",
-                "/dev/null",
-            ])
-            .env("ANVIL_BIN", bin())
-            .env("ANVIL_CFG", &cfg)
-            .env("PATH", &path)
-            .env("FAKE_REGISTRY", "body")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write as _;
-        // Give the prompt time to appear before answering it.
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("{answer}\n").as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
+        let Some((code, text)) = apply_at_a_terminal(&path, &cfg, "", answer, &[]) else {
+            return;
+        };
         let named = if version == env!("CARGO_PKG_VERSION") {
             "itsaplan".to_string()
         } else {
             format!("itsaplan (stored by anvil {version})")
         };
-        assert!(
-            text.contains(&format!(
-                "Remove apps that left the config ({named} from 10.0.0.9)? Their data is kept. [y/N]"
-            )),
-            "{answer}:\n{text}"
-        );
-        let log = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("log")).unwrap();
+        // #52: the plan, then one question for all of it.
+        let plan = text
+            .find("  sshd           ok")
+            .unwrap_or_else(|| panic!("{text}"));
+        let question = text
+            .find(&format!(
+                "Apply this plan to 1 host? It removes {named} from 10.0.0.9; their data is kept. [y/N]"
+            ))
+            .unwrap_or_else(|| panic!("{answer}:\n{text}"));
+        assert!(plan < question, "{text}");
+        assert_eq!(text.matches("[y/N]").count(), 1, "{text}");
+        let log = shim_log(&t);
         assert_eq!(log.contains("run\n"), removed, "{answer}: {log}");
-        assert_eq!(out.status.code(), Some(code), "{answer}:\n{text}");
+        // A no runs nothing: no removal, no record, no second probe.
+        assert_eq!(log.contains("record\n"), removed, "{answer}: {log}");
+        assert_eq!(text.contains("anvil: nothing applied"), !removed, "{text}");
+        assert_eq!(code, Some(0), "{answer}:\n{text}");
     }
+}
+
+#[test]
+fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() {
+    let cfg = one_host_cfg(&tmpdir(), "plan-tty.toml");
+    let drifted = "echo 'DRIFTED: PermitRootLogin'";
+    let late = "c=\"$(dirname \"$0\")/n\"; if [ -e \"$c\" ]; then echo 'DRIFTED: x'; \
+                else : > \"$c\"; echo 'OK: x'; fi";
+    // Every case at once: each waits on its own terminal.
+    let cases = [
+        ("plan-tty-y", drifted, "", "y"),
+        ("plan-tty-n", drifted, "", "n"),
+        ("plan-tty-empty", drifted, "", ""),
+        ("plan-tty-ok", "echo 'OK: x'", "", "n"),
+        ("plan-tty-yes", drifted, "--yes", "n"),
+        ("plan-tty-nocheck", drifted, "--no-check", "y"),
+        ("plan-tty-nocheck-n", drifted, "--no-check", "n"),
+        ("plan-tty-unknown", "echo boom >&2; exit 1", "", "n"),
+        ("plan-tty-late", late, "", "y"),
+        ("plan-tty-planned", drifted, "", "y"),
+    ];
+    let done: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = cases
+            .iter()
+            .map(|(t, probe, args, answer)| {
+                let cfg = &cfg;
+                s.spawn(move || {
+                    let path = registry_shim(t, probe, REC_OK, REC_OK, "echo 'CHANGED: x'");
+                    let r = apply_at_a_terminal(&path, cfg, args, answer, &[]);
+                    r.map(|(code, text)| (code, text, shim_log(t)))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let run = |t: &str, _: &str, _: &str, _: &str| {
+        let at = cases.iter().position(|c| c.0 == t).unwrap();
+        done[at].clone()
+    };
+    // Drift: the row says add (not recorded on this host), with its reason.
+    let Some((code, text, log)) = run("plan-tty-y", drifted, "", "y") else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("  sshd           add\r\n      - PermitRootLogin\r\n")
+            && text.contains("Apply this plan to 1 host? [y/N]"),
+        "{text}"
+    );
+    assert_eq!(
+        log, "list\nprobe\nprobe\nrecord\napply\n",
+        "the plan's probe, then apply's"
+    );
+    let (code, text, log) = run("plan-tty-n", drifted, "", "n").unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("anvil: nothing applied"), "{text}");
+    assert_eq!(log, "list\nprobe\n", "a no changes nothing");
+    // Anything but an explicit yes is a no.
+    let (_, _, log) = run("plan-tty-empty", drifted, "", "").unwrap();
+    assert_eq!(log, "list\nprobe\n");
+
+    // Nothing to change: no question; apply runs as before.
+    let (code, text, log) = run("plan-tty-ok", "echo 'OK: x'", "", "n").unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        !text.contains("[y/N]") && text.contains("  sshd           ok"),
+        "{text}"
+    );
+    assert_eq!(log, "list\nprobe\nprobe\nrecord\n");
+
+    // --yes: no plan, no question, no second probe pass.
+    let (code, text, log) = run("plan-tty-yes", drifted, "--yes", "n").unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        !text.contains("[y/N]") && !text.contains("- PermitRootLogin"),
+        "{text}"
+    );
+    assert_eq!(log, "list\nprobe\nrecord\napply\n");
+
+    // --no-check has no probes: every module is applied, after the question.
+    let (code, text, log) = run("plan-tty-nocheck", drifted, "--no-check", "y").unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("  sshd           apply\r\n      - not probed (--no-check)\r\n")
+            && text.contains("[y/N]"),
+        "{text}"
+    );
+    assert_eq!(log, "list\nrecord\napply\n");
+    let (_, _, log) = run("plan-tty-nocheck-n", drifted, "--no-check", "n").unwrap();
+    assert_eq!(log, "list\n");
+
+    // A failed probe is no "ok": the question is asked.
+    let (_, text, _) = run("plan-tty-unknown", "echo boom >&2; exit 1", "", "n").unwrap();
+    assert!(
+        text.contains("  sshd           unknown") && text.contains("[y/N]"),
+        "{text}"
+    );
+
+    // The plan is a forecast: a module that drifted after it is converged,
+    // and the report says so.
+    let (code, text, log) = run("plan-tty-late", late, "", "y").unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains("changed (drifted after the plan)"), "{text}");
+    assert_eq!(log, "list\nprobe\nprobe\nrecord\napply\n");
+    // Planned to change: no such note.
+    let (_, text, _) = run("plan-tty-planned", drifted, "", "y").unwrap();
+    assert!(!text.contains("drifted after the plan"), "{text}");
+}
+
+#[test]
+fn apply_at_a_terminal_asks_once_for_all_hosts_and_yes_never_removes() {
+    // Two hosts, in parallel: every plan first, then one question.
+    let fleet = fleet_cfg();
+    let path = registry_shim(
+        "plan-tty-fleet",
+        "echo 'DRIFTED: x'",
+        REC_OK,
+        REC_OK,
+        "echo 'CHANGED: x'",
+    );
+    let Some((code, text)) = apply_at_a_terminal(&path, &fleet, "--parallel 0", "y", &[]) else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(text.matches("[y/N]").count(), 1, "{text}");
+    let hosts = fleet_hosts(&fleet);
+    let question = text
+        .find(&format!("Apply this plan to {hosts} hosts? [y/N]"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        text[..question].matches("== host ").count() == hosts,
+        "{text}"
+    );
+
+    // --yes answers the question, but never removes an app (#52): that
+    // stays --remove-apps, and the pending removal is not a green run.
+    let cfg = one_host_cfg(&tmpdir(), "plan-tty-rm.toml");
+    let shim = |t: &str| left_rollback_shim(t, &[("itsaplan", true)], SCRIPT, DONE_RUN);
+    let (code, text) =
+        apply_at_a_terminal(&shim("plan-tty-yes-rm"), &cfg, "--yes", "y", &[]).unwrap();
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains(
+            "anvil: not removed from 10.0.0.9 (--yes does not remove apps; add --remove-apps): itsaplan"
+        ),
+        "{text}"
+    );
+    assert!(!shim_log("plan-tty-yes-rm").contains("run\n"));
+    let (code, text) = apply_at_a_terminal(
+        &shim("plan-tty-yes-rm-flag"),
+        &cfg,
+        "--yes --remove-apps",
+        "n",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(shim_log("plan-tty-yes-rm-flag").contains("run\n") && !text.contains("[y/N]"));
+    // --only never removes: the question does not offer it, and a yes
+    // leaves the app.
+    let (code, text) = apply_at_a_terminal(
+        &listing_shim(
+            "plan-tty-only",
+            &listing(&["itsaplan"]),
+            "echo 'DRIFTED: x'",
+            REC_OK,
+            REC_OK,
+            "echo 'CHANGED: x'",
+        ),
+        &cfg,
+        "--only sshd",
+        "y",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("Apply this plan to 1 host? [y/N]"), "{text}");
+    assert_eq!(
+        shim_log("plan-tty-only"),
+        "list\nprobe\nprobe\nrecord\napply\n"
+    );
+    // A machine format still gets a document when the answer is no.
+    let (code, text) =
+        apply_at_a_terminal(&shim("plan-tty-json-n"), &cfg, "--output json", "n", &[]).unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.trim_end().ends_with("[]"), "{text}");
+}
+
+/// How many hosts [`fleet_cfg`] names.
+fn fleet_hosts(cfg: &Path) -> usize {
+    std::fs::read_to_string(cfg)
+        .unwrap()
+        .matches("address")
+        .count()
 }
 
 #[test]
