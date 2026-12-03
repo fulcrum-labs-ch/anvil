@@ -5138,3 +5138,144 @@ fn rollback_of_a_module_clears_its_configured_items_and_names_the_rest() {
     let (_, _, _, log) = items_run("items-module-plain", &sshd, &["rollback"], &[]);
     assert_eq!(log, "hashes\nrollback sshd\n");
 }
+
+/// A host whose registry is real: every registry step but `run` executes
+/// against a state directory next to the shim (`ANVIL_STATE_DIR`), so the
+/// records, hashes and fingerprints are the ones anvil itself sends. Module
+/// scripts and stored rollbacks never run: probes drift, the rest reports a
+/// change.
+fn real_registry_shim(test: &str) -> (std::ffi::OsString, PathBuf) {
+    let body = r#"dir="$(dirname "$0")"
+case "$__reg" in
+run) echo run >> "$dir/log"; echo 'CHANGED: undone'; echo; echo 'anvil-registry: done' ;;
+?*) echo "$__reg" >> "$dir/log"; printf '%s\n' "$__in" | ANVIL_STATE_DIR="$dir/state" bash ;;
+*) case "$__in" in
+   'set +e'*) echo rollback >> "$dir/log"; echo 'CHANGED: x'; echo; echo 'anvil-registry: done' ;;
+   *__manifest=*) echo apply >> "$dir/log"; echo 'CHANGED: x' ;;
+   *) echo 'DRIFTED: x' ;;
+   esac ;;
+esac"#;
+    let path = fake_ssh(test, body);
+    (
+        path,
+        tmpdir().join(format!("shim-{test}")).join("state/applied"),
+    )
+}
+
+#[test]
+fn item_records_are_written_and_cleared_as_the_commands_send_them() {
+    // #51, end to end against real records: what `apply` records for an
+    // item is what the rollbacks later ask the host to forget.
+    let t = "items-real";
+    let (path, applied) = real_registry_shim(t);
+    let cfg = |name: &str, projects: &[&str]| {
+        let cfg = tmpdir().join(name);
+        let mut text = String::from(
+            "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[containers]\n",
+        );
+        for p in projects {
+            text += &format!(
+                "[containers.compose.{p}]\ncontent = \"services:\\n  web:\\n    image: nginx:1.27\\n\"\n"
+            );
+        }
+        std::fs::write(&cfg, text).unwrap();
+        cfg
+    };
+    let both = cfg("items-real-both.toml", &["git", "old"]);
+    let one = cfg("items-real-one.toml", &["git"]);
+    let run = |cfg: &Path, args: &[&str]| {
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args(args)
+            .arg("-c")
+            .arg(cfg)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let item = |key: &str| applied.join("containers/items").join(hex(key));
+    let (git, old) = (item("compose:git"), item("compose:old"));
+
+    // apply records each project under the module, before it converges.
+    let (code, out) = run(&both, &["apply"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(git.join("rollback.sh").is_file() && old.join("meta").is_file());
+    let shared = std::fs::read_to_string(applied.join("containers/rollback.sh")).unwrap();
+    assert!(shared.contains("\n# anvil-items: 1\n") && !shared.contains("compose/git"));
+
+    // The config drops a project: its record stays, and is listed from it.
+    let (code, out) = run(&one, &["apply"]);
+    assert_eq!(code, Some(1), "nobody decided the removal: {out}");
+    assert!(
+        old.is_dir() && out.contains("containers compose:old"),
+        "{out}"
+    );
+    let (code, out) = run(&one, &["check"]);
+    assert_eq!(code, Some(3), "{out}");
+
+    // rollback --item of the configured project: the fingerprint sent is
+    // the one recorded, so exactly that record goes.
+    let (code, out) = run(
+        &one,
+        &["rollback", "--only", "containers", "--item", "compose:git"],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!git.exists() && old.is_dir(), "only its own record: {out}");
+
+    // rollback of the module: the configured item's record goes with it; the
+    // dropped one holds the module's entry, and is named.
+    let (code, out) = run(&one, &["apply"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(git.is_dir());
+    let (code, out) = run(&one, &["rollback", "--only", "containers"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!git.exists() && old.is_dir(), "{out}");
+    assert!(
+        applied.join("containers/meta").is_file(),
+        "held by compose:old"
+    );
+    assert!(out.contains("still on the host: compose:old"), "{out}");
+
+    // The dropped item from its stored record, then the module is free to go.
+    let (code, out) = run(
+        &one,
+        &["rollback", "--only", "containers", "--item", "compose:old"],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!old.exists(), "{out}");
+    let (code, out) = run(&one, &["rollback", "--only", "containers"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!applied.join("containers").exists(), "{out}");
+
+    // apply --remove-apps removes the dropped project from its own record.
+    let (code, out) = run(&both, &["apply"]);
+    assert_eq!(code, Some(0), "{out}");
+    let (code, out) = run(&one, &["apply", "--remove-apps"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!old.exists() && git.is_dir(), "{out}");
+    assert!(
+        out.contains("containers compose:old changed (removed; kept: "),
+        "{out}"
+    );
+
+    // The whole section leaves: its item first, then the module's record.
+    let none = tmpdir().join("items-real-none.toml");
+    std::fs::write(
+        &none,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n",
+    )
+    .unwrap();
+    let (code, out) = run(&none, &["apply", "--remove-apps"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!applied.join("containers").exists(), "{out}");
+    assert!(
+        shim_log(t).ends_with("run\nforget\nrun\nforget\nrecord\napply\n"),
+        "{}",
+        shim_log(t)
+    );
+}
