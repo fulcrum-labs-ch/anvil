@@ -382,6 +382,31 @@ Step 3 as built, containers:
   projects' own commands (items follow the shared part); it reads only the
   compose files already on the host, so the result is the same.
 
+Step 3 as built, runners:
+
+- github_runner, persistent: `runner:<name>`, with its unit, hook, work
+  volume, registration and tree. A runner with a `remove_token` is recorded
+  `meta` only (#49), and then so is the module; one without is stored.
+- github_runner, ephemeral: `slot:<name>-<i>` per slot and `minter:<name>`
+  per runner (its minter script). Not `runner:` again: after a switch of
+  mode the other mode's items are then dropped items, and removed. Left
+  items are removed last key first, so a dropped runner's slots stop before
+  their minter goes.
+- forgejo_runner, ephemeral: `slot:<i>`. The persistent mode has no items
+  (its capacity is a line in `config.yml`) but is marked itemized, so a
+  switch to it can take over an entry that holds slots; those slots are
+  then listed as dropped. Its own converge still retires them, and their
+  rollback finds nothing left to do.
+- Rootless sandboxes: a slot's user (account, home, ids, linger, CPU
+  weight) belongs to the slot, so a dropped slot takes its user with it.
+  What the slots share (engine, helper packages, the user unit, the image
+  tar) stays shared.
+- A slot's rollback reloads systemd itself and stays as strict as before:
+  Forgejo runner ids still registered print `FAILED`, which keeps the
+  slot's record.
+- In a rollback of the whole module each slot is now undone whole (stopped,
+  then its volume and user) before the shared image goes.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.

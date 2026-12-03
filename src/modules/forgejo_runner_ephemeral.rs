@@ -468,52 +468,64 @@ impl ForgejoEphemeral<'_> {
         )
     }
 
-    fn rollback_first(&self) -> String {
-        let mut s = String::from("\n# rollback ephemeral forgejo runner slots\n");
-        for i in self.slots() {
-            // Stopping runs the minter's cleanup: sandbox, mount, stale runners.
-            let unit = shell_escape(&unit_name(i));
-            s.push_str(&format!(
-                "systemctl disable --now {unit} 2>/dev/null || true\n\
-                 rm -f /etc/systemd/system/multi-user.target.wants/{unit}\n\
-                 docker rm -fv {ctr} >/dev/null 2>&1 || true\n\
-                 ! mountpoint -q {mnt} || umount {mnt}\n",
-                ctr = shell_escape(&container(i)),
-                mnt = shell_escape(&mount_dir(i)),
+    /// Before slot `i` loses its files: stop it, its sandbox and its volume.
+    fn slot_rollback_first(&self, i: u32) -> String {
+        // Stopping runs the minter's cleanup: sandbox, mount, stale runners.
+        let unit = shell_escape(&unit_name(i));
+        let mut s = format!(
+            "\n# rollback ephemeral forgejo runner slot {i}\n\
+             systemctl disable --now {unit} 2>/dev/null || true\n\
+             rm -f /etc/systemd/system/multi-user.target.wants/{unit}\n\
+             docker rm -fv {ctr} >/dev/null 2>&1 || true\n\
+             ! mountpoint -q {mnt} || umount {mnt}\n",
+            ctr = shell_escape(&container(i)),
+            mnt = shell_escape(&mount_dir(i)),
+        );
+        if self.cfg.docker_rootless() {
+            s.push_str(&rootless_sandbox::umount(&slot_user(i)));
+        }
+        s
+    }
+
+    /// After slot `i` lost its files: its volume and, rootless, its user.
+    /// Does the whole job itself (it reloads systemd), so it also runs
+    /// alone, from the host's record (#51).
+    fn slot_rollback(&self, i: u32) -> String {
+        let img = shell_escape(&image_path(i));
+        let mut s = format!(
+            "\n# rollback ephemeral forgejo runner slot {i} volume\n\
+             systemctl daemon-reload 2>/dev/null || true\n\
+             rmdir {mnt} 2>/dev/null || true\n\
+             if [ -s {ids} ]; then\n\
+             \x20 printf '{MARK_FAILED} forgejo_runner: Forgejo runner ids %s still registered (listed in %s); \
+             delete them under Settings → Actions → Runners, then the file\\n' \"$(tr '\\n' ' ' <{ids})\" {ids}\n\
+             else\n\
+             \x20 rm -f {ids}\n\
+             fi\n\
+             if __anvil_created {img}; then\n\
+             \x20 rm -f {img}\n\
+             \x20 __anvil_forget {img}\n\
+             \x20 printf 'CHANGED: %s removed\\n' {img}\n\
+             fi\n",
+            mnt = shell_escape(&mount_dir(i)),
+            ids = shell_escape(&ids_path(i)),
+        );
+        if self.cfg.docker_rootless() {
+            s.push_str(&rootless_sandbox::slot_rollback(
+                "forgejo_runner",
+                &slot_user(i),
             ));
-            if self.cfg.docker_rootless() {
-                s.push_str(&rootless_sandbox::umount(&slot_user(i)));
-            }
         }
         s
     }
 
     fn rollback(&self) -> String {
         let mut s = format!(
-            "\n# rollback ephemeral forgejo runner image and slot volumes\n\
+            "\n# rollback ephemeral forgejo runner image\n\
              docker image ls {IMAGE_REPO} --format '{{{{.Repository}}}}:{{{{.Tag}}}}' 2>/dev/null | \
              xargs -r docker image rm >/dev/null 2>&1 || true\n\
              docker builder prune -af >/dev/null 2>&1 || true\n"
         );
-        for i in self.slots() {
-            let img = shell_escape(&image_path(i));
-            s.push_str(&format!(
-                "rmdir {mnt} 2>/dev/null || true\n\
-                 if [ -s {ids} ]; then\n\
-                 \x20 printf '{MARK_FAILED} forgejo_runner: Forgejo runner ids %s still registered (listed in %s); \
-                 delete them under Settings → Actions → Runners, then the file\\n' \"$(tr '\\n' ' ' <{ids})\" {ids}\n\
-                 else\n\
-                 \x20 rm -f {ids}\n\
-                 fi\n\
-                 if __anvil_created {img}; then\n\
-                 \x20 rm -f {img}\n\
-                 \x20 __anvil_forget {img}\n\
-                 \x20 printf 'CHANGED: %s removed\\n' {img}\n\
-                 fi\n",
-                mnt = shell_escape(&mount_dir(i)),
-                ids = shell_escape(&ids_path(i)),
-            ));
-        }
         // The bridge is ours alone: a rule on it is anvil's.
         let ufw = format!(
             "! command -v ufw >/dev/null 2>&1 || ufw delete {} >/dev/null 2>&1 || true\n",
@@ -541,12 +553,7 @@ impl ForgejoEphemeral<'_> {
             conf = shell_escape(TOKEN_PATH.trim_end_matches("/api-token")),
         ));
         if self.cfg.docker_rootless() {
-            s.push_str(&rootless_sandbox::rollback(
-                "forgejo_runner",
-                IMAGE_TAR,
-                IMAGE_TAR_TAG,
-                &self.slot_users(),
-            ));
+            s.push_str(&rootless_sandbox::rollback(IMAGE_TAR, IMAGE_TAR_TAG));
         } else if self.owns_engine {
             s.push_str(&format!(
                 // The local include is restored by now; load the profile without it.
@@ -562,7 +569,9 @@ impl ForgejoEphemeral<'_> {
     /// every sandbox mounts read-only.
     pub fn declaration(&self, install: ManagedCommand) -> Declaration {
         let token = self.cfg.api_token.as_deref().unwrap_or_default();
-        let mut decl = Declaration::new("forgejo_runner").secret(token);
+        // Each slot is an item (#51): a capacity lowered leaves the slots
+        // above it on record, to be removed from.
+        let mut decl = Declaration::new("forgejo_runner").itemized().secret(token);
         if token.is_empty() {
             decl = decl.command(Self::token_missing());
         }
@@ -576,12 +585,10 @@ impl ForgejoEphemeral<'_> {
         if rootless {
             // Root's Docker only builds the image; jobs never touch it.
             let (cmds, unit) = rootless_sandbox::host(
-                "forgejo_runner",
                 self.docker_distro,
                 &self.slot_users(),
                 USER_UNIT_PATH,
                 self.user_unit_content(),
-                self.ci_cpu_weight,
             );
             decl = decl.installs(&["Docker (rootless)"]);
             for c in cmds {
@@ -633,7 +640,15 @@ impl ForgejoEphemeral<'_> {
         let disk = self.cfg.sandbox_disk();
         let bytes = size_bytes(disk).unwrap_or(0);
         for i in self.slots() {
-            decl = decl
+            let mut part = Declaration::new("forgejo_runner");
+            if rootless {
+                for cmd in
+                    rootless_sandbox::slot("forgejo_runner", &slot_user(i), self.ci_cpu_weight)
+                {
+                    part = part.command(cmd);
+                }
+            }
+            part = part
                 .command(loop_image(
                     format!("forgejo runner slot {i} sandbox volume ({disk})"),
                     &image_path(i),
@@ -648,7 +663,10 @@ impl ForgejoEphemeral<'_> {
                     self.unit_content(i),
                     "0644",
                     "root:root",
-                ));
+                ))
+                .rollback_first(self.slot_rollback_first(i))
+                .rollback_script(self.slot_rollback(i));
+            decl = decl.item(format!("slot:{i}"), part);
         }
         // A new minter, image or token takes effect from each slot's
         // next job. Only its own unit change or a stopped slot restarts it,
@@ -690,8 +708,7 @@ impl ForgejoEphemeral<'_> {
         } else {
             ("true".into(), String::new())
         };
-        decl.rollback_first(self.rollback_first())
-            .rollback_script(self.rollback())
+        decl.rollback_script(self.rollback())
             .guarded_reload(ReloadGuard {
                 describe: "forgejo runner minters".into(),
                 validate: format!("{{ {validate}; }} && {}", entries.join(" && ")),
@@ -735,7 +752,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// The module as one declaration, slots included.
     fn decl(c: &ForgejoRunnerSection, owns: bool) -> Declaration {
+        items(c, owns).whole()
+    }
+
+    /// The declaration with its slots as items (#51).
+    fn items(c: &ForgejoRunnerSection, owns: bool) -> Declaration {
         eph(c, false, owns).declaration(ManagedCommand::new("binary", "true", "true"))
     }
 
@@ -1100,6 +1123,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_slot_is_an_item_that_rolls_back_alone() {
+        // #51: a capacity lowered leaves slots that keep registering
+        // runners unless their own record can stop them.
+        let d = items(&cfg(""), true);
+        assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["slot:1", "slot:2"]);
+        let two = d.render_item_rollback("slot:2").unwrap();
+        for own in [
+            "# rollback ephemeral forgejo runner slot 2\n",
+            "systemctl disable --now 'anvil-forgejo-runner-2.service'",
+            "docker rm -fv 'anvil-forgejo-runner-2'",
+            "# rollback: /etc/systemd/system/anvil-forgejo-runner-2.service",
+            "# rollback ephemeral forgejo runner slot 2 volume\n",
+            "systemctl daemon-reload",
+            "if __anvil_created '/var/lib/anvil-ci/forgejo-runner-2.img'; then",
+            "Forgejo runner ids %s still registered",
+        ] {
+            assert!(two.contains(own), "{own}\n{two}");
+        }
+        assert!(
+            !two.contains("forgejo-runner-1") && !two.contains("image ls"),
+            "{two}"
+        );
+        assert!(!two.contains(NETWORK) && !two.contains(MINTER), "{two}");
+        // What the slots share stays shared: image, minter, token, network.
+        let shared = d.render_shared_rollback();
+        assert!(shared.contains("image ls") && shared.contains(MINTER) && shared.contains(NETWORK));
+        assert!(
+            !shared.contains("systemctl disable --now 'anvil-forgejo-runner-"),
+            "{shared}"
+        );
+        // Rootless: the slot's user is the slot's, commands and rollback.
+        let d = items(&cfg(RL), true);
+        assert!(d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let user = slot_user(2);
+        let part = &d.items()[1].part;
+        assert!(part.commands.iter().any(|c| c.describe.contains(&user)));
+        assert!(!d
+            .commands
+            .iter()
+            .any(|c| c.describe.contains(&format!("{user} "))));
+        let two = d.render_item_rollback("slot:2").unwrap();
+        assert!(two.contains(&user) && !two.contains(&slot_user(1)), "{two}");
+        // The shared part undoes no slot user (its reload still asks
+        // whether each configured slot is busy).
+        let created = format!("user:{user}");
+        assert!(two.contains(&created) && !d.render_shared_rollback().contains(&created));
+    }
+
+    #[test]
     fn rollback_stops_slots_first_then_removes_image_and_volumes() {
         let d = decl(&cfg(""), true);
         let rb = d.render_rollback();
@@ -1111,7 +1185,10 @@ pub(crate) mod tests {
         let vol = rb
             .find("if __anvil_created '/var/lib/anvil-ci/forgejo-runner-2.img'; then")
             .unwrap();
-        assert!(stop < rm && rm < img && img < vol);
+        // Each slot is undone whole (stopped, then its volume) before what
+        // the slots share goes.
+        assert!(stop.max(rm) < vol && vol < img, "last slot first");
+        assert!(rm < stop);
         assert!(rb.contains("rm -f '/var/lib/anvil-ci/forgejo-runner-1.ids'\n"));
         assert!(rb.contains(
             "! mountpoint -q '/var/lib/anvil-ci/forgejo-runner-2.mnt' || umount '/var/lib/anvil-ci/forgejo-runner-2.mnt'\n"

@@ -804,28 +804,65 @@ impl Ephemeral<'_> {
         )
     }
 
+    /// Before the files go, for what the slots share: nothing but Podman's
+    /// sandbox profile, once every slot stopped.
     fn rollback_first(&self) -> String {
-        let mut s = String::from("\n# rollback ephemeral github runner slots\n");
-        for (name, i) in self.slots() {
-            let unit = shell_escape(&unit_name(name, i));
-            let mnt = shell_escape(&mount_dir(name, i));
-            s.push_str(&format!(
-                "systemctl disable --now {unit} 2>/dev/null || true\n\
-                 rm -f /etc/systemd/system/multi-user.target.wants/{unit}\n\
-                 {eng} rm -fv {ctr} >/dev/null 2>&1 || true\n\
-                 ! mountpoint -q {mnt} || umount {mnt}\n",
-                eng = self.eng(),
-                ctr = shell_escape(&container(name, i)),
-            ));
-            if self.rootless() {
-                s.push_str(&rootless_sandbox::umount(&slot_user(name, i)));
-            }
+        if !self.podman() {
+            return String::new();
         }
-        if self.podman() {
-            // Unloaded while its file exists; no sandbox uses it any more.
-            s.push_str(&format!(
-                "if [ -f {p} ] && aa-enabled -q 2>/dev/null; then apparmor_parser -R {p} >/dev/null 2>&1 || true; fi\n",
-                p = shell_escape(AA_SANDBOX_PATH),
+        // Unloaded while its file exists; no sandbox uses it any more.
+        format!(
+            "\n# rollback ephemeral github runner sandbox profile\n\
+             if [ -f {p} ] && aa-enabled -q 2>/dev/null; then apparmor_parser -R {p} >/dev/null 2>&1 || true; fi\n",
+            p = shell_escape(AA_SANDBOX_PATH),
+        )
+    }
+
+    /// Before slot `i` of `name` loses its files: stop it, its sandbox and
+    /// its volume.
+    fn slot_rollback_first(&self, name: &str, i: u32) -> String {
+        let unit = shell_escape(&unit_name(name, i));
+        let mnt = shell_escape(&mount_dir(name, i));
+        let mut s = format!(
+            "\n# rollback ephemeral github runner slot {slot}\n\
+             systemctl disable --now {unit} 2>/dev/null || true\n\
+             rm -f /etc/systemd/system/multi-user.target.wants/{unit}\n\
+             {eng} rm -fv {ctr} >/dev/null 2>&1 || true\n\
+             ! mountpoint -q {mnt} || umount {mnt}\n",
+            slot = slot(name, i),
+            eng = self.eng(),
+            ctr = shell_escape(&container(name, i)),
+        );
+        if self.rootless() {
+            s.push_str(&rootless_sandbox::umount(&slot_user(name, i)));
+        }
+        s
+    }
+
+    /// After slot `i` of `name` lost its files: its volume and, rootless,
+    /// its user. Does the whole job itself (it reloads systemd), so it also
+    /// runs alone, from the host's record (#51).
+    fn slot_rollback(&self, name: &str, i: u32) -> String {
+        let img = shell_escape(&image_path(name, i));
+        // Stopping ran the cleanup that deleted its runners; leftovers expire at GitHub.
+        let mut s = format!(
+            "\n# rollback ephemeral github runner slot {slot} volume\n\
+             systemctl daemon-reload 2>/dev/null || true\n\
+             rmdir {mnt} 2>/dev/null || true\n\
+             rm -f {ids}\n\
+             if __anvil_created {img}; then\n\
+             \x20 rm -f {img}\n\
+             \x20 __anvil_forget {img}\n\
+             \x20 printf 'CHANGED: %s removed\\n' {img}\n\
+             fi\n",
+            slot = slot(name, i),
+            mnt = shell_escape(&mount_dir(name, i)),
+            ids = shell_escape(&format!("{IMAGE_DIR}/github-runner-{}.ids", slot(name, i))),
+        );
+        if self.rootless() {
+            s.push_str(&rootless_sandbox::slot_rollback(
+                "github_runner",
+                &slot_user(name, i),
             ));
         }
         s
@@ -834,34 +871,14 @@ impl Ephemeral<'_> {
     fn rollback(&self) -> String {
         let (eng, repo) = (self.eng(), self.repo());
         let mut s = format!(
-            "\n# rollback ephemeral github runner image and slot volumes\n\
+            "\n# rollback ephemeral github runner image\n\
              {eng} image ls {repo} --format '{{{{.Repository}}}}:{{{{.Tag}}}}' 2>/dev/null | \
              xargs -r {eng} image rm >/dev/null 2>&1 || true\n\
              {prune} >/dev/null 2>&1 || true\n",
             prune = self.prune(),
         );
-        for (name, i) in self.slots() {
-            let img = shell_escape(&image_path(name, i));
-            // Stopping ran the cleanup that deleted its runners; leftovers expire at GitHub.
-            s.push_str(&format!(
-                "rmdir {mnt} 2>/dev/null || true\n\
-                 rm -f {ids}\n\
-                 if __anvil_created {img}; then\n\
-                 \x20 rm -f {img}\n\
-                 \x20 __anvil_forget {img}\n\
-                 \x20 printf 'CHANGED: %s removed\\n' {img}\n\
-                 fi\n",
-                mnt = shell_escape(&mount_dir(name, i)),
-                ids = shell_escape(&format!("{IMAGE_DIR}/github-runner-{}.ids", slot(name, i))),
-            ));
-        }
         if self.rootless() {
-            s.push_str(&rootless_sandbox::rollback(
-                "github_runner",
-                IMAGE_TAR,
-                IMAGE_TAR_TAG,
-                &self.slot_users(),
-            ));
+            s.push_str(&rootless_sandbox::rollback(IMAGE_TAR, IMAGE_TAR_TAG));
         }
         if self.podman() || self.rootless() {
             s.push_str(&format!(
@@ -906,12 +923,10 @@ impl Ephemeral<'_> {
         }
         if self.rootless() {
             let (cmds, unit) = rootless_sandbox::host(
-                "github_runner",
                 self.docker_distro,
                 &self.slot_users(),
                 USER_UNIT_PATH,
                 self.user_unit_content(),
-                self.ci_cpu_weight,
             );
             let mut decl = decl.installs(&["Docker (rootless)"]);
             for c in cmds {
@@ -925,9 +940,12 @@ impl Ephemeral<'_> {
     pub fn declaration(&self) -> Declaration {
         let c = self.cfg;
         let key = c.app_key.as_deref().unwrap_or_default().trim_end();
+        // Each slot is an item (#51), and each runner's minter: a capacity
+        // lowered, or a runner dropped, leaves a record to remove it by.
         let decl = self
             .engine(
                 Declaration::new("github_runner")
+                    .itemized()
                     .secret(key)
                     .command(Self::tools()),
             )
@@ -964,8 +982,29 @@ impl Ephemeral<'_> {
             ));
         }
         let (disk, bytes) = (c.sandbox_disk(), size_bytes(c.sandbox_disk()).unwrap_or(0));
+        // The minter before its slots: left items are removed last key
+        // first, so a dropped runner's slots stop before their minter goes.
+        for name in c.runners.keys() {
+            decl = decl.item(
+                format!("minter:{name}"),
+                Declaration::new("github_runner").file(ManagedFile::new(
+                    minter_path(name),
+                    self.minter_content(name),
+                    "0700",
+                    "root:root",
+                )),
+            );
+        }
         for (name, i) in self.slots() {
-            decl = decl
+            let mut part = Declaration::new("github_runner");
+            if self.rootless() {
+                for cmd in
+                    rootless_sandbox::slot("github_runner", &slot_user(name, i), self.ci_cpu_weight)
+                {
+                    part = part.command(cmd);
+                }
+            }
+            part = part
                 .command(loop_image(
                     format!("runner {} sandbox volume ({disk})", slot(name, i)),
                     &image_path(name, i),
@@ -980,15 +1019,10 @@ impl Ephemeral<'_> {
                     self.unit_content(name, i),
                     "0644",
                     "root:root",
-                ));
-        }
-        for name in c.runners.keys() {
-            decl = decl.file(ManagedFile::new(
-                minter_path(name),
-                self.minter_content(name),
-                "0700",
-                "root:root",
-            ));
+                ))
+                .rollback_first(self.slot_rollback_first(name, i))
+                .rollback_script(self.slot_rollback(name, i));
+            decl = decl.item(format!("slot:{}", slot(name, i)), part);
         }
         // A new minter, image or key takes effect from each slot's next
         // job (the minter re-reads them). Only a slot's own unit change, a
@@ -1187,7 +1221,13 @@ mod tests {
         }
     }
 
+    /// The module as one declaration, slots and minters included.
     fn decl(extra: &str) -> Declaration {
+        items(extra).whole()
+    }
+
+    /// The declaration with its slots and minters as items (#51).
+    fn items(extra: &str) -> Declaration {
         GithubRunnerModule::new(cfg(extra)).declaration()
     }
 
@@ -1575,6 +1615,90 @@ esac
         let m = eph(&c, false).minter_content("ci");
         assert!(m.contains("img='/var/lib/anvil-ci'/github-runner-$name.img\n"));
         assert!(m.contains("mnt='/var/lib/anvil-ci'/github-runner-$name.mnt\n"));
+    }
+
+    #[test]
+    fn every_slot_and_minter_is_an_item_that_rolls_back_alone() {
+        // #51: lowering capacity, or dropping a runner, leaves slots that
+        // keep minting runners unless their own record can stop them.
+        let d = items("capacity = 2\nsandbox_disk = \"10G\"");
+        assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["minter:ci", "slot:ci-1", "slot:ci-2"]);
+        // Sorted last key first, a dropped runner's slots go before its minter.
+        let mut order = keys.clone();
+        order.sort();
+        order.reverse();
+        assert_eq!(order, ["slot:ci-2", "slot:ci-1", "minter:ci"]);
+
+        let two = d.render_item_rollback("slot:ci-2").unwrap();
+        for own in [
+            "# rollback ephemeral github runner slot ci-2\n",
+            "systemctl disable --now 'anvil-github-runner-ci-2.service'",
+            "docker rm -fv 'anvil-github-runner-ci-2'",
+            "# rollback: /etc/systemd/system/anvil-github-runner-ci-2.service",
+            "# rollback ephemeral github runner slot ci-2 volume\n",
+            "systemctl daemon-reload",
+            "if __anvil_created '/var/lib/anvil-ci/github-runner-ci-2.img'; then",
+        ] {
+            assert!(two.contains(own), "{own}\n{two}");
+        }
+        assert!(!two.contains("ci-1") && !two.contains("image ls"), "{two}");
+        assert!(!two.contains(&minter_path("ci")), "{two}");
+        // Stopped before its unit file goes, its volume after.
+        let at = |needle: &str| two.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("systemctl disable --now") < at("# rollback: /etc/systemd"));
+        assert!(at("# rollback: /etc/systemd") < at("slot ci-2 volume"));
+        // The minter is one file, and its rollback nothing else.
+        let minter = d.render_item_rollback("minter:ci").unwrap();
+        assert!(
+            minter.contains(&minter_path("ci")) && !minter.contains("systemctl"),
+            "{minter}"
+        );
+        // What the slots share stays shared: the image, the key, the engine.
+        let shared = d.render_shared_rollback();
+        assert!(shared.contains("image ls") && shared.contains(KEY_PATH));
+        assert!(!shared.contains("systemctl disable --now"), "{shared}");
+        // The whole module: every slot stopped before the image goes.
+        let whole = d.render_rollback();
+        assert!(
+            whole.rfind("slot ci-1 volume").unwrap()
+                < whole
+                    .find("# rollback ephemeral github runner image")
+                    .unwrap()
+        );
+
+        // Rootless: the slot's user is the slot's, commands and rollback.
+        let d = items(RL);
+        assert!(d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let user = slot_user("ci", 2);
+        let part = &d
+            .items()
+            .iter()
+            .find(|i| i.key == "slot:ci-2")
+            .unwrap()
+            .part;
+        assert!(part.commands.iter().any(|c| c.describe.contains(&user)));
+        assert!(!d
+            .commands
+            .iter()
+            .any(|c| c.describe.contains(&format!("{user} "))));
+        let two = d.render_item_rollback("slot:ci-2").unwrap();
+        assert!(!two.contains(&slot_user("ci", 1)), "{two}");
+        // The shared part undoes no slot user (its reload still asks
+        // whether each configured slot is busy).
+        let created = format!("user:{user}");
+        assert!(two.contains(&created) && !d.render_shared_rollback().contains(&created));
+        // Podman: its sandbox profile is unloaded once, with the shared part.
+        let d = GithubRunnerModule::new(cfg("capacity = 2\nsandbox_runtime = \"podman\""))
+            .engine(crate::config::Engine::Podman)
+            .declaration();
+        assert!(d.overlaps().is_empty(), "{:?}", d.overlaps());
+        assert!(d.render_shared_rollback().contains("apparmor_parser -R"));
+        assert!(!d
+            .render_item_rollback("slot:ci-1")
+            .unwrap()
+            .contains("apparmor_parser"));
     }
 
     #[test]
