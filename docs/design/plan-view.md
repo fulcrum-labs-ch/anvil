@@ -91,7 +91,8 @@ One row per module in the selection, plus every left module and left item:
 | `change` | in the plan, drifted, recorded; the `DRIFTED:` reasons follow |
 | `ok` | in the plan, aligned |
 | `unknown` | the probe failed. When a module earlier in the order is `add` or `change`, the row says it is probed again after that one |
-| `remove` | a left app or app item that this apply removes (#39, #51) |
+| `remove` | a left app or app item that this apply removes once confirmed (#39, #51) |
+| `pending` | a left app or app item this run will not remove: `--only` is given, or it is recorded `meta` only. The row says why and what removes it (a run without `--only`; the section put back and `rollback --only`). Counts as drift, as #39's pending removals do |
 | `keep` | a left baseline/engine module or access item: reported, never touched by `apply` |
 | `clean-up` | a left no-rollback module or unknown id (#39's acknowledgement) |
 
@@ -101,7 +102,7 @@ One row per module in the selection, plus every left module and left item:
 - The plan does not show file contents; a `change` row of a module with
   diffable files ends with `anvil diff --only <module>`.
 - `--only` narrows the rows to the selection; left modules are still listed
-  as today, and are never `remove` under `--only` (#39).
+  as today; a left app is `pending`, never `remove`, under `--only` (#39).
 - `--no-check` has no probes: every module shows `apply (not probed)`.
 
 ### `check`
@@ -120,7 +121,7 @@ One row per module in the selection, plus every left module and left item:
 | Terminal, no `--yes` | one read-only probe pass over the selection (as `check`), the plan, one question: "Apply this plan to 2 hosts? [y/N]". It replaces the removal question; yes also removes. Then apply runs as today |
 | Terminal, `--yes` | no question; removals still need `--remove-apps`, as today |
 | No terminal | unchanged: no extra pass, no question; the plan is not printed |
-| Plan with nothing but `ok` rows | "nothing to do", no question, exit 0 |
+| Plan with nothing but `ok` rows | no question; apply runs as today, so its own probe per module still catches drift that appeared after the plan |
 | `--dry-run` | unchanged: offline scripts. `anvil check` is the online preview |
 | `--parallel` | all hosts' plans first, one question, then the fan-out (as #39's removals) |
 
