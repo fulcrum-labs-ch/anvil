@@ -3843,6 +3843,15 @@ fn every_registry_step_must_finish_before_rollback_acts_on_it() {
             vec![("FAKE_FORGET", "exit 0")],
             "could not clear its record: the delete step did not complete",
         ),
+        (
+            "st-forget-items",
+            "itsaplan",
+            vec![(
+                "FAKE_FORGET",
+                "echo 'anvil-registry: kept, it still holds items'; echo 'anvil-registry: done'",
+            )],
+            "rolled back, but its record on the host was kept: it still holds item records",
+        ),
     ] {
         let (code, v_, reason) = left_with(t, "rollback", id, &env, v);
         assert_eq!(code, Some(1), "{t}: {v_}");

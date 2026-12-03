@@ -304,10 +304,16 @@ One PR each, after this design is accepted.
 
 Step 1 as built (two PRs: the engine, then the registry):
 
-- The commit point is the module's `meta`, not a header in `rollback.sh`:
-  a module recorded `meta` only has no script to carry one. `meta` gains
-  `items=1`, written last; item directories under a module whose `meta`
-  lacks it are staged and discarded by the next record, and never listed.
+- The commit point is the last rename of the record: the module's
+  `rollback.sh` carrying `# anvil-items: 1`, or, for a module recorded
+  `meta` only, its `meta` carrying `items=1`. Until then the old script,
+  which still covers the items, stays in charge; item directories under an
+  uncommitted entry are staged, never listed, and discarded by the next
+  record.
+- A record that does not write items (an anvil or module without them)
+  refuses, failing closed, to overwrite an entry whose items are committed.
+- An `items` directory that cannot be read fails the listing and counts as
+  holding items for delete and forget.
 - A module marks itself itemized (`Declaration::itemized`) even while its
   config names no item, so dropping its last item still leaves that item's
   record to report.

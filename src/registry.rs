@@ -16,6 +16,25 @@ pub const DONE: &str = "anvil-registry: done";
 /// Header line of a stored rollback naming the accounts its `users` guard
 /// checks against the login account.
 pub const GUARD_HEADER: &str = "# anvil-guard-accounts:";
+/// Header line of an itemized module's stored rollback (#51): its items are
+/// stored apart, and this script is the shared part only. Written last, the
+/// script carrying it commits the layout; see [`COMMITTED`].
+pub const ITEMS_HEADER: &str = "# anvil-items: 1";
+
+/// Shell helpers for an entry `$1`. `__committed`: its items count, because
+/// the layout was committed: by the stored script's [`ITEMS_HEADER`], or by
+/// `items=1` in `meta` for an entry without a script. `__has_items`: it has
+/// an `items` directory that is not empty, or that cannot be read.
+const COMMITTED: &str = "__committed() {\n\
+  if [ -f \"$1/rollback.sh\" ] && [ ! -L \"$1/rollback.sh\" ]; then grep -qxF '# anvil-items: 1' \"$1/rollback.sh\"\n\
+  else grep -qsxF 'items=1' \"$1/meta\"; fi\n\
+}\n\
+__has_items() {\n\
+  [ -e \"$1/items\" ] || [ -L \"$1/items\" ] || return 1\n\
+  [ -r \"$1/items\" ] && [ -x \"$1/items\" ] || return 0\n\
+  __l=$(ls -A -- \"$1/items\") || return 0\n\
+  [ -n \"$__l\" ]\n\
+}\n";
 
 /// One module's registry entry, rendered once per run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +99,13 @@ fn item_dir(key: &str) -> String {
 pub fn stored_rollback(decl: &Declaration) -> String {
     let rb = decl.render_shared_rollback();
     let (first, rest) = rb.split_once('\n').unwrap_or((&rb, ""));
+    let items = if decl.itemized {
+        format!("{ITEMS_HEADER}\n")
+    } else {
+        String::new()
+    };
     format!(
-        "{first}\n{GUARD_HEADER} {}\n{rest}",
+        "{first}\n{GUARD_HEADER} {}\n{items}{rest}",
         decl.guard_accounts.join(" ")
     )
 }
@@ -169,37 +193,47 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
     };
     // `rollback.sh` (or none) and `meta`, each through a temp file renamed
     // over the old one, in the directory `$<var>`.
-    let write = |var: &str, script: &Option<String>, rollback: &str, extra: &str, class: &str| {
-        let mut w = match script {
-            Some(script) => format!(
-                "__t=$(mktemp \"${var}/.rollback.XXXXXX\")\n\
+    let script_of = |var: &str, script: &Option<String>| match script {
+        Some(script) => format!(
+            "__t=$(mktemp \"${var}/.rollback.XXXXXX\")\n\
                  printf '%s' {b64} | base64 -d > \"$__t\"\n\
                  chmod 0600 \"$__t\"\n\
                  mv -f \"$__t\" \"${var}/rollback.sh\"\n",
-                b64 = shell_escape(&crate::engine::b64(script)),
-            ),
-            None => format!("rm -f \"${var}/rollback.sh\"\n"),
-        };
-        w.push_str(&format!(
+            b64 = shell_escape(&crate::engine::b64(script)),
+        ),
+        None => format!("rm -f \"${var}/rollback.sh\"\n"),
+    };
+    let meta_of = |var: &str, rollback: &str, extra: &str, class: &str| {
+        format!(
             "__t=$(mktemp \"${var}/.meta.XXXXXX\")\n\
              printf 'version=%s\\napplied_at=%s\\nclass=%s\\nconfig=%s\\nrollback_sha256=%s\\n{extra}' {version} \"$__at\" {class} {config} \"{sum}\" > \"$__t\"\n\
              chmod 0600 \"$__t\"\n\
              mv -f \"$__t\" \"${var}/meta\"\n",
             sum = fingerprint(rollback),
-        ));
-        w
+        )
     };
+    s.push_str(COMMITTED);
     for e in entries {
         let class = shell_escape(e.class);
         s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(&e.id)));
         s.push_str(&refuse("__e"));
         s.push_str("mkdir -p \"$__e\"\n");
-        if e.itemized {
-            // Items found under a module whose meta does not say `items=1`
-            // were staged by a record that never finished, so never applied:
-            // discard them. The module's meta, written last, commits the layout.
+        if !e.itemized {
+            // Never drop the commit of items this record does not write.
             s.push_str(
-                "grep -qsxF 'items=1' \"$__e/meta\" || rm -rf -- \"$__e/items\"\n\
+                "if __committed \"$__e\" && __has_items \"$__e\"; then\n\
+                 \x20 echo \"anvil: $__e holds item records this anvil does not write; refusing\" >&2; exit 1\n\
+                 fi\n",
+            );
+            s.push_str(&script_of("__e", &e.script));
+            s.push_str(&meta_of("__e", &e.rollback, "", &class));
+            continue;
+        }
+        {
+            // Items under an entry whose layout is not committed were staged
+            // by a record that never finished, so never applied: discard them.
+            s.push_str(
+                "__committed \"$__e\" || rm -rf -- \"$__e/items\"\n\
                  [ ! -L \"$__e/items\" ] || { echo \"anvil: $__e/items is a symlink; refusing\" >&2; exit 1; }\n\
                  mkdir -p \"$__e/items\"\n",
             );
@@ -207,11 +241,21 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
                 s.push_str(&format!("__i=\"$__e/items\"/{}\n", item_dir(&i.key)));
                 s.push_str(&refuse("__i"));
                 s.push_str("mkdir -p \"$__i\"\n");
-                s.push_str(&write("__i", &i.script, &i.rollback, "", &class));
+                s.push_str(&script_of("__i", &i.script));
+                s.push_str(&meta_of("__i", &i.rollback, "", &class));
             }
         }
-        let extra = if e.itemized { "items=1\\n" } else { "" };
-        s.push_str(&write("__e", &e.script, &e.rollback, extra, &class));
+        // The commit is the last rename: the script with its header, or, for
+        // an entry without one, `meta`. Until then the old script, which
+        // covers the items, stays in charge.
+        let meta = meta_of("__e", &e.rollback, "items=1\\n", &class);
+        if e.script.is_some() {
+            s.push_str(&meta);
+            s.push_str(&script_of("__e", &e.script));
+        } else {
+            s.push_str(&script_of("__e", &e.script));
+            s.push_str(&meta);
+        }
     }
     s.push_str(&format!("printf '%s\\n' {}\n", shell_escape(DONE)));
     s
@@ -256,6 +300,7 @@ pub fn parse_hashes(stdout: &str, ids: &[&str]) -> Vec<(String, String)> {
 /// `[github_runner]`) covers more than the one that ran, so it is kept.
 pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     let mut s = prologue("delete");
+    s.push_str(COMMITTED);
     s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
     s.push_str("if [ -d \"$__e\" ]; then\n");
     s.push_str(LOCK);
@@ -263,7 +308,7 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     s.push_str(&format!(
         "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ] \\\n\
          \x20 && grep -qsxF \"rollback_sha256={sum}\" \"$__e/meta\" \\\n\
-         \x20 && [ -z \"$(ls -A \"$__e/items\" 2>/dev/null)\" ]; then rm -rf -- \"$__e\"; fi\n\
+         \x20 && ! __has_items \"$__e\"; then rm -rf -- \"$__e\"; fi\n\
          fi\n\
          printf '%s\\n' {done}\n",
         hash = shell_escape(hash),
@@ -278,12 +323,13 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
 /// the acknowledgement of an entry anvil cannot undo.
 pub fn render_forget(id: &str, hash: &str) -> String {
     let mut s = prologue("forget");
+    s.push_str(COMMITTED);
     s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
     s.push_str("if [ -d \"$__e\" ] && [ ! -L \"$__e\" ]; then\n");
     s.push_str(LOCK);
     s.push_str(ENTRY_HASH);
     s.push_str(&format!(
-        "if [ -n \"$(ls -A \"$__e/items\" 2>/dev/null)\" ]; then printf '%s\\n' {items_kept}\n\
+        "if __has_items \"$__e\"; then printf '%s\\n' {items_kept}\n\
          elif [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ]; then rm -rf -- \"$__e\"\n\
          else printf '%s\\n' {kept}; fi\n\
          fi\n\
@@ -394,6 +440,7 @@ pub fn render_run(id: &str, hash: &str) -> String {
 /// is there but not a plain directory fails: it is not a fresh host.
 pub fn render_list() -> String {
     let mut s = prologue("list");
+    s.push_str(COMMITTED);
     s.push_str(&format!(
         "if [ -L \"$__d\" ] || {{ [ -e \"$__d\" ] && [ ! -d \"$__d\" ]; }}; then\n\
          \x20 echo \"anvil: $__d is not a directory\" >&2\n\
@@ -425,9 +472,10 @@ pub fn render_list() -> String {
          \x20 __read \"$__e\"\n\
          \x20 __en=$__n\n\
          \x20 printf 'entry %s %s %s %s\\n' \"$__n\" \"$__m\" \"$__r\" \"$__h\"\n\
-         \x20 # Items count only once the module's meta committed them (#51).\n\
-         \x20 if [ ! -L \"$__e\" ] && [ ! -L \"$__e/meta\" ] && grep -qsxF 'items=1' \"$__e/meta\" \\\n\
-         \x20\x20 && [ -d \"$__e/items\" ] && [ ! -L \"$__e/items\" ]; then\n\
+         \x20 # Items count only once their layout was committed (#51).\n\
+         \x20 if [ ! -L \"$__e\" ] && __committed \"$__e\" && [ -d \"$__e/items\" ] && [ ! -L \"$__e/items\" ]; then\n\
+         \x20\x20 {{ [ -r \"$__e/items\" ] && [ -x \"$__e/items\" ] && ls -A -- \"$__e/items\" > /dev/null; }} \\\n\
+         \x20\x20\x20 || {{ echo \"anvil: cannot read $__e/items\" >&2; exit 1; }}\n\
          \x20\x20 for __i in \"$__e/items\"/* \"$__e/items\"/.[!.]* \"$__e/items\"/..?*; do\n\
          \x20\x20\x20 [ -d \"$__i\" ] || [ -L \"$__i\" ] || continue\n\
          \x20\x20\x20 __read \"$__i\"\n\
@@ -608,13 +656,21 @@ mod tests {
         let rec = render_record(&[&e], std::path::Path::new("c.toml"));
         let item = rec.find("items\"/6163636f756e743a616c696365").unwrap();
         let meta = rec.rfind("mv -f \"$__t\" \"$__e/meta\"").unwrap();
-        assert!(item < meta, "{rec}");
-        assert!(rec.contains("items=1"));
+        let script = rec.rfind("mv -f \"$__t\" \"$__e/rollback.sh\"").unwrap();
+        // The script carrying the header is renamed last: the commit.
+        assert!(item < meta && meta < script, "{rec}");
+        assert!(rec.contains("items=1\\n'") && shared.contains(&format!("\n{ITEMS_HEADER}\n")));
         // Without items nothing changes.
         let plain = Entry::new(&Declaration::new("users").rollback_script(":\n"), "access");
         assert!(!plain.itemized && plain.items.is_empty());
+        assert!(!plain.script.clone().unwrap().contains(ITEMS_HEADER));
         let rec = render_record(&[&plain], std::path::Path::new("c.toml"));
-        assert!(!rec.contains("items"), "{rec}");
+        assert!(
+            !rec.contains("items=1\\n'") && !rec.contains("/items\"/"),
+            "{rec}"
+        );
+        // ... but it refuses to drop the commit of items it does not write.
+        assert!(rec.contains("holds item records this anvil does not write"));
     }
 
     #[test]
@@ -852,7 +908,7 @@ mod tests {
             .find(
                 "= 'abc' ] \\\n  && grep -qsxF \"rollback_sha256=$(printf '%s' 'eA==' | base64 -d \
                  | sha256sum | cut -d' ' -f1)\" \"$__e/meta\" \\\n  \
-                 && [ -z \"$(ls -A \"$__e/items\" 2>/dev/null)\" ]; then rm -rf -- \"$__e\"; fi",
+                 && ! __has_items \"$__e\"; then rm -rf -- \"$__e\"; fi",
             )
             .unwrap();
         assert!(s.contains("__e=\"$__d\"/'sshd'"));

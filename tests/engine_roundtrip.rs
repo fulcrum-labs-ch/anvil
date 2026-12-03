@@ -1042,6 +1042,7 @@ fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
         completed, parse_items, render_delete, render_forget, render_list, render_record,
         stored_rollback, Entry, ITEMS_KEPT,
     };
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     if !ready() {
         return;
@@ -1123,6 +1124,43 @@ fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
     let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
     assert!(completed(ok, &out) && out.contains(ITEMS_KEPT), "{out}");
     assert!(Path::new(&applied).exists());
+
+    // A record that does not write items refuses to drop their commit.
+    let plain = Entry::new(&Declaration::new("demo").rollback_script(":\n"), "app");
+    let (ok, out) = registry_run(&state, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(
+        !ok && !completed(ok, &out),
+        "a record dropping committed items must fail: {out}"
+    );
+    assert_eq!(items().len(), 2);
+
+    // An items directory that cannot be read fails the listing, and is
+    // treated as holding items by delete and forget.
+    let dir = format!("{applied}/items");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let (ok, out) = registry_run(&state, &render_list());
+    assert!(!completed(ok, &out), "{out}");
+    let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
+    assert!(completed(ok, &out) && out.contains(ITEMS_KEPT), "{out}");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // A first conversion interrupted after meta, before the script with
+    // its header: the old script stays in charge and the items are staged.
+    let state2 = format!("{}/state", scratch("items-interrupted"));
+    let (ok, _) = registry_run(&state2, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(ok);
+    let e2 = format!("{state2}/applied/demo");
+    fs::create_dir_all(format!("{e2}/items/{}", hex("project:a"))).unwrap();
+    fs::write(
+        format!("{e2}/items/{}/rollback.sh", hex("project:a")),
+        ":\n",
+    )
+    .unwrap();
+    let mut meta = fs::read_to_string(format!("{e2}/meta")).unwrap();
+    meta.push_str("items=1\n");
+    fs::write(format!("{e2}/meta"), meta).unwrap();
+    let (ok, out) = registry_run(&state2, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).is_empty(), "{out}");
 }
 
 fn hex(s: &str) -> String {

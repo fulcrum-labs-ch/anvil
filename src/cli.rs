@@ -2479,6 +2479,12 @@ fn forget_hash(
         {
             Err("its record changed since it was read, so it was kept".into())
         }
+        Ok(out)
+            if registry::completed(out.success(), &out.stdout)
+                && out.stdout.contains(registry::ITEMS_KEPT) =>
+        {
+            Err("it still holds item records, so it was kept".into())
+        }
         Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(()),
         Ok(out) if out.success() => Err("the delete step did not complete".into()),
         Ok(out) => Err(remote_error(&out)),
