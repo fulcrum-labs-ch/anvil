@@ -190,7 +190,7 @@ $ anvil apply -c fresh-vps-cis.toml --only fail2ban
   fail2ban       changed
 ```
 
-`check` exits 1 when anything drifted, so it works as a cron job or CI gate:
+`check` exits 3 when anything drifted (1 if it could not probe), so it works as a cron job or CI gate:
 
 ```console
 $ anvil check -c fresh-vps-cis.toml || echo "drift!"

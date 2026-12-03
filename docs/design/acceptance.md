@@ -186,7 +186,7 @@ lifeline is open.
 anvil apply -c $WORK/cis.toml --output json
 anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to change
 anvil score -c $WORK/cis.toml --output json      # prints the Lynis index
-anvil status -c $WORK/cis.toml
+anvil status -c $WORK/cis.toml   # deprecated; warns on stderr
 anvil report -c $WORK/cis.toml --check
 ```
 
@@ -262,7 +262,7 @@ locked (`even_deny_root` is unset), and `ops` uses keys, not PAM passwords.
 
 ```bash
 ssh ops@<host> sudo -n bash -s <<< "printf '# anvil acceptance: hand edit\n' >> /etc/sysctl.d/99-anvil-kernel.conf"
-anvil check -c $WORK/cis.toml   # exit 1, kernel drifted
+anvil check -c $WORK/cis.toml   # exit 3, kernel drifted
 anvil diff  -c $WORK/cis.toml   # the file listed as "modify"
 anvil apply -c $WORK/cis.toml   # kernel changed
 anvil check -c $WORK/cis.toml   # exit 0
@@ -434,7 +434,7 @@ ssh -p 2222 ops@<host> 'sudo -n ufw delete allow 22/tcp'      # e) gate: close t
 anvil rollback -c $WORK/port.toml --only <every module but users>   # f)
 ssh $SSH -p 22 ops@<host> true; ... ss -Htln 'sport = :22'    # g) gate: back on 22
 # host.toml -> ops@22
-anvil check -c $WORK/cis.toml                                 # h) exit 1: drift after rollback
+anvil check -c $WORK/cis.toml                                 # h) exit 3: drift after rollback
 ```
 
 **Host:**

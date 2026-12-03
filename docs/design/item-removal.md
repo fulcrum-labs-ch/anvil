@@ -197,7 +197,7 @@ no longer in the config:
 | Command | Left item of an app | Left item of an access or hardening module |
 |---|---|---|
 | `apply` | in the same prompt as left apps; `--remove-apps` removes it; no terminal and no flag: non-zero exit; `--only` never removes | reported; never removed |
-| `check` | drift (exit 1), like a left app | reported; exit 1 for a left `account:`, `keys:` or headscale `authkey:` item, otherwise exit code unchanged (see Decisions) |
+| `check` | drift (exit 3), like a left app | reported; exit 3 for a left `account:`, `keys:` or headscale `authkey:` item, otherwise exit code unchanged (see Decisions) |
 | `status`, `diff` | listed | listed |
 | `rollback --only <module>` (module in the plan) | runs the rendered script, which covers the configured items only; left items are named in the output with their `--item` command | same |
 | `rollback --only <module> --item <key>` | runs that item's stored script (or the rendered part when the item is configured) | same: while the module is in the config, this is the only way an access item is removed. Once the whole module left the config, `rollback --only <module>` removes all its recorded items too (below) |
@@ -298,7 +298,7 @@ Taken by the owner on 2026-12-03, as recommended.
 |---|---|
 | The model | D: items with disjoint paths, one stored script each, recorded before the change and forgotten only after a verified removal. |
 | Selecting one item in `rollback` | `--only <module> --item <kind:name>`, with exactly one module. Names may contain `.`, so the module-id syntax cannot carry them. |
-| A dropped account with sudo, or dropped keys | Reported like any access item, with its sudo and key lines, and `check` **exits 1** for a left `account:` or `keys:` item: unlike a kept sshd drop-in, it is access the config no longer grants. The same for a dropped headscale key. |
+| A dropped account with sudo, or dropped keys | Reported like any access item, with its sudo and key lines, and `check` **exits 3** for a left `account:` or `keys:` item: unlike a kept sshd drop-in, it is access the config no longer grants. The same for a dropped headscale key. |
 | Firewall rules | Today neither apply nor rollback deletes a ufw rule. A dropped `allow`/`deny` becomes a `rule:` item, reported, and deleted only by `rollback --only firewall --item`, or by `rollback --only firewall` once the whole section left the config (that names every recorded rule). A rule another configured module still declares is kept. The rule that keeps the SSH port open stays. |
 | Item kinds in v1 | As in the table under Items (not asked separately; the implementation PRs follow it). coding_agents and tls later (below). |
 

@@ -116,7 +116,7 @@ Two different wishes, two different ways:
     in CI it needs `--remove-apps`, and without it `apply` exits `1` while
     the removal is pending. Removal runs the rollback the host stored when the
     app was applied: units and files go, **secrets go**, data (volumes,
-    databases, repositories) is kept. `check` exits `1` until it is gone.
+    databases, repositories) is kept. `check` exits `3` until it is gone.
   - **Access, hardening and engine modules** (`sshd`, `firewall`, `users`,
     `kernel`, `docker`, …) are listed as left in place: anvil never takes
     those off a host because a section is missing. Undo one by name:

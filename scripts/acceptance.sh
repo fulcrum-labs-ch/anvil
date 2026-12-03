@@ -1091,7 +1091,7 @@ drift() {
   local rc=0
   rsudo "$OPS" 22 "printf '# anvil acceptance: hand edit\n' >> /etc/sysctl.d/99-anvil-kernel.conf"
   ff check -c "$WORK/cis.toml" --output json --timeout "$TIMEOUT" > "$WORK/drift-check.json" || rc=$?
-  want_rc 1 "$rc" && assert_status "$WORK/drift-check.json" kernel drifted || return 1
+  want_rc 3 "$rc" && assert_status "$WORK/drift-check.json" kernel drifted || return 1
   ff diff -c "$WORK/cis.toml" --output json --timeout "$TIMEOUT" > "$WORK/drift-diff.json"
   if [[ $DRY == 0 ]]; then
     jq -e '.[0].files[] | select(.path == "/etc/sysctl.d/99-anvil-kernel.conf" and .change == "modify")' \
@@ -1101,7 +1101,7 @@ drift() {
   rc=0; ff check -c "$WORK/cis.toml" --output json --timeout "$TIMEOUT" > "$WORK/drift-check2.json" || rc=$?
   want_rc 0 "$rc"
 }
-step "drift: hand edit -> check 1, diff shows it, apply fixes, check 0" drift
+step "drift: hand edit -> check 3, diff shows it, apply fixes, check 0" drift
 
 # 6. Opt-in module stages: apply, converged, own checks, rollback --only.
 if [[ $CONTAINERS == 1 ]]; then
@@ -1452,9 +1452,9 @@ host "$OPS" 22
 after_rollback() {
   local rc=0
   ff check -c "$WORK/cis.toml" --output json --timeout "$TIMEOUT" > "$WORK/rollback-check.json" || rc=$?
-  show_modules "$WORK/rollback-check.json"; want_rc 1 "$rc"
+  show_modules "$WORK/rollback-check.json"; want_rc 3 "$rc"
 }
-step "after rollback: check reports drift (exit 1)" after_rollback
+step "after rollback: check reports drift (exit 3)" after_rollback
 step "re-apply CIS on 22" apply_ok cis.toml final
 step "final: re-apply ok, check 0, diff empty" converged cis.toml final
 step "remove the hand-added ufw rule for $NEW_PORT" rssh "$OPS" 22 sudo -n ufw delete allow "$NEW_PORT/tcp"
