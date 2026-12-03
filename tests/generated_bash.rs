@@ -223,7 +223,7 @@ fn rollback_diff_and_score_scripts_parse_under_bash_n() {
     let paths: Vec<String> = plan
         .modules
         .iter()
-        .flat_map(|m| m.declaration().files.into_iter().map(|f| f.path))
+        .flat_map(|m| m.declaration().whole().files.into_iter().map(|f| f.path))
         .collect();
     let read = read_files_script(&paths);
     if let Err(err) = bash_parse_ok(&read) {
@@ -234,6 +234,27 @@ fn rollback_diff_and_score_scripts_parse_under_bash_n() {
     let audit = lynis::audit_script();
     if let Err(err) = bash_parse_ok(&audit) {
         panic!("lynis audit script failed bash -n:\n{err}\n---\n{audit}");
+    }
+}
+
+#[test]
+fn every_part_of_a_module_owns_its_state_alone() {
+    // #51: an item's stored rollback is safe only while no other part of the
+    // module claims its paths or resources; and the shared and item rollbacks
+    // the registry will store must parse.
+    let plan = Plan::build(&wide_config()).expect("plan");
+    for m in &plan.modules {
+        let decl = m.declaration();
+        assert_eq!(decl.overlaps(), Vec::<String>::new(), "module {}", m.id());
+        let items = decl.items.iter().map(|i| decl.render_item_rollback(&i.key));
+        for script in std::iter::once(Some(decl.render_shared_rollback())).chain(items) {
+            let script = script.expect("item rollback");
+            if bash_available() {
+                if let Err(err) = bash_parse_ok(&script) {
+                    panic!("module {} part rollback failed bash -n:\n{err}", m.id());
+                }
+            }
+        }
     }
 }
 
@@ -250,7 +271,7 @@ fn diff_contract_desired_content_survives_into_script() {
     let plan = Plan::build(&cfg).expect("plan");
     let mut checked_files = 0;
     for m in &plan.modules {
-        let decl = m.declaration();
+        let decl = m.declaration().whole();
         let apply = decl.render_apply();
         for f in &decl.files {
             let Some(content) = f.static_content() else {
