@@ -127,7 +127,7 @@ except coding_agents and tls, see Out of scope):
 | beszel | `hub:<address>` | delete that address's ufw rule |
 | users | `account:<name>` | delete the sudoers drop-in; the account and home stay, as in today's rollback |
 | users | `keys:<name>` | restore or delete the account's `authorized_keys`. Its own item, so emptying the key list of an account that stays leaves a left `keys:` item, not an active file nobody records |
-| firewall | `rule:<rule>` | delete the rule (new; see Decisions). One ufw rule can be declared by two modules (a `[[firewall.allow]]` and a beszel hub rule share the same spec), which no per-declaration gate sees: before it runs, the control plane checks the plan, and a rule that a configured module still declares is kept, with that module named in the output |
+| firewall | `rule:<rule>` | delete the rule (new; see Decisions). One ufw rule can be declared by two modules (a `[[firewall.allow]]` and a beszel hub rule share the same spec), which no per-declaration gate sees. A `rule:` item's and a `hub:` item's `meta` list the ufw rule specs they own. Before a rule item runs, the control plane checks every other owner: a configured module that declares the rule, and every recorded item entry not yet removed (a left beszel `hub:` item too). The rule is deleted only by the removal of its last owner; until then it is kept, with the other owner named in the output |
 | headscale | `authkey:<name>` | delete its files and expire the key (expiring is new: today's rollback does not touch keys) |
 
 ### State written at apply
@@ -158,8 +158,13 @@ except coding_agents and tls, see Out of scope):
   a header `# anvil-items: 1`. Item entries of a module whose script lacks
   the header are ignored (not listed, never run): the older script still
   covers those items. So an apply interrupted between the renames leaves
-  exactly one script in charge of each path, and the next apply finishes
-  the split.
+  exactly one script in charge of each path.
+- **Staged entries are discarded, not adopted.** The record step runs to the
+  end before any converge, so item entries found under a module whose
+  script lacks the header were staged by an interrupted split and never
+  applied. The next record step deletes them first, then writes the items of
+  its own plan and commits the header. An item that the interrupted split
+  staged and the next config omits is therefore never reported as left.
 - **Safe to run twice.** An item's rollback must succeed as a no-op when it
   already ran: a record kept because the delete step was lost (or an
   external step succeeded without its marker) is then cleared by a retry.
