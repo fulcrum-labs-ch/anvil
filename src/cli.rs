@@ -29,15 +29,25 @@ use crate::ssh;
 /// once per fleet — the first host to reach it runs it (holding the lock, so
 /// `--parallel` never races `hcloud`) and every other host reuses its output.
 /// Each host still decides for itself whether to reach it (safety skips).
+/// What each local script returned, by its text. Process-wide: one process
+/// runs one command, and within it one pass over the fleet at a time
+/// ([`forget_local_runs`] separates two).
+static LOCAL_RUNS: Mutex<BTreeMap<String, std::result::Result<ssh::RemoteOutput, String>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Forget what local scripts returned so far. Between `apply`'s plan pass
+/// and the apply itself (#52): the plan is a forecast, and a probe it ran
+/// must not answer for the probe that decides whether to converge.
+fn forget_local_runs() {
+    LOCAL_RUNS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
 fn exec_script(
     host: &HostSpec,
     script: &str,
     local: bool,
     timeout: Option<Duration>,
 ) -> crate::error::Result<ssh::RemoteOutput> {
-    // shortcut: process-wide memo, correct because one process runs one command.
-    static LOCAL_RUNS: Mutex<BTreeMap<String, std::result::Result<ssh::RemoteOutput, String>>> =
-        Mutex::new(BTreeMap::new());
     if !local {
         return ssh::run(host, script, timeout);
     }
@@ -1304,6 +1314,8 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             .into_iter()
             .map(|h| h.left.unwrap_or_else(|| Ok(Vec::new())))
             .collect();
+        // The apply probes again: a local module's plan probe is not reused.
+        forget_local_runs();
         (lefts, Some(plans))
     };
     nothing_to_do(&plan, lefts.iter())?;

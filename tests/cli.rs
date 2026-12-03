@@ -4254,6 +4254,56 @@ fn apply_at_a_terminal_asks_once_for_all_hosts_and_yes_never_removes() {
     assert!(text.trim_end().ends_with("[]"), "{text}");
 }
 
+#[test]
+fn apply_probes_a_local_module_again_after_the_plan() {
+    // #52: a module that runs on the operator's machine (hetzner) keeps one
+    // result per script for the whole fleet. The plan's probe must not be
+    // that result for the apply: aligned in the plan, drifted by the time
+    // apply reaches it, it is converged.
+    let cfg = tmpdir().join("plan-tty-local.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n\
+         [hetzner]\nserver_name = \"s\"\nfirewall_name = \"f\"\n",
+    )
+    .unwrap();
+    let t = "plan-tty-local";
+    let path = registry_shim(t, "echo 'OK: x'", REC_OK, REC_OK, "echo 'OK: x'");
+    // Local runs spawn `bash -s` from PATH: the first probe is aligned, every
+    // later one drifted; an apply script converges. Every other bash use
+    // (the ssh shim's own shebang) goes to the real one.
+    let shim_dir = tmpdir().join(format!("shim-{t}"));
+    let fake_bash = shim_dir.join("bash");
+    std::fs::write(
+        &fake_bash,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" != -s ]; then exec /bin/bash \"$@\"; fi\n\
+             in=$(cat)\nn='{calls}'\n\
+             case \"$in\" in *__manifest=*) echo apply >> \"$n\"; echo 'CHANGED: done'; exit 0 ;; esac\n\
+             if [ -e \"$n\" ]; then echo probe >> \"$n\"; echo 'DRIFTED: rules'; \
+             else echo probe >> \"$n\"; echo 'OK: aligned'; fi\n",
+            calls = shim_dir.join("local-calls").display()
+        ),
+    )
+    .unwrap();
+    set_mode(&fake_bash, 0o755);
+    let Some((code, text)) = apply_at_a_terminal(&path, &cfg, "", "n", &[]) else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("  hetzner        ok"),
+        "the plan saw it aligned: {text}"
+    );
+    assert!(!text.contains("[y/N]"), "nothing to ask: {text}");
+    assert!(
+        text.contains("hetzner        changed (drifted after the plan)"),
+        "{text}"
+    );
+    let calls = std::fs::read_to_string(shim_dir.join("local-calls")).unwrap();
+    assert_eq!(calls, "probe\nprobe\napply\n");
+}
+
 /// How many hosts [`fleet_cfg`] names.
 fn fleet_hosts(cfg: &Path) -> usize {
     std::fs::read_to_string(cfg)
