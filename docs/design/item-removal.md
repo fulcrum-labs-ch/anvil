@@ -407,14 +407,20 @@ Step 3 as built, firewall:
   module once the whole section left the config.
 - Who else needs a rule is asked on the host. Every part's `owns` claims
   are written to its `meta` (`owns=ufw:<rule>`); a rule's rollback reads the
-  registry and keeps the rule while another record owns it: a module still
-  applied (caddy claims its ports), or another item (a beszel `hub:` rule
-  with the same source and port). The script is told its own record
-  (`ANVIL_ITEM_RECORD`) to leave it out; without that it keeps the rule.
-  beszel's `hub:` items use the same rollback.
-- An allow that covers a port sshd listens on is never deleted, whatever
-  the records say. A port list or service name cannot be compared and is
-  kept too.
+  registry and keeps the rule while a record of **another** module owns a
+  rule it satisfies: a module still applied (caddy claims its ports), or an
+  item (a beszel `hub:` rule with the same source and port). The match is
+  the one the modules detect a rule by, so an `allow 443` still holds an
+  `allow 443/tcp`. The module's own records do not count: within one module
+  a rule belongs to one item, the one being undone, so a rollback of the
+  whole beszel module deletes its rules. beszel's `hub:` items use the same
+  rollback.
+- An allow whose port sshd uses is never deleted, whatever the records
+  say: the ports in sshd's configuration, those it or its socket unit
+  listens on now (a changed port is not live until sshd reloads), and the
+  one the rollback's own connection came in on. A port list or service
+  name cannot be compared and is kept; so is any rule when no SSH port can
+  be found at all.
 - The control plane does not check owners itself (the design had it
   there): the host's registry is the only place that knows every record,
   including those of modules this config no longer has.

@@ -3076,8 +3076,9 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                         items: registry::Entry::new(&decl, class)
                             .items
                             .into_iter()
-                            .filter(|i| decl.items().iter().any(|d| d.key == i.key && !d.detached))
-                            .map(|i| (i.key, i.rollback))
+                            .zip(decl.items())
+                            .filter(|(_, item)| !item.detached)
+                            .map(|(i, _)| (i.key, i.rollback))
                             .collect(),
                         itemized: decl.itemized,
                     },
@@ -3452,10 +3453,12 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
             .into_iter()
             .find(|i| i.key == key)?
             .rollback;
-        // Its own record, by name: the script may ask who else owns
-        // what it would delete.
-        let sent = registry::item_record_env(id, key) + &d.rollback_prelude() + &script;
-        Some((sent, d.redact(&script), guard, stored))
+        Some((
+            d.rollback_prelude() + &script,
+            d.redact(&script),
+            guard,
+            stored,
+        ))
     });
     if let Some((_, _, guard, _)) = &configured {
         if let Some(h) = cfg.hosts().iter().find(|h| guard.contains(&h.user)) {

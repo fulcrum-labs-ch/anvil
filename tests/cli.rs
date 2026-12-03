@@ -4163,7 +4163,7 @@ answer() { if [ -n "$1" ]; then eval "$1"; exit; fi; }
 ok='anvil-registry: done'
 case "$__reg" in
 list) say list; answer "${FAKE_LIST:-}"; echo "$ok" ;;
-hashes) say hashes; printf '%s\t%s\n' containers HASH users HASH; echo "$ok" ;;
+hashes) say hashes; printf '%s\t%s\n' containers HASH users HASH firewall HASH; echo "$ok" ;;
 show) say show; answer "${FAKE_SHOW:-}"; echo 'script HASH SCRIPT'; echo "$ok" ;;
 run) say run; answer "${FAKE_RUN:-}"; echo 'CHANGED: undone'; echo; echo "$ok" ;;
 forget) say forget; answer "${FAKE_FORGET:-}"; echo "$ok" ;;
@@ -5304,38 +5304,28 @@ fn a_firewall_rule_is_only_deleted_by_its_own_rollback() {
         &[],
     );
     assert_eq!(code, Some(0), "{out}");
-    assert!(
-        !log.contains("forget-items"),
-        "its rules were not undone: {log}"
-    );
-    // By name: rendered from the config, told its own record, and then
-    // only that record is forgotten.
-    let told = format!(
-        "case \"$__in\" in *'export ANVIL_ITEM_RECORD=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"/'\"'firewall'\"'/items/{}'*) \
-         echo 'CHANGED: x'; echo; echo 'anvil-registry: done' ;; *) echo 'FAILED: not told its record'; exit 1 ;; esac",
-        hex(key)
-    );
+    // No forget-items: its rules were not undone, so their records stay
+    // (and with them the module's entry, which the delete step keeps).
+    assert_eq!(log, "hashes\nlist\nrollback firewall\ndelete\n");
+    // By name: rendered from the config, and then only that record is
+    // forgotten.
     let (code, out, _, log) = items_run(
         "items-fw-rule",
         &cfg,
         &["rollback", "--only", "firewall", "--item", key],
-        &[("FAKE_ROLLBACK", told.as_str())],
+        &[],
     );
     assert_eq!(code, Some(0), "{out}");
     assert_eq!(
         log,
         format!("rollback firewall\nforget-items {}\n", hex(key))
     );
-    // --dry-run shows the rule's rollback, not the path it is sent with.
+    // --dry-run shows the rule's own rollback.
     let (_, shown, _, _) = items_run(
         "items-fw-dry",
         &cfg,
         &["rollback", "--only", "firewall", "--item", key, "--dry-run"],
         &[],
     );
-    assert!(
-        shown.contains("ufw delete allow '8443'/'tcp'")
-            && !shown.contains("export ANVIL_ITEM_RECORD"),
-        "{shown}"
-    );
+    assert!(shown.contains("ufw delete allow '8443'/'tcp'"), "{shown}");
 }

@@ -1391,15 +1391,13 @@ fn an_item_is_shown_run_and_forgotten_by_itself() {
 }
 
 #[test]
-fn an_item_record_lists_what_it_owns_and_its_script_is_told_where_it_is() {
-    use fulcrum_anvil::registry::{
-        completed, item_record_env, parse_show, render_record, render_run_item, render_show_item,
-        rollback_completed, Entry,
-    };
+fn a_record_lists_what_its_parts_own() {
+    use fulcrum_anvil::registry::{completed, render_record, Entry};
     use std::path::Path;
     if !ready() {
         return;
     }
+    // #51: a ufw rule's rollback reads these lines to see who else needs it.
     let state = format!("{}/state", scratch("item-owns"));
     let decl = Declaration::new("demo")
         .rollback_script(":\n")
@@ -1408,34 +1406,23 @@ fn an_item_record_lists_what_it_owns_and_its_script_is_told_where_it_is() {
             "rule:a",
             Declaration::new("demo")
                 .owns("ufw:allow 8443/tcp")
-                .rollback_script("printf 'OK: record=%s\\n' \"${ANVIL_ITEM_RECORD:-none}\"\n"),
+                .owns("it's")
+                .rollback_script(":\n"),
         );
     let e = Entry::new(&decl, "access");
     let (ok, out) = registry_run(&state, &render_record(&[&e], Path::new("h.toml")));
     assert!(completed(ok, &out), "{out}");
     let item = format!("{state}/applied/demo/items/{}", hex("rule:a"));
-    let meta = |p: &str| fs::read_to_string(format!("{p}/meta")).unwrap();
-    assert!(meta(&item).lines().any(|l| l == "owns=ufw:allow 8443/tcp"));
-    assert!(meta(&format!("{state}/applied/demo"))
-        .lines()
-        .any(|l| l == "owns=ufw:allow 80/tcp"));
-    assert!(!meta(&item).contains("allow 80/tcp"));
-    // The stored script runs with its own record's path.
-    let (_, out) = registry_run(&state, &render_show_item("demo", "rule:a"));
-    let (hash, _) = parse_show(&out).unwrap();
-    let (ok, out) = registry_run(&state, &render_run_item("demo", "rule:a", &hash));
-    assert!(rollback_completed(ok, &out), "{out}");
-    assert!(out.contains(&format!("OK: record={item}\n")), "{out}");
-    // The path the control plane sends ahead of a rendered item rollback
-    // is the same one.
-    let (ok, out) = registry_run(
-        &state,
-        &format!(
-            "{}printf '%s\\n' \"$ANVIL_ITEM_RECORD\"\n",
-            item_record_env("demo", "rule:a")
-        ),
-    );
-    assert!(ok && out.trim() == item, "{out}");
+    let owns = |p: &str| -> Vec<String> {
+        fs::read_to_string(format!("{p}/meta"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("owns="))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(owns(&item), ["ufw:allow 8443/tcp", "it's"]);
+    assert_eq!(owns(&format!("{state}/applied/demo")), ["ufw:allow 80/tcp"]);
 }
 
 fn hex(s: &str) -> String {

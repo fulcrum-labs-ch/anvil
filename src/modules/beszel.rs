@@ -467,13 +467,13 @@ impl BeszelModule {
     /// #51: port and source are the rule, so changing either leaves the old
     /// rule as an item the config dropped), the `ufw show added` needle and
     /// the spec.
-    fn scoped_rules(&self, port: u16, from: &[String]) -> Vec<(String, String, String)> {
+    fn scoped_rules(&self, port: u16, from: &[String]) -> Vec<(u16, String, String, String)> {
         if from.is_empty() {
             if !self.tailscale {
                 return Vec::new();
             }
             let spec = format!("allow in on tailscale0 to any port {port} proto tcp");
-            return vec![(format!("hub:{port}/tailscale0"), spec.clone(), spec)];
+            return vec![(port, format!("hub:{port}/tailscale0"), spec.clone(), spec)];
         }
         from.iter()
             .map(|from| {
@@ -486,6 +486,7 @@ impl BeszelModule {
                 let conv = rule_converge("allow", &rule);
                 let spec = conv.strip_prefix("ufw ").unwrap_or(&conv).to_string();
                 (
+                    port,
                     format!("hub:{port}/{from}"),
                     rule_needle("allow", &rule),
                     spec,
@@ -499,12 +500,12 @@ impl BeszelModule {
     pub fn firewall_rules(&self) -> Vec<(String, String)> {
         self.rules()
             .into_iter()
-            .map(|(_, needle, spec)| (needle, spec))
+            .map(|(_, _, needle, spec)| (needle, spec))
             .collect()
     }
 
     /// [`BeszelModule::firewall_rules`] with each rule's item key first.
-    fn rules(&self) -> Vec<(String, String, String)> {
+    fn rules(&self) -> Vec<(u16, String, String, String)> {
         let c = &self.cfg;
         let mut v = Vec::new();
         if c.agent && !c.hub && !c.outbound() {
@@ -526,12 +527,19 @@ impl BeszelModule {
     fn firewall_items(&self) -> Vec<(String, Declaration)> {
         self.rules()
             .into_iter()
-            .map(|(key, needle, spec)| {
-                // Deleted only while no other anvil record owns the same
-                // rule (a `[[firewall.allow]]` with the same source and port).
+            .map(|(port, key, needle, spec)| {
+                // Deleted only while no other module's record owns the same
+                // rule (a `[[firewall.allow]]` with the same source and port)
+                // and sshd does not use its port: after a port move the old
+                // one may be sshd's by now.
                 let part = Declaration::new("beszel")
                     .owns(format!("ufw:{needle}"))
-                    .rollback_script(super::ufw_rule_rollback("beszel", &needle, &spec, None))
+                    .rollback_script(super::ufw_rule_rollback(
+                        "beszel",
+                        &needle,
+                        &spec,
+                        Some(&port.to_string()),
+                    ))
                     .command(ManagedCommand::new(
                     format!("firewall {needle} (beszel)"),
                     format!(
@@ -1124,13 +1132,15 @@ mod tests {
             alone.contains("ufw delete allow from '192.0.2.7' to any port '45876' proto 'tcp'")
                 && alone.contains("__n='allow from 192.0.2.7 to any port 45876 proto tcp'")
                 && alone.contains("OK: beszel firewall rule %s is not there")
-                && alone.contains("still needs it"),
+                && alone.contains("still needs it")
+                // After a port move the old port may be sshd's by now.
+                && alone.contains("__ufw_ssh '45876'"),
             "{alone}"
         );
         assert!(
             !alone.contains("10.0.0.5")
                 && !alone.contains("userdel")
-                && !alone.contains("systemctl"),
+                && !alone.contains("systemctl stop"),
             "{alone}"
         );
         // The module's own rollback deletes no rule; the whole one deletes

@@ -96,22 +96,6 @@ impl Entry {
     }
 }
 
-/// Environment variable naming the record directory of the item whose
-/// rollback runs, so the script can leave its own record out when it asks
-/// who else owns something (#51). Unset, a script must assume it cannot tell.
-pub const ITEM_RECORD: &str = "ANVIL_ITEM_RECORD";
-
-/// Bash that sets [`ITEM_RECORD`] for the item `key` of `id`: sent ahead of
-/// an item's rollback rendered from the config, as [`render_run_item`] does
-/// for a stored one.
-pub fn item_record_env(id: &str, key: &str) -> String {
-    format!(
-        "export {ITEM_RECORD}=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"/{}/items/{}\n",
-        shell_escape(id),
-        item_dir(key)
-    )
-}
-
 /// The longest item key: its directory name, twice as long, must fit the
 /// 255 bytes a file name may have.
 pub const MAX_ITEM_KEY: usize = 127;
@@ -575,19 +559,12 @@ fn run(id: &str, item: Option<&str>, hash: &str) -> String {
          flock -u 9\n\
          [ \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" = {hash} ] || __refuse 'it changed since it was listed'\n\
          [ -z \"${{ANVIL_STATE_DIR:-}}\" ] || export ANVIL_STATE_DIR\n\
-         {record}\
          set +e\n\
          bash \"$__t\" < /dev/null\n\
          __rc=$?\n\
          [ \"$__rc\" -ne 0 ] || printf '\\n%s\\n' {done}\n\
          exit \"$__rc\"\n",
         name = shell_escape(&name),
-        // An item's script may ask who else owns what it would delete.
-        record = if item.is_some() {
-            format!("export {ITEM_RECORD}=\"$__e\"\n")
-        } else {
-            String::new()
-        },
         plain = plain(item),
         hash = shell_escape(hash),
         done = shell_escape(DONE),
@@ -826,7 +803,7 @@ pub fn rollback_completed(exit_ok: bool, stdout: &str) -> bool {
 mod tests {
 
     #[test]
-    fn what_a_part_owns_is_kept_in_its_meta_and_an_item_is_told_its_record() {
+    fn what_a_part_owns_is_kept_in_its_meta() {
         // #51: a ufw rule's rollback asks the host who else owns the rule.
         let d = Declaration::new("demo")
             .owns("ufw:allow 80/tcp")
@@ -855,15 +832,6 @@ mod tests {
         // Written before the rename, into the temp file.
         let own = s.find("printf 'owns=%s\\n' 'ufw:allow 80/tcp'").unwrap();
         assert!(own < s[own..].find("mv -f \"$__t\" \"$__e/meta\"").unwrap() + own);
-        // A stored item script is told its record; a module's is not.
-        let run = render_run_item("demo", "rule:a", &"a".repeat(64));
-        assert!(run.contains("export ANVIL_ITEM_RECORD=\"$__e\"\n"), "{run}");
-        assert!(!render_run("demo", &"a".repeat(64)).contains("ANVIL_ITEM_RECORD"));
-        // So is one rendered from the config, by the same path.
-        assert_eq!(
-            item_record_env("de'mo", "rule:a"),
-            "export ANVIL_ITEM_RECORD=\"${ANVIL_STATE_DIR:-/var/lib/anvil}/applied\"/'de'\\''mo'/items/72756c653a61\n"
-        );
     }
 
     #[test]
