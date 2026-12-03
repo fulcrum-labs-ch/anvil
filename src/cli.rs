@@ -828,14 +828,6 @@ fn removal_order(mut rows: Vec<&Left>) -> Vec<&Left> {
         .collect()
 }
 
-/// A row's name for the operator: the module, or the module and its item.
-fn left_name(e: &Left) -> String {
-    match &e.item {
-        Some(key) => format!("{} {key}", e.id),
-        None => e.id.clone(),
-    }
-}
-
 /// Ask once, on stderr, whether to remove `pending` (host, apps). `None`
 /// when stdin is no terminal.
 fn ask_removal(pending: &[(String, Vec<String>)]) -> Option<bool> {
@@ -1237,7 +1229,8 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             let named = removable(l)
                 .into_iter()
                 .map(|e| {
-                    let name = inert(&left_name(e), 64 + 1 + ITEM_KEY_SHOWN);
+                    // Already inert: the name the list shows.
+                    let name = e.module.clone();
                     match e
                         .version
                         .as_deref()
@@ -4166,7 +4159,7 @@ mod tests {
         let left = Ok(l);
         let names: Vec<String> = super::removable(&left)
             .iter()
-            .map(|e| super::left_name(e))
+            .map(|e| e.module.clone())
             .collect();
         assert_eq!(names, ["itsaplan"], "a stuck app is never selected");
         // An item whose key is no key, or whose hash is missing, is stuck too.
@@ -4363,7 +4356,7 @@ mod tests {
         let left = Ok(l);
         let names: Vec<String> = super::removal_order(super::removable(&left))
             .iter()
-            .map(|e| super::left_name(e))
+            .map(|e| e.module.clone())
             .collect();
         assert_eq!(names, ["itsaplan", "containers compose:old"]);
         // JSON names the item.
