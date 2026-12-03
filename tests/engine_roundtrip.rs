@@ -1035,3 +1035,96 @@ fn stored_rollbacks_run_only_when_trusted_and_unchanged() {
         "absent: a no-op: {out}"
     );
 }
+
+#[test]
+fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
+    use fulcrum_anvil::registry::{
+        completed, parse_items, render_delete, render_forget, render_list, render_record,
+        stored_rollback, Entry, ITEMS_KEPT,
+    };
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    let state = format!("{}/state", scratch("items"));
+    let part =
+        |n: &str| Declaration::new("demo").rollback_script(format!("printf 'CHANGED: {n}\\n'\n"));
+    let both = Declaration::new("demo")
+        .rollback_script(":\n")
+        .item("project:a", part("a"))
+        .item("project:b", part("b"));
+    let rec = |d: &Declaration| {
+        let e = Entry::new(d, "app");
+        let (ok, out) = registry_run(&state, &render_record(&[&e], Path::new("h.toml")));
+        assert!(completed(ok, &out), "{out}");
+    };
+    let items = || {
+        let (ok, out) = registry_run(&state, &render_list());
+        assert!(completed(ok, &out), "{out}");
+        let mut v: Vec<(String, String, bool)> = parse_items(&out)
+            .into_iter()
+            .map(|(m, l)| (m, l.id, l.has_script && l.hash.is_some()))
+            .collect();
+        v.sort();
+        v
+    };
+    let key = |m: &str, k: &str| (m.to_string(), k.to_string(), true);
+
+    // Before any itemized record, items found on disk are staged: not listed,
+    // and discarded by the first itemized record.
+    rec(&Declaration::new("demo").rollback_script(":\n"));
+    let staged = format!("{state}/applied/demo/items/{}", hex("project:c"));
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(format!("{staged}/rollback.sh"), ":\n").unwrap();
+    assert!(items().is_empty());
+    rec(&both);
+    assert_eq!(
+        items(),
+        [key("demo", "project:a"), key("demo", "project:b")]
+    );
+    assert!(!Path::new(&staged).exists());
+    // The module's own script is the shared part, flagged itemized in meta.
+    let applied = format!("{state}/applied/demo");
+    assert_eq!(
+        fs::read_to_string(format!("{applied}/rollback.sh")).unwrap(),
+        stored_rollback(&both)
+    );
+    assert!(!fs::read_to_string(format!("{applied}/rollback.sh"))
+        .unwrap()
+        .contains("CHANGED: a"));
+    assert!(fs::read_to_string(format!("{applied}/meta"))
+        .unwrap()
+        .contains("\nitems=1\n"));
+
+    // An item the config dropped keeps its record; so does the last one.
+    rec(&Declaration::new("demo")
+        .rollback_script(":\n")
+        .item("project:a", part("a")));
+    assert_eq!(
+        items(),
+        [key("demo", "project:a"), key("demo", "project:b")]
+    );
+    rec(&Declaration::new("demo").rollback_script(":\n").itemized());
+    assert_eq!(items().len(), 2);
+
+    // A module entry is never deleted while it holds items.
+    let (ok, out) = registry_run(&state, &render_list());
+    let hash = fulcrum_anvil::registry::parse_list(&out)[0]
+        .hash
+        .clone()
+        .unwrap();
+    let shared = Declaration::new("demo").rollback_script(":\n").itemized();
+    let (ok2, out2) = registry_run(
+        &state,
+        &render_delete("demo", &hash, &stored_rollback(&shared)),
+    );
+    assert!(ok && completed(ok2, &out2), "{out2}");
+    assert!(Path::new(&applied).exists());
+    let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
+    assert!(completed(ok, &out) && out.contains(ITEMS_KEPT), "{out}");
+    assert!(Path::new(&applied).exists());
+}
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}

@@ -1,6 +1,7 @@
 # Removing an item inside a section (#51)
 
-Status: **accepted by the owner on 2026-12-03.** No code yet. Builds on
+Status: **accepted by the owner on 2026-12-03. Step 1 (engine and
+registry) is implemented.** Builds on
 [`section-removal.md`](section-removal.md) (#39, steps 1 to 3 implemented)
 and keeps its rules: apps follow the config after confirmation, access is
 never removed by `apply`, data is kept.
@@ -300,6 +301,24 @@ One PR each, after this design is accepted.
 3. **Modules, one PR each:** containers; github_runner and forgejo_runner
    slots; users accounts; beszel and caddy; headscale keys; firewall rules
    (as decided below).
+
+Step 1 as built (two PRs: the engine, then the registry):
+
+- The commit point is the module's `meta`, not a header in `rollback.sh`:
+  a module recorded `meta` only has no script to carry one. `meta` gains
+  `items=1`, written last; item directories under a module whose `meta`
+  lacks it are staged and discarded by the next record, and never listed.
+- A module marks itself itemized (`Declaration::itemized`) even while its
+  config names no item, so dropping its last item still leaves that item's
+  record to report.
+- An item's directory is the hex of its key. The listing prints
+  `item <module> <dir> <meta> <script> <hash>` lines after the module's
+  `entry` line; an older anvil ignores them.
+- A module entry that still holds items is never deleted: the delete step
+  keeps it, and `forget` reports it kept (`anvil-registry: kept, it still
+  holds items`).
+- Left-item reporting moves to step 2, with removal: until something can
+  remove an item, every line about one would only say that nothing can.
 
 ## Decisions
 
