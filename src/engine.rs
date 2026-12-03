@@ -217,8 +217,10 @@ pub struct Declaration {
     pub owns: Vec<String>,
     /// Named parts with host state of their own (#51): a compose project, a
     /// runner, an account. Each owns its paths alone, so its rollback can be
-    /// stored and run on its own. See [`Declaration::item`].
-    pub items: Vec<Item>,
+    /// stored and run on its own. Private: only [`Declaration::item`] adds
+    /// one, so its secrets, guarded accounts and "do not store" mark always
+    /// reach the module. See [`Declaration::items`].
+    items: Vec<Item>,
 }
 
 /// One named part of a module (#51), e.g. `compose:wiki`.
@@ -319,12 +321,20 @@ impl Declaration {
         self
     }
 
+    /// The module's items, in the order they were added.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
     /// The module as one declaration: the shared part, then each item in
     /// order. Probe and apply render it in that order; rollback reverses
     /// it, so items are undone (last first) before the shared part.
     pub fn whole(&self) -> Declaration {
         let mut w = self.clone();
         w.items.clear();
+        // An item's own items, if any, are flattened into it first, so the
+        // whole module always covers what an item's rollback covers.
+        let parts: Vec<Declaration> = self.items.iter().map(|i| i.part.whole()).collect();
         // Each fragment ends its own line, so two never run together.
         let push = |to: &mut String, fragment: &Option<String>| {
             if let Some(f) = fragment.as_deref().filter(|f| !f.is_empty()) {
@@ -336,15 +346,15 @@ impl Declaration {
         };
         let mut first = String::new();
         let mut last = String::new();
-        for i in self.items.iter().rev() {
-            push(&mut first, &i.part.rollback_first);
-            push(&mut last, &i.part.rollback);
+        for p in parts.iter().rev() {
+            push(&mut first, &p.rollback_first);
+            push(&mut last, &p.rollback);
         }
-        for i in &self.items {
-            w.files.extend(i.part.files.iter().cloned());
-            w.commands.extend(i.part.commands.iter().cloned());
-            w.command_files.extend(i.part.command_files.iter().cloned());
-            w.owns.extend(i.part.owns.iter().cloned());
+        for p in &parts {
+            w.files.extend(p.files.iter().cloned());
+            w.commands.extend(p.commands.iter().cloned());
+            w.command_files.extend(p.command_files.iter().cloned());
+            w.owns.extend(p.owns.iter().cloned());
         }
         push(&mut first, &self.rollback_first);
         push(&mut last, &self.rollback);
@@ -401,14 +411,30 @@ impl Declaration {
                 .iter()
                 .map(|i| (format!("item {}", i.key), &i.part)),
         );
+        // `item` copied each item's variables into the shared part; the
+        // shared part's own are what is left once those are taken out.
+        let mut shared_env = self.rollback_env.clone();
+        for (n, v) in self.items.iter().flat_map(|i| &i.part.rollback_env) {
+            if let Some(at) = shared_env.iter().position(|e| e.0 == *n && e.1 == *v) {
+                shared_env.remove(at);
+            }
+        }
         let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for (label, p) in parts {
+        for (index, (label, p)) in parts.enumerate() {
+            let env = if index == 0 {
+                &shared_env
+            } else {
+                &p.rollback_env
+            };
             let claims = p
                 .files
                 .iter()
                 .map(|f| f.path.clone())
                 .chain(p.command_files.iter().cloned())
-                .chain(p.owns.iter().cloned());
+                .chain(p.owns.iter().cloned())
+                // The rollback prelude sets every part's variables up front:
+                // two parts binding one name would hand one the other's value.
+                .chain(env.iter().map(|(n, _)| format!("rollback variable {n}")));
             for c in claims {
                 match seen.get(&c) {
                     Some(first) => out.push(format!("{c}: {first} and {label}")),
@@ -1155,6 +1181,9 @@ mod tests {
             Some("echo a-last\necho shared-last\n")
         );
         assert!(w.items.is_empty());
+        let d = with_items();
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["project:a", "project:b"]);
         // A fragment without a final newline still ends its own line.
         let glued = Declaration::new("demo")
             .rollback_script("true")
@@ -1163,6 +1192,12 @@ mod tests {
         let g = glued.whole();
         assert_eq!(g.rollback.as_deref(), Some("true\ntrue\n"));
         assert_eq!(g.rollback_first.as_deref(), Some("false\n"));
+        // Nested items are flattened into their item for the whole module.
+        let nested = Declaration::new("demo").item(
+            "x:1",
+            Declaration::new("demo").item("y:1", Declaration::new("demo").file(f("/etc/demo/y"))),
+        );
+        assert_eq!(nested.whole().files, [f("/etc/demo/y")]);
         // Sets an item adds are the module's at once, for every reader.
         let d = with_items();
         assert_eq!(d.secrets, ["secret-a"]);
@@ -1197,6 +1232,25 @@ mod tests {
     #[test]
     fn overlaps_names_what_two_parts_claim() {
         assert!(with_items().overlaps().is_empty());
+        let a_part = || Declaration::new("demo").rollback_env("TOKEN", "1");
+        let two = Declaration::new("demo")
+            .item("r:a", a_part())
+            .item("r:b", a_part());
+        assert_eq!(
+            two.overlaps(),
+            ["rollback variable TOKEN: item r:a and item r:b"]
+        );
+        let one = Declaration::new("demo")
+            .rollback_env("OTHER", "1")
+            .item("r:a", a_part());
+        assert!(one.overlaps().is_empty(), "{:?}", one.overlaps());
+        let mixed = Declaration::new("demo")
+            .rollback_env("TOKEN", "2")
+            .item("r:a", a_part());
+        assert_eq!(
+            mixed.overlaps(),
+            ["rollback variable TOKEN: shared part and item r:a"]
+        );
         let d = with_items()
             .command_file("/etc/demo/b")
             .item("project:a", Declaration::new("demo").owns("account:a"))

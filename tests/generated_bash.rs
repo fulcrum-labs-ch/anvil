@@ -246,7 +246,10 @@ fn every_part_of_a_module_owns_its_state_alone() {
     for m in &plan.modules {
         let decl = m.declaration();
         assert_eq!(decl.overlaps(), Vec::<String>::new(), "module {}", m.id());
-        let items = decl.items.iter().map(|i| decl.render_item_rollback(&i.key));
+        let items = decl
+            .items()
+            .iter()
+            .map(|i| decl.render_item_rollback(&i.key));
         for script in std::iter::once(Some(decl.render_shared_rollback())).chain(items) {
             let script = script.expect("item rollback");
             if bash_available() {
