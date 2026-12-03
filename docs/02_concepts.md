@@ -124,8 +124,8 @@ Two different wishes, two different ways:
     rollback comes from where the module is: while its section (or a
     profile) still enables it, it is rendered from the config as it is now;
     once the module has left the config, the host runs the rollback it
-    stored. So an account dropped from a `[users]` section that stays is
-    not rolled back by either (that is #51).
+    stored. Neither covers a single item dropped from a section that stays;
+    see "One item of a section" below.
   - **Nothing to undo** (`packages`, `lynis`, `hetzner`, plugins, `netcup`, or
     a module this anvil does not know): clean up by hand what the list names,
     then acknowledge it with `anvil rollback --only <module>`, which clears
@@ -134,7 +134,27 @@ Two different wishes, two different ways:
   For `users`, the lockout guard still applies: a stored `users` rollback is
   refused on a host that logs in as one of the accounts it would remove.
 
-  Only a module that needs a script and was recorded with `meta` alone (a
+  **One item of a section.** Some modules record parts of themselves one by
+  one (an *item*, named `<kind>:<name>`): a `[containers]` compose project
+  (`compose:<name>`) or Quadlet (`quadlet:<name>`). When the config stops
+  naming an item while its section stays, the host still has the item's record, and the list shows
+  it under its module. It is handled like a module that left: an app's item
+  is removed by the next `apply` (it asks first; `--remove-apps` in CI); an
+  item of an access or hardening module is reported and stays until you
+  undo it by name:
+  `anvil rollback --only <module> --item <kind:name>`. A module that leaves
+  the config takes its recorded items with it: each item's stored rollback
+  runs first, then the module's. An item recorded with `meta` alone has no
+  script to run: `apply` reports it and keeps exiting `1`; put it back in
+  the config as it was applied, then run `rollback --only <module> --item
+  <kind:name>`, which renders its rollback from the config.
+
+  A host last applied by an anvil without items has no item records yet.
+  Run `apply` once with every project still in the config before you delete
+  one: an item dropped before that first apply is not recorded, so nothing
+  lists or removes it.
+
+  Likewise, a module that needs a script and was recorded with `meta` alone (a
   `[github_runner]` with a `remove_token`, or one applied by an older anvil)
   needs the manual way out; `apply` cannot remove such an app, and keeps
   exiting `1` until it is gone. (`netcup` and the modules without a rollback

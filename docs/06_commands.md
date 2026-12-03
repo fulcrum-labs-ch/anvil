@@ -13,6 +13,7 @@ aborts the others; the exit code reflects the aggregate.
 | `--parallel N` | apply, check, status, rollback, score | `1` sequential (default), `0` all hosts at once, `N` caps concurrency |
 | `--host a,b` / `--exclude a,b` | every fleet command | select hosts by address, in config order; an unknown address or an empty selection is a hard error |
 | `--only mod1,mod2` | apply, check, diff, rollback | narrow to these modules; an unknown or disabled id is a hard error |
+| `--item kind:name` | rollback | one item of the single module in `--only` (e.g. `--only containers --item compose:wiki`); see [`rollback`](#rollback) |
 | `--timeout SECONDS` | apply, check, status, diff, rollback, score, report, doctor | kill and report a stalled remote or local call instead of hanging |
 | `--dry-run` | apply, rollback | print the exact scripts; nothing connects (`rollback --only` a module that left the config connects to show what its host stored) |
 | `--remove-apps` | apply | remove apps that left the config without asking (CI) |
@@ -169,8 +170,15 @@ Nothing is removed:
 | `no-rollback` (`packages`, `lynis`, `hetzner`, plugins), `netcup` (class `access`), `unknown` | `clean-up` | unchanged; clean up, then acknowledge with `rollback --only` |
 | `unreadable` | `clean-up` | unchanged |
 
+An item of a module still in the config that the config no longer names
+(a compose project deleted from `[containers]`, for example) is listed the same way, under
+its module, with `rollback --only <module> --item <kind:name>` as the way to
+undo it alone. An app's item is removed by `apply` like an app; an item of
+an access or hardening module is kept. `check` also exits `3` for a dropped
+`account:`, `keys:` or `authkey:` item: access the config no longer grants.
+
 JSON and NDJSON documents carry a `left_config` array per host
-(`module`, `class`, `applied_at`, `action`). A registry that cannot be read is
+(`module`, `class`, `applied_at`, `action`, and `item` for an item). A registry that cannot be read is
 a failure (exit `1`): a `registry` row with `"status": "failed"` in `apply`,
 `check` and `status`, a `registry_error` field in `diff`.
 
@@ -198,6 +206,17 @@ can remove service users. Details: [02_concepts.md](02_concepts.md).
   to clean up by hand, with or without a stored script. Any other module
   recorded with `meta` only is refused: put its section back first. Such
   modules join the order by their default wave.
+- `--only <module> --item <kind:name>` undoes one item of that module
+  alone (exactly one module in `--only`). While the config names the item,
+  its part of the rollback is rendered from the config; once the config has
+  dropped it, the host runs the script it stored for the item, after the
+  same checks. `--dry-run` shows the script either way (connecting only for
+  a dropped item). An item recorded with `meta` only is refused until it is
+  back in the config.
+- A module that left the config with items recorded runs each item's stored
+  rollback first, then its own; a failing item stops there and keeps the
+  record of what is left. A module still in the config undoes the items the
+  config names, and its output lists any it dropped, which stay.
 - Refused (exit 1) when it would remove `users` the host logs in as; for a
   `users` that left the config, per host, from the accounts stored with its
   rollback.

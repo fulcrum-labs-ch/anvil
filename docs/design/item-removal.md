@@ -326,6 +326,62 @@ Step 1 as built (two PRs: the engine, then the registry):
 - Left-item reporting moves to step 2, with removal: until something can
   remove an item, every line about one would only say that nothing can.
 
+Step 2 as built:
+
+- A left item is a row of the "no longer in the config" block, under its
+  module, in `apply`, `check`, `status` and `diff`; `left_config` JSON rows
+  carry `item`. `check` exits 3 for an app's item and for a left
+  `account:`, `keys:` or `authkey:` item.
+- `apply` removes a left app item with left apps: one question, or
+  `--remove-apps`; never under `--only`. An item recorded `meta` only is
+  reported and keeps `apply` from exiting 0, like a `meta`-only app.
+- `rollback --only <module> --item <key>`: rendered from the config while
+  the config names the item, and its record is then deleted only if it was
+  recorded for exactly that rollback; otherwise the host's stored script
+  runs, by the hash read with it. For `users`, the stored header's accounts
+  are checked against the login account first.
+- `rollback --only <module>` for a module in the config deletes the records
+  of the items the config names (same rule), then the module's; items the
+  config dropped are named in its output and stay.
+- A module that left the config: every stored script (items, then the
+  module) is read and guard-checked before the first runs; one item
+  without a script stops the removal before anything runs.
+- A stored item script runs only under a module whose items are committed.
+- The first module with items is containers (below), so the paths above
+  run against a real declaration.
+- A stored rollback runs only if the script read is still the record that
+  was listed (same hash), for a module's items and for the module.
+- An item key longer than 127 bytes cannot be a directory name (its hex is
+  twice as long): the record step refuses it by name before it writes.
+- **caddy's `auth:<domain>` is not an item** (the table above listed it).
+  The Caddyfile imports the auth file, so the file may only go after a
+  Caddyfile that no longer imports it was validated and loaded. Removed on
+  its own (before the module converges, or by `rollback --item` while the
+  site still has basic auth), it would leave an import that fails the next
+  reload. The caddy module removes a stale auth file itself, after its
+  guarded reload; that is a change of its own.
+- Known limit: left items are removed before the apply loop (as designed).
+  An item must therefore not be something its module's shared files refer
+  to; every item kind is checked against that when its module adopts items.
+
+Step 3 as built, containers:
+
+- `compose:<name>` and `quadlet:<name>`. The shared part keeps the engine,
+  the compose plugin, the image clean-up, the containers.conf drop-in and
+  the guarded reload.
+- An item's rollback does its whole job itself, because a stored item
+  script runs without the module's reload: it reloads systemd, and a
+  project (or Quadlet) whose files were restored from a backup is validated
+  and restarted there. In a rollback of the whole module the shared reload
+  still runs after it and finds nothing left to do.
+- The module is itemized also with no project, so dropping the last one
+  still leaves its record to report.
+- `itsaplan` and `greptimedb`, each one project built on the same code,
+  keep no items: they enter and leave the config whole.
+- In the apply script the image clean-up check now comes before the
+  projects' own commands (items follow the shared part); it reads only the
+  compose files already on the host, so the result is the same.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.

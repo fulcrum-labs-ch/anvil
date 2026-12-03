@@ -411,6 +411,12 @@ content = "[Container]\nImage=docker.io/library/nginx:alpine\nPublishPort=127.0.
 One table per Docker Compose project; the name (`[a-z0-9][a-z0-9_-]*`) is the
 directory, unit and compose project name.
 
+Deleting a project's table takes the project off the host: the next `apply`
+lists it as no longer in the config and removes it after asking
+(`--remove-apps` in CI). Its unit, compose file and `.env` go; its named
+volumes and images stay. The same holds for a Quadlet. See
+[One item of a section](02_concepts.md#removing-a-section-versus-going-back).
+
 | Field (`[containers.compose.<name>]`) | Default |
 |---|---|
 | `content` | **required** unless `file` is set — the compose file. anvil does **not** expand `${VAR}` here; docker compose does, on the host, from `.env` |

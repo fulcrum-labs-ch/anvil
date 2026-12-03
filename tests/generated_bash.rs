@@ -9,8 +9,9 @@ use fulcrum_anvil::diff::read_files_script;
 use fulcrum_anvil::engine::MARK_CHANGED;
 use fulcrum_anvil::modules::{lynis, Plan};
 use fulcrum_anvil::registry::{
-    render_delete, render_forget, render_hashes, render_list, render_record, render_run,
-    render_show, wrap_rollback, Entry,
+    render_delete, render_forget, render_forget_item, render_forget_items, render_hashes,
+    render_list, render_record, render_run, render_run_item, render_show, render_show_item,
+    wrap_rollback, Entry,
 };
 
 /// A config with EVERY implemented section enabled, built from the binary's
@@ -246,6 +247,12 @@ fn every_part_of_a_module_owns_its_state_alone() {
     for m in &plan.modules {
         let decl = m.declaration();
         assert_eq!(decl.overlaps(), Vec::<String>::new(), "module {}", m.id());
+        if m.id() == "containers" {
+            assert!(
+                !decl.items().is_empty(),
+                "the wide config has a compose project"
+            );
+        }
         let items = decl
             .items()
             .iter()
@@ -417,7 +424,7 @@ fn podman_runtime_scripts_parse_and_embed_content() {
                 panic!("{id} {kind} script failed bash -n:\n{err}\n---\n{script}");
             }
         }
-        for f in &decl.files {
+        for f in &decl.whole().files {
             if let Some(content) = f.static_content() {
                 assert!(
                     apply.contains(&B64.encode(content.as_bytes())),
@@ -441,7 +448,18 @@ fn podman_runtime_scripts_parse_and_embed_content() {
                 panic!("{id} {kind} script failed bash -n:\n{err}\n---\n{script}");
             }
         }
-        for f in &decl.files {
+        // Each item's rollback is stored and run on its own (#51).
+        assert_eq!(decl.overlaps(), Vec::<String>::new(), "{id}");
+        for i in decl.items() {
+            let script = decl.render_item_rollback(&i.key).expect("item rollback");
+            if let Err(err) = bash_parse_ok(&script) {
+                panic!(
+                    "{id} {} rollback failed bash -n:\n{err}\n---\n{script}",
+                    i.key
+                );
+            }
+        }
+        for f in &decl.whole().files {
             if let Some(content) = f.static_content() {
                 assert!(
                     apply.contains(&B64.encode(content.as_bytes())),
@@ -820,6 +838,10 @@ fn registry_and_wrapped_rollback_scripts_parse_under_bash_n() {
         render_forget("plugin::x", &"a".repeat(64)),
         render_show("users"),
         render_run("itsaplan", &"a".repeat(64)),
+        render_show_item("users", "account:o'ps"),
+        render_run_item("containers", "compose:a b", &"a".repeat(64)),
+        render_forget_item("containers", "compose:x", &"a".repeat(64)),
+        render_forget_items("users", &[("keys:x".into(), "#!/x\n'q'\n".into())]),
         render_delete("plugin::x", &"a".repeat(64), "#!/x\n'q'\n"),
     ];
     for m in &plan.modules {
