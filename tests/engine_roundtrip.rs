@@ -1431,6 +1431,57 @@ fn a_failing_record_check_refuses_the_whole_record_step() {
     let l = parse_listing(&out);
     assert_eq!(l.entries.len(), 2);
     assert_eq!(l.items_of("demo").count(), 1);
+
+    // The check is handed the keys of the committed item records, the one
+    // the config dropped included, and nothing staged or malformed.
+    let items = format!("{state}/applied/demo/items");
+    fs::create_dir_all(format!("{items}/not-hex")).unwrap();
+    let seen = format!("{state}/seen");
+    let report = format!("printf '%s' \"$__recorded\" > '{seen}'");
+    let dropped = Entry::new(
+        &Declaration::new("demo")
+            .rollback_script(":\n")
+            .item("keys:o'ps", Declaration::new("demo").rollback_script(":\n"))
+            .record_check(&report),
+        "access",
+    );
+    let (ok, out) = registry_run(&state, &render_record(&[&dropped], Path::new("h.toml")));
+    assert!(completed(ok, &out), "{out}");
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        "x:1\n",
+        "before this record wrote its own"
+    );
+    let (ok, out) = registry_run(&state, &render_record(&[&dropped], Path::new("h.toml")));
+    assert!(completed(ok, &out), "{out}");
+    let mut keys: Vec<String> = fs::read_to_string(&seen)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["keys:o'ps", "x:1"]);
+    // An entry whose items were never committed has none to hand over.
+    let state2 = format!("{}/state", scratch("record-check-staged"));
+    let seen2 = format!("{state2}/seen");
+    let plain2 = Entry::new(&Declaration::new("demo").rollback_script(":\n"), "access");
+    let (ok, _) = registry_run(&state2, &render_record(&[&plain2], Path::new("h.toml")));
+    assert!(ok);
+    fs::create_dir_all(format!(
+        "{state2}/applied/demo/items/{}",
+        hex("keys:staged")
+    ))
+    .unwrap();
+    let first = Entry::new(
+        &Declaration::new("demo")
+            .rollback_script(":\n")
+            .itemized()
+            .record_check(format!("printf '%s' \"$__recorded\" > '{seen2}'")),
+        "access",
+    );
+    let (ok, out) = registry_run(&state2, &render_record(&[&first], Path::new("h.toml")));
+    assert!(completed(ok, &out), "{out}");
+    assert_eq!(fs::read_to_string(&seen2).unwrap(), "");
 }
 
 fn hex(s: &str) -> String {

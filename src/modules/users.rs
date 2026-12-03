@@ -143,32 +143,52 @@ impl Module for UsersModule {
                 );
             }
         }
-        if keyed.len() > 1 {
-            decl = decl.record_check(distinct_key_files(&keyed));
-        }
+        // Also with one account, or none: a key item the host still records
+        // for a dropped account counts too.
+        decl = decl.record_check(distinct_key_files(&keyed));
         decl
     }
 }
 
-/// Bash for the record step: fails when two of `accounts` have the same
+/// Bash for the record step: fails when two key items would own one
 /// `authorized_keys` file (a shared home). Each key item's rollback restores
 /// or deletes that file, so two items over one file could undo each other;
-/// the declaration cannot see it, the paths are resolved on the host. An
-/// account that does not exist yet has no home to compare.
+/// the declaration cannot see it, the paths are resolved on the host.
+///
+/// Compared are the files of `accounts` (those the config gives keys) and of
+/// every `keys:` item the host still records for an account the config no
+/// longer gives keys (`__recorded`, see [`Declaration::record_check`]): its
+/// stored rollback is still there to run. An account that does not exist
+/// yet is taken at the home `useradd -m` will give it.
 fn distinct_key_files(accounts: &[&str]) -> String {
     format!(
         "__seen=''\n\
-         for __a in {accounts}; do\n\
-         \x20 __h=$(getent passwd \"$__a\" | cut -d: -f6) || true\n\
-         \x20 [ -n \"$__h\" ] || continue\n\
-         \x20 __p=$(readlink -m -- \"$__h/.ssh/authorized_keys\")\n\
+         __configured={padded}\n\
+         # __claim <account> <what it is called in the message>\n\
+         __claim() {{\n\
+         \x20 local h b p\n\
+         \x20 h=$(getent passwd \"$1\" | cut -d: -f6) || true\n\
+         \x20 if [ -z \"$h\" ]; then\n\
+         \x20\x20 b=$(useradd -D 2>/dev/null | sed -n 's/^HOME=//p') || true\n\
+         \x20\x20 h=\"${{b:-/home}}/$1\"\n\
+         \x20 fi\n\
+         \x20 p=$(readlink -m -- \"$h/.ssh/authorized_keys\")\n\
          \x20 case \"$__seen\" in\n\
-         \x20 *\"|$__p|\"*)\n\
-         \x20\x20 echo \"anvil: users: $__a shares its authorized_keys ($__p) with another account in [users]; give each account its own home\" >&2\n\
+         \x20 *\"|$p|\"*)\n\
+         \x20\x20 echo \"anvil: users: $2 would share its authorized_keys ($p) with another account's keys; give each account its own home, or first undo the recorded one (anvil rollback --only users --item keys:<name>)\" >&2\n\
          \x20\x20 exit 1 ;;\n\
          \x20 esac\n\
-         \x20 __seen=\"$__seen|$__p|\"\n\
-         done",
+         \x20 __seen=\"$__seen|$p|\"\n\
+         }}\n\
+         for __a in {accounts}; do __claim \"$__a\" \"$__a\"; done\n\
+         while IFS= read -r __k; do\n\
+         \x20 case \"$__k\" in keys:?*) __a=${{__k#keys:}} ;; *) continue ;; esac\n\
+         \x20 case \"$__configured\" in *\" $__a \"*) continue ;; esac\n\
+         \x20 __claim \"$__a\" \"$__a (keys still recorded on this host)\"\n\
+         done <<__ANVIL_RECORDED__\n\
+         ${{__recorded:-}}\n\
+         __ANVIL_RECORDED__",
+        padded = shell_escape(&format!(" {} ", accounts.join(" "))),
         accounts = crate::escape::shell_escape_join(accounts),
     )
 }
@@ -275,14 +295,11 @@ mod tests {
         );
         // No account: still itemized, so the last dropped item is reported.
         let none = module(vec![]).declaration();
-        assert!(none.itemized && none.items().is_empty() && none.record_check.is_none());
+        assert!(none.itemized && none.items().is_empty());
     }
 
     #[test]
-    fn two_accounts_sharing_a_key_file_are_refused_before_the_record() {
-        // One account with keys has nothing to collide with.
-        let one = module(vec![with_keys("alice", &["k"]), account("bob")]).declaration();
-        assert!(one.record_check.is_none());
+    fn two_key_items_over_one_file_are_refused_before_the_record() {
         let decl = module(vec![
             with_keys("alice", &["k"]),
             with_keys("bo'b", &["k"]),
@@ -295,23 +312,46 @@ mod tests {
             check.contains("for __a in 'alice' 'bo'\\''b' 'carol'; do"),
             "{check}"
         );
-        // Run it against a fake passwd database.
+        assert!(
+            check.contains("__configured=' alice bo'\\''b carol '\n"),
+            "{check}"
+        );
+        // One keyed account, or none, is still checked: against the key
+        // items the host records for accounts the config dropped.
+        for accts in [
+            vec![with_keys("alice", &["k"])],
+            vec![account("dave")],
+            vec![],
+        ] {
+            assert!(module(accts).declaration().record_check.is_some());
+        }
+        // Run it against a fake passwd database. `homes`: existing accounts;
+        // `recorded`: the item keys the host holds; `base`: useradd's HOME.
         let dir = std::env::temp_dir().join(format!("anvil-users-check-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let run = |homes: &[(&str, &str)]| {
+        let run = |check: &str, homes: &[(&str, &str)], recorded: &str, base: Option<&str>| {
+            use std::os::unix::fs::PermissionsExt;
             let cases: String = homes
                 .iter()
                 .map(|(n, h)| format!("\"{n}\") echo \"{n}:x:1:1::{h}:/bin/sh\" ;; "))
                 .collect();
-            let getent = dir.join("getent");
-            std::fs::write(
-                &getent,
+            let stub = |name: &str, body: String| {
+                let p = dir.join(name);
+                std::fs::write(&p, body).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            stub(
+                "getent",
                 format!("#!/bin/sh\ncase \"$2\" in {cases}*) exit 2 ;; esac\n"),
-            )
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&getent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
+            stub(
+                "useradd",
+                match base {
+                    Some(b) => format!("#!/bin/sh\necho GROUP=100\necho HOME={b}\n"),
+                    None => "#!/bin/sh\nexit 1\n".to_string(),
+                },
+            );
             let path = format!(
                 "{}:{}",
                 dir.display(),
@@ -320,16 +360,27 @@ mod tests {
             std::process::Command::new("bash")
                 .args([
                     "-c",
-                    &format!("set -euo pipefail\nif ! (\n{check}\n); then exit 1; fi"),
+                    &format!("set -euo pipefail\n__recorded={recorded}\nif ! (\n{check}\n); then exit 1; fi"),
                 ])
                 .env("PATH", path)
                 .output()
         };
-        let Ok(ok) = run(&[
+        let refused = |out: &std::process::Output, who: &str, file: &str| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{who}: should refuse");
+            assert!(
+                err.contains(&format!(
+                    "anvil: users: {who} would share its authorized_keys ({file})"
+                )),
+                "{err}"
+            );
+        };
+        let homes = [
             ("alice", "/home/alice"),
             ("bo'b", "/home/bob"),
             ("carol", "/srv/carol"),
-        ]) else {
+        ];
+        let Ok(ok) = run(&check, &homes, "''", None) else {
             return; // no bash on this machine
         };
         assert!(
@@ -338,26 +389,87 @@ mod tests {
             String::from_utf8_lossy(&ok.stderr)
         );
         // A shared home, also when spelled differently.
-        let shared = run(&[
+        let shared = [
             ("alice", "/home/team"),
             ("bo'b", "/home/bob"),
             ("carol", "/home/team/"),
-        ])
-        .unwrap();
-        assert!(!shared.status.success());
-        let err = String::from_utf8_lossy(&shared.stderr);
-        assert!(
-            err.contains(
-                "anvil: users: carol shares its authorized_keys (/home/team/.ssh/authorized_keys)"
-            ),
-            "{err}"
+        ];
+        refused(
+            &run(&check, &shared, "''", None).unwrap(),
+            "carol",
+            "/home/team/.ssh/authorized_keys",
         );
-        // Accounts that do not exist yet have no home to compare.
-        let new = run(&[("carol", "/home/carol")]).unwrap();
+        // An account that does not exist yet gets the home useradd will
+        // give it: it must not land on another account's.
+        let taken = [("alice", "/home/carol"), ("bo'b", "/home/bob")];
+        refused(
+            &run(&check, &taken, "''", None).unwrap(),
+            "carol",
+            "/home/carol/.ssh/authorized_keys",
+        );
+        refused(
+            &run(
+                &check,
+                &[("alice", "/srv/users/carol"), ("bo'b", "/home/bob")],
+                "''",
+                Some("/srv/users"),
+            )
+            .unwrap(),
+            "carol",
+            "/srv/users/carol/.ssh/authorized_keys",
+        );
+        let fresh = run(
+            &check,
+            &[("alice", "/home/alice")],
+            "''",
+            Some("/srv/users"),
+        )
+        .unwrap();
         assert!(
-            new.status.success(),
+            fresh.status.success(),
             "{}",
-            String::from_utf8_lossy(&new.stderr)
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+
+        // A key item the host still records for an account the config no
+        // longer gives keys: its stored rollback could delete the new owner's
+        // file, so a second owner of that file is refused.
+        let bob = module(vec![with_keys("bob", &["k"])])
+            .declaration()
+            .record_check
+            .unwrap();
+        let team = [("alice", "/home/team"), ("bob", "/home/team")];
+        let recorded = "$'account:alice\\nkeys:alice\\nkeys:bob\\n'";
+        refused(
+            &run(&bob, &team, recorded, None).unwrap(),
+            "alice (keys still recorded on this host)",
+            "/home/team/.ssh/authorized_keys",
+        );
+        // Its own record, other kinds of item, and other homes do not count.
+        for (homes, recorded) in [
+            (
+                &team[..],
+                "$'keys:bob\\naccount:alice\\nrule:keys:alice\\nkeys:\\n'",
+            ),
+            (
+                &[("alice", "/home/alice"), ("bob", "/home/bob")][..],
+                recorded,
+            ),
+        ] {
+            let out = run(&bob, homes, recorded, None).unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // No account with keys left in the config: recorded ones still must
+        // not share a file among themselves.
+        let none = module(vec![]).declaration().record_check.unwrap();
+        refused(
+            &run(&none, &team, "$'keys:alice\\nkeys:bob\\n'", None).unwrap(),
+            "bob (keys still recorded on this host)",
+            "/home/team/.ssh/authorized_keys",
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -393,10 +393,14 @@ Step 3 as built, users:
   `rollback --only users --item <key>`.
 - Each item guards its own account; the module's guard still names every
   created account, each once.
-- Shared homes: with two or more key items, the module's record step first
-  resolves every account's `authorized_keys` on the host and refuses the
-  record, before anything changes, when two are one file
-  (`Declaration::record_check`).
+- Shared homes: the module's record step first resolves every key item's
+  `authorized_keys` on the host and refuses the record, before anything
+  changes, when two are one file (`Declaration::record_check`). Compared
+  are the accounts the config gives keys and every `keys:` item the host
+  still records for an account it no longer does (the record step hands
+  the check those keys): that item's stored rollback is still there to
+  run. An account that does not exist yet counts with the home `useradd`
+  will give it.
 
 ## Decisions
 

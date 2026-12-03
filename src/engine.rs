@@ -229,7 +229,9 @@ pub struct Declaration {
     /// module (#51). A non-zero exit refuses the record, and with it the
     /// apply, before anything changes. For what [`Declaration::overlaps`]
     /// cannot see from here: two items whose paths, resolved on the host,
-    /// are one file. Its own `exit 1` and stderr line say why.
+    /// are one file. Its own `exit 1` and stderr line say why. It sees
+    /// `__recorded`: the keys of the item records the host already holds
+    /// for this module, one a line, those the config dropped included.
     pub record_check: Option<String>,
 }
 
