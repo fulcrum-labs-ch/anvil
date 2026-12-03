@@ -81,10 +81,10 @@ root@203.0.113.10: Permission denied (publickey).
 
 $ anvil check -c fresh-vps.toml
 == host 203.0.113.10 ==
-  users          aligned
-  sshd           aligned
-  firewall       aligned
-  updates        aligned
+  users          ok
+  sshd           ok
+  firewall       ok
+  updates        ok
 ```
 
 Running `apply` again is the idempotency test
