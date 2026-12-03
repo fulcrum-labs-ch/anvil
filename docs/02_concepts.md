@@ -136,18 +136,20 @@ Two different wishes, two different ways:
 
   **One item of a section.** Some modules record parts of themselves one by
   one (an *item*, named `<kind>:<name>`): a `[containers]` compose project
-  (`compose:<name>`) or Quadlet (`quadlet:<name>`), a Caddy site's
-  basic-auth file (`auth:<domain>`). When the config stops naming an item while its
-  section stays, the host still has the item's record, and the list shows
+  (`compose:<name>`) or Quadlet (`quadlet:<name>`). When the config stops
+  naming an item while its section stays, the host still has the item's record, and the list shows
   it under its module. It is handled like a module that left: an app's item
   is removed by the next `apply` (it asks first; `--remove-apps` in CI); an
   item of an access or hardening module is reported and stays until you
   undo it by name:
   `anvil rollback --only <module> --item <kind:name>`. A module that leaves
   the config takes its recorded items with it: each item's stored rollback
-  runs first, then the module's.
+  runs first, then the module's. An item recorded with `meta` alone has no
+  script to run: `apply` reports it and keeps exiting `1`; put it back in
+  the config as it was applied, then run `rollback --only <module> --item
+  <kind:name>`, which renders its rollback from the config.
 
-  Only a module that needs a script and was recorded with `meta` alone (a
+  Likewise, a module that needs a script and was recorded with `meta` alone (a
   `[github_runner]` with a `remove_token`, or one applied by an older anvil)
   needs the manual way out; `apply` cannot remove such an app, and keeps
   exiting `1` until it is gone. (`netcup` and the modules without a rollback

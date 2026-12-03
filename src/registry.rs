@@ -89,6 +89,10 @@ impl Entry {
     }
 }
 
+/// The longest item key: its directory name, twice as long, must fit the
+/// 255 bytes a file name may have.
+pub const MAX_ITEM_KEY: usize = 127;
+
 /// An item's directory name: the hex of its key, so no key byte can name a
 /// path of its own.
 fn item_dir(key: &str) -> String {
@@ -215,6 +219,23 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
         )
     };
     s.push_str(COMMITTED);
+    // An item's directory is the hex of its key: a key over 127 bytes
+    // gives a name no file system takes. Refuse it here, by name, before
+    // anything is written.
+    for e in entries {
+        for i in e.items.iter().filter(|i| i.key.len() > MAX_ITEM_KEY) {
+            s.push_str(&format!(
+                "echo {} >&2\nexit 1\n",
+                shell_escape(&format!(
+                    "anvil: {}: the name of {} is too long to record ({} bytes, at most \
+                     {MAX_ITEM_KEY}); shorten it",
+                    e.id,
+                    i.key,
+                    i.key.len()
+                )),
+            ));
+        }
+    }
     for e in entries {
         let class = shell_escape(e.class);
         s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(&e.id)));
@@ -764,6 +785,35 @@ pub fn rollback_completed(exit_ok: bool, stdout: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_item_key_too_long_for_a_directory_name_is_refused_by_name() {
+        // Its directory is the hex of the key: 127 bytes is the most that
+        // fits a file name.
+        let entry = |name: &str| {
+            Entry::new(
+                &Declaration::new("demo").item(format!("x:{name}"), Declaration::new("demo")),
+                "app",
+            )
+        };
+        let fits = entry(&"a".repeat(MAX_ITEM_KEY - 2));
+        assert_eq!(item_dir(&fits.items[0].key).len(), 254);
+        let s = render_record(&[&fits], std::path::Path::new("h.toml"));
+        assert!(!s.contains("too long to record"), "{s}");
+        let long = entry(&"a".repeat(MAX_ITEM_KEY - 1));
+        let s = render_record(&[&fits, &long], std::path::Path::new("h.toml"));
+        let refusal = s
+            .find("is too long to record (128 bytes, at most 127); shorten it' >&2\nexit 1\n")
+            .expect("refusal");
+        assert!(
+            s[..refusal].contains("anvil: demo: the name of x:aaaa"),
+            "{s}"
+        );
+        assert!(
+            refusal < s.find("mkdir -p \"$__e\"").unwrap(),
+            "before any write"
+        );
+    }
 
     #[test]
     fn an_itemized_entry_stores_the_shared_part_and_each_item() {

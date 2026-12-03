@@ -4147,9 +4147,10 @@ fn hex(key: &str) -> String {
 
 /// A host for item tests. Every step is logged by kind, followed by the hex
 /// of the item it addresses, if any: `list`, `hashes`, `show`, `run`,
-/// `forget`, `forget-items`, `delete`, `record`, `probe`, `apply`, and
-/// `rollback <module>` (`rollback caddy item` for one item's rendered
-/// rollback). `FAKE_LIST`, `FAKE_SHOW`, `FAKE_RUN`, `FAKE_FORGET`,
+/// `forget`, `forget-items` (with every item it names), `delete`, `record`,
+/// `probe`, `apply`, and
+/// `rollback <module>` (`rollback containers item` for one item's rendered
+/// rollback: it has no module reload). `FAKE_LIST`, `FAKE_SHOW`, `FAKE_RUN`, `FAKE_FORGET`,
 /// `FAKE_FORGET_ITEMS` and `FAKE_ROLLBACK` in anvil's env answer that step
 /// (they see `$item`); otherwise it succeeds.
 fn items_shim(test: &str) -> std::ffi::OsString {
@@ -4162,16 +4163,18 @@ answer() { if [ -n "$1" ]; then eval "$1"; exit; fi; }
 ok='anvil-registry: done'
 case "$__reg" in
 list) say list; answer "${FAKE_LIST:-}"; echo "$ok" ;;
-hashes) say hashes; printf '%s\t%s\n' caddy HASH users HASH; echo "$ok" ;;
+hashes) say hashes; printf '%s\t%s\n' containers HASH users HASH; echo "$ok" ;;
 show) say show; answer "${FAKE_SHOW:-}"; echo 'script HASH SCRIPT'; echo "$ok" ;;
 run) say run; answer "${FAKE_RUN:-}"; echo 'CHANGED: undone'; echo; echo "$ok" ;;
 forget) say forget; answer "${FAKE_FORGET:-}"; echo "$ok" ;;
-forget-items) say forget-items; answer "${FAKE_FORGET_ITEMS:-}"; echo "$ok" ;;
+forget-items)
+  item=$(printf '%s\n' "$__in" | sed -n 's|^__i="\$__m/items"/\([0-9a-f]*\)$|\1|p' | tr '\n' ' ' | sed 's/ $//')
+  say forget-items; answer "${FAKE_FORGET_ITEMS:-}"; echo "$ok" ;;
 delete|record) say "$__reg"; echo "$ok" ;;
 *) case "$__in" in
    'set +e'*)
      m=$(printf '%s\n' "$__in" | sed -n 's/^# anvil module: //p' | head -n 1)
-     case "$m:$__in" in caddy:*Caddyfile*) say "rollback $m" ;; caddy:*) say "rollback $m item" ;; *) say "rollback $m" ;; esac
+     case "$m:$__in" in containers:*'# reload with the restored config'*) say "rollback $m" ;; containers:*) say "rollback $m item" ;; *) say "rollback $m" ;; esac
      answer "${FAKE_ROLLBACK:-}"; echo 'CHANGED: x'; echo; echo "$ok" ;;
    *__manifest=*) say apply; echo 'OK: x' ;;
    *) say probe; echo 'OK: x' ;;
@@ -4206,9 +4209,9 @@ fn items_listing(entries: &[(&str, bool)], items: &[(&str, &str, bool)], version
     s + "echo 'anvil-registry: done'"
 }
 
-/// A config with `[sshd]` and a caddy site that has basic auth: caddy's
-/// only item is `auth:git.example.com`.
-fn caddy_cfg(name: &str) -> PathBuf {
+/// A config with `[sshd]` and one compose project: the only item of
+/// `containers` is `compose:git`.
+fn compose_cfg(name: &str) -> PathBuf {
     let cfg = tmpdir().join(name);
     std::fs::write(
         &cfg,
@@ -4217,13 +4220,8 @@ fn caddy_cfg(name: &str) -> PathBuf {
             address = "10.0.0.9"
             user = "admin"
             [sshd]
-            [caddy]
-            [[caddy.site]]
-            domain = "git.example.com"
-            upstream = "127.0.0.1:3000"
-            [caddy.site.basic_auth]
-            user = "ops"
-            password_hash = "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"
+            [containers.compose.git]
+            content = "services:\n  web:\n    image: nginx:1.27\n"
         "#,
     )
     .unwrap();
@@ -4252,18 +4250,18 @@ fn items_run(
     )
 }
 
-const OLD: &str = "auth:old.example.com";
-const GIT: &str = "auth:git.example.com";
+const OLD: &str = "compose:old";
+const GIT: &str = "compose:git";
 
 #[test]
 fn every_connecting_command_lists_an_item_the_config_dropped() {
-    let cfg = caddy_cfg("items-list.toml");
+    let cfg = compose_cfg("items-list.toml");
     let v = env!("CARGO_PKG_VERSION");
     let list = items_listing(
-        &[("caddy", true), ("sshd", true)],
+        &[("containers", true), ("sshd", true)],
         &[
-            ("caddy", GIT, true),
-            ("caddy", OLD, true),
+            ("containers", GIT, true),
+            ("containers", OLD, true),
             ("sshd", "rule:x", true),
         ],
         v,
@@ -4272,12 +4270,9 @@ fn every_connecting_command_lists_an_item_the_config_dropped() {
     for cmd in ["apply", "check", "status", "diff"] {
         let (code, out, err, log) = items_run(&format!("items-list-{cmd}"), &cfg, &[cmd], &env);
         assert!(out.contains("no longer in the config:"), "{cmd}: {out}");
+        assert!(out.contains("containers compose:old app"), "{cmd}: {out}");
         assert!(
-            out.contains("caddy auth:old.example.com app"),
-            "{cmd}: {out}"
-        );
-        assert!(
-            out.contains("anvil rollback --only caddy --item 'auth:old.example.com' -c "),
+            out.contains("anvil rollback --only containers --item 'compose:old' -c "),
             "{cmd}: {out}"
         );
         assert!(out.contains("sshd rule:x"), "{cmd}: {out}");
@@ -4291,7 +4286,7 @@ fn every_connecting_command_lists_an_item_the_config_dropped() {
                 assert_eq!(code, Some(1), "{out}");
                 assert!(
                     err.contains("not removed from 10.0.0.9")
-                        && err.contains("caddy auth:old.example.com"),
+                        && err.contains("containers compose:old"),
                     "{err}"
                 );
             }
@@ -4307,7 +4302,7 @@ fn every_connecting_command_lists_an_item_the_config_dropped() {
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let left = v[0]["left_config"].as_array().unwrap();
     assert_eq!(left.len(), 2, "{out}");
-    assert_eq!(left[0]["module"], "caddy");
+    assert_eq!(left[0]["module"], "containers");
     assert_eq!(left[0]["item"], OLD);
     assert_eq!(left[0]["action"], "remove");
     assert_eq!(left[1]["item"], "rule:x");
@@ -4337,10 +4332,10 @@ fn v_str() -> &'static str {
 
 #[test]
 fn apply_removes_an_app_item_from_its_own_record() {
-    let cfg = caddy_cfg("items-apply.toml");
+    let cfg = compose_cfg("items-apply.toml");
     let list = items_listing(
-        &[("caddy", true)],
-        &[("caddy", GIT, true), ("caddy", OLD, true)],
+        &[("containers", true)],
+        &[("containers", GIT, true), ("containers", OLD, true)],
         "0.0.9",
     );
     let env = [("FAKE_LIST", list.as_str())];
@@ -4355,20 +4350,20 @@ fn apply_removes_an_app_item_from_its_own_record() {
     assert_eq!(log.matches("run").count(), 1, "{log}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let row = &v[0]["modules"][0];
-    assert_eq!(row["module"], "caddy");
+    assert_eq!(row["module"], "containers");
     assert_eq!(row["item"], OLD);
     assert_eq!(row["removal"], true);
     assert_eq!(row["status"], "changed");
     assert_eq!(
         row["reason"],
-        "removed; kept: the site itself, only its basic-auth file is deleted; its stored \
+        "removed; kept: its named volumes and images; its stored \
          rollback is from anvil 0.0.9"
     );
     assert_eq!(v[0]["left_config"].as_array().unwrap().len(), 0, "{out}");
     // The human report names the item on its line.
     let (_, out, _, _) = items_run("items-apply-human", &cfg, &["apply", "--remove-apps"], &env);
     assert!(
-        out.contains("  caddy auth:old.example.com changed (removed; kept: the site itself"),
+        out.contains("  containers compose:old changed (removed; kept: its named volumes"),
         "{out}"
     );
 
@@ -4376,7 +4371,7 @@ fn apply_removes_an_app_item_from_its_own_record() {
     let (code, _, _, log) = items_run(
         "items-apply-only",
         &cfg,
-        &["apply", "--remove-apps", "--only", "caddy"],
+        &["apply", "--remove-apps", "--only", "containers"],
         &env,
     );
     assert_eq!(code, Some(0));
@@ -4394,7 +4389,11 @@ fn apply_removes_an_app_item_from_its_own_record() {
 
     // An item recorded meta only cannot be removed by apply: reported, and
     // the run is not green.
-    let meta = items_listing(&[("caddy", true)], &[("caddy", OLD, false)], v_str());
+    let meta = items_listing(
+        &[("containers", true)],
+        &[("containers", OLD, false)],
+        v_str(),
+    );
     let (code, out, _, log) = items_run(
         "items-apply-meta",
         &cfg,
@@ -4412,10 +4411,10 @@ fn apply_removes_an_app_item_from_its_own_record() {
 #[test]
 fn a_module_that_left_is_removed_items_first() {
     let cfg = one_host_cfg(&tmpdir(), "items-left.toml");
-    let (a, b) = ("auth:a.example.com", "auth:b.example.com");
+    let (a, b) = ("compose:a", "compose:b");
     let list = items_listing(
-        &[("caddy", true)],
-        &[("caddy", a, true), ("caddy", b, true)],
+        &[("containers", true)],
+        &[("containers", a, true), ("containers", b, true)],
         v_str(),
     );
     let env = [("FAKE_LIST", list.as_str())];
@@ -4424,7 +4423,7 @@ fn a_module_that_left_is_removed_items_first() {
     let (code, out, _, log) = items_run(
         "items-left-rb",
         &cfg,
-        &["rollback", "--only", "caddy", "--output", "json"],
+        &["rollback", "--only", "containers", "--output", "json"],
         &env,
     );
     assert_eq!(code, Some(0), "{out}");
@@ -4457,7 +4456,7 @@ fn a_module_that_left_is_removed_items_first() {
     for (t, args) in [
         (
             "items-left-rb-fail",
-            &["rollback", "--only", "caddy", "--output", "json"][..],
+            &["rollback", "--only", "containers", "--output", "json"][..],
         ),
         (
             "items-left-apply-fail",
@@ -4476,10 +4475,7 @@ fn a_module_that_left_is_removed_items_first() {
         );
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
-        assert!(
-            reason.starts_with("its item auth:b.example.com: "),
-            "{t}: {reason}"
-        );
+        assert!(reason.starts_with("its item compose:b: "), "{t}: {reason}");
     }
 
     // Unchanged items do not make an unchanged module's removal a change,
@@ -4489,7 +4485,7 @@ fn a_module_that_left_is_removed_items_first() {
     let (_, out, _, _) = items_run(
         "items-left-quiet",
         &cfg,
-        &["rollback", "--only", "caddy", "--output", "json"],
+        &["rollback", "--only", "containers", "--output", "json"],
         &[("FAKE_LIST", list.as_str()), ("FAKE_RUN", quiet)],
     );
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -4499,7 +4495,7 @@ fn a_module_that_left_is_removed_items_first() {
     for (t, args) in [
         (
             "items-left-mixed-rb",
-            &["rollback", "--only", "caddy", "--output", "json"][..],
+            &["rollback", "--only", "containers", "--output", "json"][..],
         ),
         (
             "items-left-mixed-apply",
@@ -4516,23 +4512,59 @@ fn a_module_that_left_is_removed_items_first() {
         assert_eq!(v[0]["modules"][0]["status"], "changed", "{t}: {out}");
     }
 
+    // A record that changed since the listing stops it before anything runs:
+    // an item's, or the module's own.
+    for (t, moved, named) in [
+        (
+            "items-left-moved-item",
+            format!("[ \"$item\" = {hb} ]"),
+            "compose:b",
+        ),
+        (
+            "items-left-moved-module",
+            "[ -z \"$item\" ]".to_string(),
+            "containers",
+        ),
+    ] {
+        let show = format!(
+            "if {moved}; then h={}; else h={}; fi; echo \"script $h {}\"; \
+             echo 'anvil-registry: done'",
+            "cd".repeat(32),
+            "ab".repeat(32),
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, SCRIPT)
+        );
+        let (code, out, _, log) = items_run(
+            t,
+            &cfg,
+            &["rollback", "--only", "containers", "--output", "json"],
+            &[("FAKE_LIST", list.as_str()), ("FAKE_SHOW", show.as_str())],
+        );
+        assert_eq!(code, Some(1), "{t}: {out}");
+        assert!(!log.contains("run"), "{t}: {log}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v[0]["modules"][0]["reason"],
+            format!("the record of {named} changed since it was listed; nothing was run")
+        );
+    }
+
     // An item recorded meta only holds the whole module: nothing runs.
     let meta = items_listing(
-        &[("caddy", true)],
-        &[("caddy", a, true), ("caddy", b, false)],
+        &[("containers", true)],
+        &[("containers", a, true), ("containers", b, false)],
         v_str(),
     );
     let env = [("FAKE_LIST", meta.as_str())];
     let (code, out, _, log) = items_run(
         "items-left-meta-rb",
         &cfg,
-        &["rollback", "--only", "caddy", "--output", "json"],
+        &["rollback", "--only", "containers", "--output", "json"],
         &env,
     );
     assert_eq!(code, Some(1), "{out}");
     assert!(!log.contains("show") && !log.contains("run"), "{log}");
     assert!(
-        out.contains("an item of caddy (auth:b.example.com) is recorded meta only"),
+        out.contains("an item of containers (compose:b) is recorded meta only"),
         "{out}"
     );
     let (code, out, _, log) = items_run(
@@ -4548,7 +4580,7 @@ fn a_module_that_left_is_removed_items_first() {
     let (code, out, _, log) = items_run(
         "items-left-dry",
         &cfg,
-        &["rollback", "--dry-run", "--only", "caddy"],
+        &["rollback", "--dry-run", "--only", "containers"],
         &[("FAKE_LIST", list.as_str())],
     );
     assert_eq!(code, Some(0));
@@ -4558,8 +4590,8 @@ fn a_module_that_left_is_removed_items_first() {
             .unwrap_or_else(|| panic!("{needle}: {out}"))
     };
     assert!(
-        at("# ===== module: caddy item auth:a.example.com (stored rollback on 10.0.0.9) =====")
-            < at("# ===== module: caddy (stored rollback on 10.0.0.9) =====")
+        at("# ===== module: containers item compose:a (stored rollback on 10.0.0.9) =====")
+            < at("# ===== module: containers (stored rollback on 10.0.0.9) =====")
     );
     let (_, out, _, _) = items_run(
         "items-left-dry-json",
@@ -4568,7 +4600,7 @@ fn a_module_that_left_is_removed_items_first() {
             "rollback",
             "--dry-run",
             "--only",
-            "caddy",
+            "containers",
             "--output",
             "json",
         ],
@@ -4578,14 +4610,46 @@ fn a_module_that_left_is_removed_items_first() {
     assert_eq!(v[0]["item"], a, "{out}");
     assert_eq!(v[1]["item"], b);
     assert!(
-        v[2].get("item").is_none() && v[2]["module"] == "caddy",
+        v[2].get("item").is_none() && v[2]["module"] == "containers",
+        "{out}"
+    );
+    // A machine gets the whole key, to pass back to --item; a terminal a cut one.
+    let long = format!("compose:{}", "a".repeat(70));
+    let longs = items_listing(
+        &[("containers", true)],
+        &[("containers", &long, true)],
+        v_str(),
+    );
+    let (_, out, _, _) = items_run(
+        "items-left-dry-long-json",
+        &cfg,
+        &[
+            "rollback",
+            "--dry-run",
+            "--only",
+            "containers",
+            "--output",
+            "json",
+        ],
+        &[("FAKE_LIST", longs.as_str())],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v[0]["item"], long.as_str(), "{out}");
+    let (_, out, _, _) = items_run(
+        "items-left-dry-long",
+        &cfg,
+        &["rollback", "--dry-run", "--only", "containers"],
+        &[("FAKE_LIST", longs.as_str())],
+    );
+    assert!(
+        out.contains(&format!("item {} (stored", &long[..64])),
         "{out}"
     );
     // A listing that fails says so instead of hiding the items.
     let (_, out, _, _) = items_run(
         "items-left-dry-nolist",
         &cfg,
-        &["rollback", "--dry-run", "--only", "caddy"],
+        &["rollback", "--dry-run", "--only", "containers"],
         &[("FAKE_LIST", "exit 1")],
     );
     assert!(
@@ -4596,13 +4660,13 @@ fn a_module_that_left_is_removed_items_first() {
 
 #[test]
 fn rollback_item_undoes_one_item() {
-    let cfg = caddy_cfg("items-one.toml");
+    let cfg = compose_cfg("items-one.toml");
     let list = items_listing(
-        &[("caddy", true)],
+        &[("containers", true)],
         &[
-            ("caddy", GIT, true),
-            ("caddy", OLD, true),
-            ("caddy", "auth:meta.example.com", false),
+            ("containers", GIT, true),
+            ("containers", OLD, true),
+            ("containers", "compose:meta", false),
         ],
         v_str(),
     );
@@ -4613,7 +4677,13 @@ fn rollback_item_undoes_one_item() {
             t,
             &cfg,
             &[
-                "rollback", "--only", "caddy", "--item", key, "--output", "json",
+                "rollback",
+                "--only",
+                "containers",
+                "--item",
+                key,
+                "--output",
+                "json",
             ],
             &env,
         );
@@ -4624,8 +4694,12 @@ fn rollback_item_undoes_one_item() {
     // only for exactly that rollback.
     let (code, v, _, log) = item("items-one-cfg", GIT, &[]);
     assert_eq!(code, Some(0), "{v}");
-    assert_eq!(log, "rollback caddy item\nforget-items\n");
-    assert_eq!(v[0]["modules"][0]["module"], "caddy");
+    // Its own record, and no other, is the one to forget.
+    assert_eq!(
+        log,
+        format!("rollback containers item\nforget-items {}\n", hex(GIT))
+    );
+    assert_eq!(v[0]["modules"][0]["module"], "containers");
     assert_eq!(v[0]["modules"][0]["item"], GIT);
     assert_eq!(v[0]["modules"][0]["status"], "changed");
     let (code, v, _, log) = item(
@@ -4635,7 +4709,7 @@ fn rollback_item_undoes_one_item() {
     );
     assert_eq!(code, Some(1), "{v}");
     assert_eq!(
-        log, "rollback caddy item\n",
+        log, "rollback containers item\n",
         "a failed rollback keeps the record"
     );
     assert_eq!(v[0]["modules"][0]["reason"], "FAILED: boom");
@@ -4645,7 +4719,10 @@ fn rollback_item_undoes_one_item() {
         GIT,
         &[("FAKE_ROLLBACK", "echo 'CHANGED: x'")],
     );
-    assert_eq!((code, log.as_str()), (Some(1), "rollback caddy item\n"));
+    assert_eq!(
+        (code, log.as_str()),
+        (Some(1), "rollback containers item\n")
+    );
     let (code, v, _, _) = item(
         "items-one-cfg-kept",
         GIT,
@@ -4692,21 +4769,38 @@ fn rollback_item_undoes_one_item() {
         "{reason}"
     );
 
-    // Not recorded, or recorded meta only: nothing runs.
-    let (code, v, _, log) = item("items-one-none", "auth:none.example.com", &[]);
+    // Only the record that was listed runs: a script that changed between
+    // the listing and the read is refused.
+    let other = format!(
+        "echo 'script {} {}'; echo 'anvil-registry: done'",
+        "cd".repeat(32),
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, SCRIPT)
+    );
+    let (code, v, _, log) = item(
+        "items-one-left-moved",
+        OLD,
+        &[("FAKE_SHOW", other.as_str())],
+    );
     assert_eq!(code, Some(1));
     assert_eq!(
         v[0]["modules"][0]["reason"],
-        "caddy auth:none.example.com is not in the config and not recorded on this host"
+        "its record changed since it was listed; nothing was run"
+    );
+    assert!(!log.contains("run"), "{log}");
+
+    // Not recorded, or recorded meta only: nothing runs.
+    let (code, v, _, log) = item("items-one-none", "compose:none", &[]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        v[0]["modules"][0]["reason"],
+        "containers compose:none is not in the config and not recorded on this host"
     );
     assert_eq!(log, "list\n");
-    let (code, v, _, log) = item("items-one-meta", "auth:meta.example.com", &[]);
+    let (code, v, _, log) = item("items-one-meta", "compose:meta", &[]);
     assert_eq!(code, Some(1));
     let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
     assert!(
-        reason.starts_with(
-            "only meta is recorded for auth:meta.example.com on this host; put it back"
-        ),
+        reason.starts_with("only meta is recorded for compose:meta on this host; put it back"),
         "{reason}"
     );
     assert_eq!(log, "list\n");
@@ -4715,22 +4809,26 @@ fn rollback_item_undoes_one_item() {
     let (_, out, _, _) = items_run(
         "items-one-human",
         &cfg,
-        &["rollback", "--only", "caddy", "--item", OLD],
+        &["rollback", "--only", "containers", "--item", OLD],
         &[("FAKE_LIST", list.as_str())],
     );
     assert!(
         out.contains(
-            "== host 10.0.0.9 ==\n  caddy auth:old.example.com changed (from its stored rollback)"
+            "== host 10.0.0.9 ==\n  containers compose:old changed (from its stored rollback)"
         ),
         "{out}"
     );
 
     // An older record says which anvil wrote it.
-    let old = items_listing(&[("caddy", true)], &[("caddy", OLD, true)], "0.0.9");
+    let old = items_listing(
+        &[("containers", true)],
+        &[("containers", OLD, true)],
+        "0.0.9",
+    );
     let (_, out, _, _) = items_run(
         "items-one-skew",
         &cfg,
-        &["rollback", "--only", "caddy", "--item", OLD],
+        &["rollback", "--only", "containers", "--item", OLD],
         &[("FAKE_LIST", old.as_str())],
     );
     assert!(
@@ -4741,7 +4839,7 @@ fn rollback_item_undoes_one_item() {
 
 #[test]
 fn rollback_item_usage_and_dry_run() {
-    let cfg = caddy_cfg("items-usage.toml");
+    let cfg = compose_cfg("items-usage.toml");
     let usage = |t: &str, args: &[&str]| {
         let out = Command::new(bin())
             .env("PATH", refusing_ssh(t))
@@ -4759,7 +4857,7 @@ fn rollback_item_usage_and_dry_run() {
     };
     for args in [
         &["--item", GIT][..],
-        &["--only", "caddy,sshd", "--item", GIT][..],
+        &["--only", "containers,sshd", "--item", GIT][..],
     ] {
         let (code, _, err) = usage("items-usage-only", args);
         assert_eq!(code, Some(1), "{err}");
@@ -4769,30 +4867,30 @@ fn rollback_item_usage_and_dry_run() {
         );
     }
     for bad in ["nokey", "auth:", "auth:a b"] {
-        let (code, _, err) = usage("items-usage-key", &["--only", "caddy", "--item", bad]);
+        let (code, _, err) = usage("items-usage-key", &["--only", "containers", "--item", bad]);
         assert_eq!(code, Some(1), "{bad}: {err}");
         assert!(err.contains("is not an item key"), "{err}");
     }
-    let (code, _, err) = usage("items-usage-mod", &["--only", "ca/ddy", "--item", GIT]);
+    let (code, _, err) = usage("items-usage-mod", &["--only", "conta/iners", "--item", GIT]);
     assert_eq!(code, Some(1), "{err}");
 
     // --dry-run of a configured item is offline and masks nothing it shows.
     let (code, out, _) = usage(
         "items-dry-cfg",
-        &["--only", "caddy", "--item", GIT, "--dry-run"],
+        &["--only", "containers", "--item", GIT, "--dry-run"],
     );
     assert_eq!(code, Some(0), "{out}");
     assert!(
-        out.contains("# ===== module: caddy item auth:git.example.com (rollback) =====")
-            && out.contains("/etc/caddy/anvil-auth/git.example.com.caddy")
-            && !out.contains("/etc/caddy/Caddyfile"),
+        out.contains("# ===== module: containers item compose:git (rollback) =====")
+            && out.contains("/etc/anvil/compose/git/compose.yaml")
+            && !out.contains("# reload with the restored config"),
         "{out}"
     );
     let (_, out, _) = usage(
         "items-dry-cfg-json",
         &[
             "--only",
-            "caddy",
+            "containers",
             "--item",
             GIT,
             "--dry-run",
@@ -4808,14 +4906,21 @@ fn rollback_item_usage_and_dry_run() {
     let (code, out, _, log) = items_run(
         "items-dry-left",
         &cfg,
-        &["rollback", "--only", "caddy", "--item", OLD, "--dry-run"],
+        &[
+            "rollback",
+            "--only",
+            "containers",
+            "--item",
+            OLD,
+            "--dry-run",
+        ],
         &[],
     );
     assert_eq!(code, Some(0));
     assert_eq!(log, format!("show {}\n", hex(OLD)));
     assert!(
         out.contains(
-            "# ===== module: caddy item auth:old.example.com (stored rollback on 10.0.0.9) ====="
+            "# ===== module: containers item compose:old (stored rollback on 10.0.0.9) ====="
         ) && out.contains("# anvil-guard-accounts: ops"),
         "{out}"
     );
@@ -4825,7 +4930,7 @@ fn rollback_item_usage_and_dry_run() {
         &[
             "rollback",
             "--only",
-            "caddy",
+            "containers",
             "--item",
             OLD,
             "--dry-run",
@@ -4839,7 +4944,14 @@ fn rollback_item_usage_and_dry_run() {
     let (_, out, _, _) = items_run(
         "items-dry-left-none",
         &cfg,
-        &["rollback", "--only", "caddy", "--item", OLD, "--dry-run"],
+        &[
+            "rollback",
+            "--only",
+            "containers",
+            "--item",
+            OLD,
+            "--dry-run",
+        ],
         &[("FAKE_SHOW", "echo none; echo 'anvil-registry: done'")],
     );
     assert!(
@@ -4878,6 +4990,30 @@ fn a_stored_users_item_is_checked_against_the_login_account() {
     let all = ["rollback", "--only", "users"];
     let guarded = "#!/usr/bin/env bash\n# anvil-guard-accounts: admin\n";
     let unguarded = "#!/usr/bin/env bash\nset -e\n";
+    // The module's own script is safe: only the item's header decides, so
+    // the item's check cannot hide behind the module's.
+    let by_item = |item_script: &str| {
+        let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        format!(
+            "if [ -n \"$item\" ]; then s={}; else s={}; fi; echo \"script {} $s\"; \
+             echo 'anvil-registry: done'",
+            b(item_script),
+            b(SCRIPT),
+            "ab".repeat(32)
+        )
+    };
+    for (script, refused) in [(guarded, true), (unguarded, true), (SCRIPT, false)] {
+        let show = by_item(script);
+        let t = format!("items-guard-split-{}", script.len());
+        let (code, out, _, log) = items_run(
+            &t,
+            &cfg,
+            &all,
+            &[("FAKE_LIST", list.as_str()), ("FAKE_SHOW", show.as_str())],
+        );
+        assert_eq!(code, Some(i32::from(refused)), "{out}");
+        assert_eq!(!log.contains("run"), refused, "{log}");
+    }
     for (t, args) in [("items-guard-one", &one[..]), ("items-guard-all", &all[..])] {
         let (code, out, log) = run(t, args, guarded);
         assert_eq!(code, Some(1), "{out}");
@@ -4899,26 +5035,37 @@ fn a_stored_users_item_is_checked_against_the_login_account() {
 
 #[test]
 fn rollback_of_a_module_clears_its_configured_items_and_names_the_rest() {
-    let cfg = caddy_cfg("items-module.toml");
+    let cfg = compose_cfg("items-module.toml");
     let list = items_listing(
-        &[("caddy", true)],
-        &[("caddy", GIT, true), ("caddy", OLD, true)],
+        &[("containers", true)],
+        &[("containers", GIT, true), ("containers", OLD, true)],
         v_str(),
     );
-    let args = ["rollback", "--only", "caddy", "--output", "json"];
+    let args = ["rollback", "--only", "containers", "--output", "json"];
     let (code, out, _, log) =
         items_run("items-module", &cfg, &args, &[("FAKE_LIST", list.as_str())]);
     assert_eq!(code, Some(0), "{out}");
-    assert_eq!(log, "hashes\nlist\nrollback caddy\nforget-items\ndelete\n");
+    // Only the item the config names is forgotten with the module.
+    assert_eq!(
+        log,
+        format!(
+            "hashes\nlist\nrollback containers\nforget-items {}\ndelete\n",
+            hex(GIT)
+        )
+    );
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v[0]["modules"][0]["status"], "changed");
     assert_eq!(
         v[0]["modules"][0]["reason"],
-        "items no longer in the config are still on the host: auth:old.example.com; to undo \
-         one: anvil rollback --only caddy --item <key>"
+        "items no longer in the config are still on the host: compose:old; to undo \
+         one: anvil rollback --only containers --item <key>"
     );
     // Nothing left over: no note.
-    let clean = items_listing(&[("caddy", true)], &[("caddy", GIT, true)], v_str());
+    let clean = items_listing(
+        &[("containers", true)],
+        &[("containers", GIT, true)],
+        v_str(),
+    );
     let (_, out, _, _) = items_run(
         "items-module-clean",
         &cfg,
@@ -4943,6 +5090,20 @@ fn rollback_of_a_module_clears_its_configured_items_and_names_the_rest() {
         out.contains("rolled back, but its record on the host was kept"),
         "{out}"
     );
+    // A listing that failed is said, not read as "nothing was dropped".
+    let (code, out, _, _) = items_run(
+        "items-module-nolist",
+        &cfg,
+        &args,
+        &[("FAKE_LIST", "exit 1")],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("the items it no longer names in the config could not be listed: "),
+        "{reason}"
+    );
     // A failed rollback clears nothing and names nothing.
     let (code, out, _, log) = items_run(
         "items-module-fail",
@@ -4954,7 +5115,7 @@ fn rollback_of_a_module_clears_its_configured_items_and_names_the_rest() {
         ],
     );
     assert_eq!(code, Some(1));
-    assert_eq!(log, "hashes\nlist\nrollback caddy\n");
+    assert_eq!(log, "hashes\nlist\nrollback containers\n");
     assert!(!out.contains("still on the host"), "{out}");
     // A module that keeps no items apart needs no listing.
     let sshd = one_host_cfg(&tmpdir(), "items-module-plain.toml");

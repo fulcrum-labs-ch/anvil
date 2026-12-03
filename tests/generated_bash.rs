@@ -35,12 +35,6 @@ fn wide_config() -> Config {
         shell: Some("/usr/bin/zsh".into()),
         ssh_authorized_keys: Some(vec!["ssh-ed25519 AAAAC3Nz key'with quote".into()]),
     });
-    // A site with basic auth, so caddy's items (#51) are gated too.
-    let caddy = cfg.caddy.as_mut().expect("--full enables [caddy]");
-    caddy.sites[0].basic_auth = Some(fulcrum_anvil::config::schema::CaddyBasicAuth {
-        user: "ops".into(),
-        password_hash: "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG".into(),
-    });
     cfg.validate().expect("valid");
     cfg
 }
@@ -253,8 +247,11 @@ fn every_part_of_a_module_owns_its_state_alone() {
     for m in &plan.modules {
         let decl = m.declaration();
         assert_eq!(decl.overlaps(), Vec::<String>::new(), "module {}", m.id());
-        if m.id() == "caddy" {
-            assert_eq!(decl.items().len(), 1, "the wide config has one auth site");
+        if m.id() == "containers" {
+            assert!(
+                !decl.items().is_empty(),
+                "the wide config has a compose project"
+            );
         }
         let items = decl
             .items()

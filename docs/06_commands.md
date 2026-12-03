@@ -13,7 +13,7 @@ aborts the others; the exit code reflects the aggregate.
 | `--parallel N` | apply, check, status, rollback, score | `1` sequential (default), `0` all hosts at once, `N` caps concurrency |
 | `--host a,b` / `--exclude a,b` | every fleet command | select hosts by address, in config order; an unknown address or an empty selection is a hard error |
 | `--only mod1,mod2` | apply, check, diff, rollback | narrow to these modules; an unknown or disabled id is a hard error |
-| `--item kind:name` | rollback | one item of the single module in `--only` (e.g. `--only caddy --item auth:git.example.com`); see [`rollback`](#rollback) |
+| `--item kind:name` | rollback | one item of the single module in `--only` (e.g. `--only containers --item compose:wiki`); see [`rollback`](#rollback) |
 | `--timeout SECONDS` | apply, check, status, diff, rollback, score, report, doctor | kill and report a stalled remote or local call instead of hanging |
 | `--dry-run` | apply, rollback | print the exact scripts; nothing connects (`rollback --only` a module that left the config connects to show what its host stored) |
 | `--remove-apps` | apply | remove apps that left the config without asking (CI) |

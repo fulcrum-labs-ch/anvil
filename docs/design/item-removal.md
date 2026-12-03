@@ -347,14 +347,22 @@ Step 2 as built:
   module) is read and guard-checked before the first runs; one item
   without a script stops the removal before anything runs.
 - A stored item script runs only under a module whose items are committed.
-- The first module with items is caddy (`auth:<domain>`), so the paths
-  above run against a real declaration.
-- Known limit: left items are removed before the apply loop (as designed),
-  so between that removal and the module's converge the module's shared
-  files may still refer to the item (the Caddyfile importing the auth
-  file). A converge that then fails leaves that reference dangling until
-  the next successful apply; the running service is not reloaded in
-  between.
+- The first module with items is containers (below), so the paths above
+  run against a real declaration.
+- A stored rollback runs only if the script read is still the record that
+  was listed (same hash), for a module's items and for the module.
+- An item key longer than 127 bytes cannot be a directory name (its hex is
+  twice as long): the record step refuses it by name before it writes.
+- **caddy's `auth:<domain>` is not an item** (the table above listed it).
+  The Caddyfile imports the auth file, so the file may only go after a
+  Caddyfile that no longer imports it was validated and loaded. Removed on
+  its own (before the module converges, or by `rollback --item` while the
+  site still has basic auth), it would leave an import that fails the next
+  reload. The caddy module removes a stale auth file itself, after its
+  guarded reload; that is a change of its own.
+- Known limit: left items are removed before the apply loop (as designed).
+  An item must therefore not be something its module's shared files refer
+  to; every item kind is checked against that when its module adopts items.
 
 Step 3 as built, containers:
 

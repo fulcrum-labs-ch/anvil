@@ -1256,12 +1256,13 @@ fn an_item_is_shown_run_and_forgotten_by_itself() {
     }
     let state = format!("{}/state", scratch("item-steps"));
     let mark = |n: &str| format!("{state}/ran-{n}");
+    // Quoted: the scratch directory may hold a space.
     let part = |n: &str| {
         Declaration::new("demo")
-            .rollback_script(format!("touch {}\nprintf 'CHANGED: {n}\\n'\n", mark(n)))
+            .rollback_script(format!("touch '{}'\nprintf 'CHANGED: {n}\\n'\n", mark(n)))
     };
     let decl = Declaration::new("demo")
-        .rollback_script(format!("touch {}\n", mark("shared")))
+        .rollback_script(format!("touch '{}'\n", mark("shared")))
         .item("project:a", part("a"))
         .item("project:b", part("b"));
     let e = Entry::new(&decl, "app");
@@ -1327,6 +1328,7 @@ fn an_item_is_shown_run_and_forgotten_by_itself() {
         let (ok, out) = registry_run(&state, &render_forget_items("demo", &items));
         assert!(completed(ok, &out), "{out}");
     };
+    let b_meta = fs::read_to_string(format!("{}/meta", dir("project:b"))).unwrap();
     forget(&other);
     assert!(Path::new(&dir("project:b")).exists());
     forget(&ran);
@@ -1348,7 +1350,9 @@ fn an_item_is_shown_run_and_forgotten_by_itself() {
     let staged = format!("{state2}/applied/demo/items/{}", hex("project:a"));
     fs::create_dir_all(&staged).unwrap();
     fs::write(format!("{staged}/rollback.sh"), "touch /nonexistent/x\n").unwrap();
-    fs::write(format!("{staged}/meta"), "rollback_sha256=x\n").unwrap();
+    // The fingerprint matches the rollback asked about below, so only the
+    // uncommitted layout keeps the record.
+    fs::write(format!("{staged}/meta"), &b_meta).unwrap();
     let (ok, out) = registry_run(&state2, &render_show_item("demo", "project:a"));
     let (staged_hash, _) = parse_show(&out).unwrap();
     assert!(ok);
@@ -1357,9 +1361,18 @@ fn an_item_is_shown_run_and_forgotten_by_itself() {
         !rollback_completed(ok, &out) && out.contains("holds no committed items"),
         "{out}"
     );
-    let items = [("project:a".to_string(), ":\n".to_string())];
+    let items = [("project:a".to_string(), ran.clone())];
     let (ok, out) = registry_run(&state2, &render_forget_items("demo", &items));
     assert!(completed(ok, &out) && Path::new(&staged).exists(), "{out}");
+    // The same request deletes it once the layout is committed.
+    let rb = format!("{state2}/applied/demo/rollback.sh");
+    let script = fs::read_to_string(&rb).unwrap();
+    fs::write(&rb, script.replacen('\n', "\n# anvil-items: 1\n", 1)).unwrap();
+    let (ok, out) = registry_run(&state2, &render_forget_items("demo", &items));
+    assert!(completed(ok, &out) && !Path::new(&staged).exists(), "{out}");
+    fs::write(&rb, script).unwrap();
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(format!("{staged}/rollback.sh"), "touch /nonexistent/x\n").unwrap();
     // An items directory that is a symlink is never followed.
     let items_dir = format!("{state2}/applied/demo/items");
     let moved = format!("{}/elsewhere", scratch("item-link"));

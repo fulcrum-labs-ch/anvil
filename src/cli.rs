@@ -1705,7 +1705,6 @@ fn item_kept(key: &str) -> &'static str {
         "compose" => "its named volumes and images",
         "quadlet" => "its volumes and image",
         "runner" | "slot" => "its work volume",
-        "auth" => "the site itself, only its basic-auth file is deleted",
         _ => "its data",
     }
 }
@@ -2793,13 +2792,24 @@ fn rollback_left(
              applied and roll it back from the config{skew}"
         ));
     }
-    // Every script is read and checked before the first one runs.
+    // Every script is read and checked before the first one runs, and
+    // must still be the record that was listed.
     let mut steps: Vec<(Option<&str>, String)> = Vec::new();
-    for item in items.iter().map(|i| Some(i.id.as_str())).chain([None]) {
+    for (item, listed_hash) in items
+        .iter()
+        .map(|i| (Some(i.id.as_str()), &i.hash))
+        .chain([(None, &entry.hash)])
+    {
         let (hash, script) = match stored_script(host, id, item, timeout) {
             Ok(s) => s,
             Err(e) => return failed(e),
         };
+        if listed_hash.as_ref() != Some(&hash) {
+            return failed(format!(
+                "the record of {} changed since it was listed; nothing was run",
+                item.map_or(id.to_string(), |k| inert(k, 64))
+            ));
+        }
         if let Some(refusal) = guard_refusal(id, &script, host) {
             return failed(refusal);
         }
@@ -3129,8 +3139,25 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                                 .and_then(|()| forget(host, id, hash, &r.stored, timeout)),
                             None => Ok(()),
                         };
-                        // Items the config no longer names were not touched.
-                        let still = left_items(&listed, id, &r.items);
+                        // Items the config no longer names were not touched:
+                        // name them, or say that they could not be listed.
+                        let note = match &listed {
+                            _ if !(done && r.itemized) => None,
+                            Err(e) => Some(format!(
+                                "the items it no longer names in the config could not be \
+                                 listed: {e}"
+                            )),
+                            Ok(l) => {
+                                let still = left_items(l, id, &r.items);
+                                (!still.is_empty()).then(|| {
+                                    format!(
+                                        "items no longer in the config are still on the host: \
+                                         {}; to undo one: anvil rollback --only {id} --item <key>",
+                                        still.join(", ")
+                                    )
+                                })
+                            }
+                        };
                         match cleared {
                             Err(e) => (
                                 ApplyStatus::Failed,
@@ -3138,15 +3165,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                                     "rolled back, but its record on the host was kept: {e}"
                                 )),
                             ),
-                            Ok(()) if done && r.itemized && !still.is_empty() => (
-                                status,
-                                Some(format!(
-                                    "items no longer in the config are still on the host: {}; \
-                                     to undo one: anvil rollback --only {id} --item <key>",
-                                    still.join(", ")
-                                )),
-                            ),
-                            Ok(()) => (status, reason),
+                            Ok(()) => (status, note.or(reason)),
                         }
                     }
                     Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
@@ -3259,7 +3278,7 @@ fn rollback_dry_run(
                                             |e| format!("# {}\n", inert(&e, 200)),
                                             |s| s.1,
                                         );
-                                    (inert(&i.id, 64), script)
+                                    (i.id.clone(), script)
                                 })
                                 .collect(),
                             Err(e) => vec![(
@@ -3267,10 +3286,12 @@ fn rollback_dry_run(
                                 format!("# could not read the host's item records: {e}\n"),
                             )],
                         };
+                        // The whole key for a machine; cut and inert for a terminal.
                         for (key, script) in &items {
                             if human {
                                 println!(
-                                    "\n# ===== module: {id} item {key} (stored rollback on {}) =====",
+                                    "\n# ===== module: {id} item {} (stored rollback on {}) =====",
+                                    inert(key, 64),
                                     host.address
                                 );
                                 print!("{script}");
@@ -3376,19 +3397,15 @@ fn forget_items(
 /// The items `listed` holds under `id` that are not among `configured`,
 /// made inert: recorded, and no longer named by the config (#51).
 fn left_items(
-    listed: &std::result::Result<registry::Listing, String>,
+    listed: &registry::Listing,
     id: &str,
     configured: &[(String, String)],
 ) -> Vec<String> {
-    listed.as_ref().map_or_else(
-        |_| Vec::new(),
-        |l| {
-            l.items_of(id)
-                .filter(|i| !configured.iter().any(|(k, _)| *k == i.id))
-                .map(|i| inert(&i.id, 64))
-                .collect()
-        },
-    )
+    listed
+        .items_of(id)
+        .filter(|i| !configured.iter().any(|(k, _)| *k == i.id))
+        .map(|i| inert(&i.id, 64))
+        .collect()
 }
 
 /// `rollback --only <module> --item <key>` (#51): one item alone. While the
@@ -3527,6 +3544,11 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
                             .unwrap_or_default();
                         match stored_script(host, id, Some(key), timeout) {
                             Err(e) => failed(e),
+                            // Only the record that was listed is run.
+                            Ok((hash, _)) if i.hash.as_ref() != Some(&hash) => failed(
+                                "its record changed since it was listed; nothing was run"
+                                    .to_string(),
+                            ),
                             Ok((hash, script)) => match guard_refusal(id, &script, host) {
                                 Some(refusal) => failed(refusal),
                                 None => run_stored(host, id, Some(key), &hash, timeout, &skew),
@@ -4073,13 +4095,13 @@ mod tests {
         let l = left_with_items(
             &[],
             &[],
-            &[held("itsaplan"), held("kernel"), held("caddy")],
+            &[held("itsaplan"), held("kernel"), held("containers")],
             &[
                 ("itsaplan", listed("compose:a")),
                 ("itsaplan", listed("compose:b")),
                 ("kernel", listed("rule:x")),
-                ("caddy", listed("auth:a.example")),
-                ("caddy", meta_only),
+                ("containers", listed("compose:a")),
+                ("containers", meta_only),
             ],
             t,
         );
@@ -4115,7 +4137,7 @@ mod tests {
         );
         // One item without a script holds the whole module: only its
         // section, put back, removes it.
-        let stuck = row("caddy");
+        let stuck = row("containers");
         assert_eq!((stuck.action, stuck.stuck), ("remove", true));
         assert!(
             stuck
@@ -4164,25 +4186,25 @@ mod tests {
 
     #[test]
     fn items_a_module_in_the_config_no_longer_names_are_listed() {
-        let plan: Vec<String> = ["caddy", "users", "firewall"]
+        let plan: Vec<String> = ["containers", "users", "firewall"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let t = " -c 'my c' --host h";
-        let mut meta_app = listed("auth:meta.example");
+        let mut meta_app = listed("compose:meta");
         meta_app.has_script = false;
         let mut meta_access = listed("keys:carol");
         meta_access.has_script = false;
-        let mut old = listed("auth:old.example");
+        let mut old = listed("compose:old");
         old.version = Some("0.0.9".into());
         let l = left_with_items(
             &plan,
-            &[("caddy", "auth:git.example"), ("users", "account:alice")],
-            &[listed("caddy"), listed("users"), listed("itsaplan")],
+            &[("containers", "compose:git"), ("users", "account:alice")],
+            &[listed("containers"), listed("users"), listed("itsaplan")],
             &[
-                ("caddy", listed("auth:git.example")),
-                ("caddy", old),
-                ("caddy", meta_app),
+                ("containers", listed("compose:git")),
+                ("containers", old),
+                ("containers", meta_app),
                 ("users", listed("account:alice")),
                 ("users", listed("account:bob")),
                 ("users", listed("keys:bob")),
@@ -4204,14 +4226,14 @@ mod tests {
             [
                 ("".to_string(), None, "unreadable", "clean-up"),
                 (
-                    "caddy auth:meta.example".into(),
-                    Some("auth:meta.example"),
+                    "containers compose:meta".into(),
+                    Some("compose:meta"),
                     "app",
                     "remove"
                 ),
                 (
-                    "caddy auth:old.example".into(),
-                    Some("auth:old.example"),
+                    "containers compose:old".into(),
+                    Some("compose:old"),
                     "app",
                     "remove"
                 ),
@@ -4245,16 +4267,16 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            todo("auth:old.example"),
+            todo("compose:old"),
             "will be removed by the next apply (it asks first; `--remove-apps` in CI); keeps \
-             the site itself, only its basic-auth file is deleted (its stored rollback is from \
-             anvil 0.0.9); or now: `anvil rollback --only caddy --item 'auth:old.example' -c 'my c' --host h`"
+             its named volumes and images (its stored rollback is from \
+             anvil 0.0.9); or now: `anvil rollback --only containers --item 'compose:old' -c 'my c' --host h`"
         );
         assert_eq!(
-            todo("auth:meta.example"),
+            todo("compose:meta"),
             "apply cannot remove it: only meta is recorded for it; put it back in the config \
-             as it was applied, then run `anvil rollback --only caddy --item \
-             'auth:meta.example' -c 'my c' --host h`"
+             as it was applied, then run `anvil rollback --only containers --item \
+             'compose:meta' -c 'my c' --host h`"
         );
         assert!(
             todo("account:bob").starts_with(
@@ -4301,8 +4323,8 @@ mod tests {
         assert_eq!(
             drift,
             [
-                "caddy auth:meta.example",
-                "caddy auth:old.example",
+                "containers compose:meta",
+                "containers compose:old",
                 "itsaplan",
                 "users account:bob",
                 "users keys:bob",
@@ -4329,11 +4351,11 @@ mod tests {
             .iter()
             .map(|e| super::left_name(e))
             .collect();
-        assert_eq!(names, ["itsaplan", "caddy auth:old.example"]);
+        assert_eq!(names, ["itsaplan", "containers compose:old"]);
         // JSON names the item.
         let json = super::left_json(&left).unwrap();
-        assert_eq!(json[2]["item"], "auth:old.example");
-        assert_eq!(json[2]["module"], "caddy");
+        assert_eq!(json[2]["item"], "compose:old");
+        assert_eq!(json[2]["module"], "containers");
         assert!(json[5].get("item").is_none(), "{}", json[5]);
     }
 
