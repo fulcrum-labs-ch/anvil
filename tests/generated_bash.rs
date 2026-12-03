@@ -9,8 +9,9 @@ use fulcrum_anvil::diff::read_files_script;
 use fulcrum_anvil::engine::MARK_CHANGED;
 use fulcrum_anvil::modules::{lynis, Plan};
 use fulcrum_anvil::registry::{
-    render_delete, render_forget, render_hashes, render_list, render_record, render_run,
-    render_show, wrap_rollback, Entry,
+    render_delete, render_forget, render_forget_item, render_forget_items, render_hashes,
+    render_list, render_record, render_run, render_run_item, render_show, render_show_item,
+    wrap_rollback, Entry,
 };
 
 /// A config with EVERY implemented section enabled, built from the binary's
@@ -33,6 +34,12 @@ fn wide_config() -> Config {
         sudo: false,
         shell: Some("/usr/bin/zsh".into()),
         ssh_authorized_keys: Some(vec!["ssh-ed25519 AAAAC3Nz key'with quote".into()]),
+    });
+    // A site with basic auth, so caddy's items (#51) are gated too.
+    let caddy = cfg.caddy.as_mut().expect("--full enables [caddy]");
+    caddy.sites[0].basic_auth = Some(fulcrum_anvil::config::schema::CaddyBasicAuth {
+        user: "ops".into(),
+        password_hash: "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG".into(),
     });
     cfg.validate().expect("valid");
     cfg
@@ -246,6 +253,9 @@ fn every_part_of_a_module_owns_its_state_alone() {
     for m in &plan.modules {
         let decl = m.declaration();
         assert_eq!(decl.overlaps(), Vec::<String>::new(), "module {}", m.id());
+        if m.id() == "caddy" {
+            assert_eq!(decl.items().len(), 1, "the wide config has one auth site");
+        }
         let items = decl
             .items()
             .iter()
@@ -820,6 +830,10 @@ fn registry_and_wrapped_rollback_scripts_parse_under_bash_n() {
         render_forget("plugin::x", &"a".repeat(64)),
         render_show("users"),
         render_run("itsaplan", &"a".repeat(64)),
+        render_show_item("users", "account:o'ps"),
+        render_run_item("containers", "compose:a b", &"a".repeat(64)),
+        render_forget_item("containers", "compose:x", &"a".repeat(64)),
+        render_forget_items("users", &[("keys:x".into(), "#!/x\n'q'\n".into())]),
         render_delete("plugin::x", &"a".repeat(64), "#!/x\n'q'\n"),
     ];
     for m in &plan.modules {

@@ -1243,6 +1243,140 @@ fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
     assert!(completed(ok, &out) && parse_items(&out).is_empty(), "{out}");
 }
 
+#[test]
+fn an_item_is_shown_run_and_forgotten_by_itself() {
+    use fulcrum_anvil::registry::{
+        completed, fingerprinted, parse_listing, parse_show, render_forget, render_forget_item,
+        render_forget_items, render_list, render_record, render_run, render_run_item,
+        render_show_item, rollback_completed, Entry, ITEMS_KEPT, KEPT,
+    };
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    let state = format!("{}/state", scratch("item-steps"));
+    let mark = |n: &str| format!("{state}/ran-{n}");
+    let part = |n: &str| {
+        Declaration::new("demo")
+            .rollback_script(format!("touch {}\nprintf 'CHANGED: {n}\\n'\n", mark(n)))
+    };
+    let decl = Declaration::new("demo")
+        .rollback_script(format!("touch {}\n", mark("shared")))
+        .item("project:a", part("a"))
+        .item("project:b", part("b"));
+    let e = Entry::new(&decl, "app");
+    let (ok, out) = registry_run(&state, &render_record(&[&e], Path::new("h.toml")));
+    assert!(completed(ok, &out), "{out}");
+    let listing = || {
+        let (ok, out) = registry_run(&state, &render_list());
+        assert!(completed(ok, &out), "{out}");
+        parse_listing(&out)
+    };
+    let l = listing();
+    let module_hash = l.entries[0].hash.clone().unwrap();
+    let hash_of = |k: &str| {
+        l.items_of("demo")
+            .find(|i| i.id == k)
+            .and_then(|i| i.hash.clone())
+            .unwrap()
+    };
+    assert_eq!(l.items_of("demo").count(), 2);
+    assert_eq!(l.items_of("other").count(), 0);
+
+    // Show: the item's own script, with the hash the listing gave.
+    let (ok, out) = registry_run(&state, &render_show_item("demo", "project:a"));
+    let (hash, script) = parse_show(&out).unwrap();
+    assert!(completed(ok, &out) && hash == hash_of("project:a"));
+    assert!(script.contains("CHANGED: a") && !script.contains("CHANGED: b"));
+    let (_, out) = registry_run(&state, &render_show_item("demo", "project:zz"));
+    assert!(parse_show(&out).is_none(), "{out}");
+
+    // Run: only that item's script, and only with the listed hash.
+    let (ok, out) = registry_run(
+        &state,
+        &render_run_item("demo", "project:a", &"0".repeat(64)),
+    );
+    assert!(!rollback_completed(ok, &out) && out.contains("demo project:a"));
+    assert!(!Path::new(&mark("a")).exists());
+    let (ok, out) = registry_run(&state, &render_run_item("demo", "project:a", &hash));
+    assert!(rollback_completed(ok, &out), "{out}");
+    assert!(Path::new(&mark("a")).exists());
+    assert!(!Path::new(&mark("b")).exists() && !Path::new(&mark("shared")).exists());
+
+    // Forget: a changed hash keeps the record, the listed one deletes it,
+    // and the other item still holds the module's entry.
+    let dir = |k: &str| format!("{state}/applied/demo/items/{}", hex(k));
+    let (ok, out) = registry_run(
+        &state,
+        &render_forget_item("demo", "project:a", &"0".repeat(64)),
+    );
+    assert!(completed(ok, &out) && out.contains(KEPT), "{out}");
+    assert!(Path::new(&dir("project:a")).exists());
+    let (ok, out) = registry_run(&state, &render_forget_item("demo", "project:a", &hash));
+    assert!(completed(ok, &out) && !out.contains(KEPT), "{out}");
+    assert!(!Path::new(&dir("project:a")).exists() && Path::new(&dir("project:b")).exists());
+    let (ok, out) = registry_run(&state, &render_forget("demo", &module_hash));
+    assert!(completed(ok, &out) && out.contains(ITEMS_KEPT), "{out}");
+
+    // After a rollback rendered from the config: an item's record goes only
+    // if it was recorded for exactly the rollback that ran.
+    let other = fingerprinted(&part("other"));
+    let ran = e.items[1].rollback.clone();
+    let forget = |r: &str| {
+        let items = [("project:b".to_string(), r.to_string())];
+        let (ok, out) = registry_run(&state, &render_forget_items("demo", &items));
+        assert!(completed(ok, &out), "{out}");
+    };
+    forget(&other);
+    assert!(Path::new(&dir("project:b")).exists());
+    forget(&ran);
+    assert!(!Path::new(&dir("project:b")).exists());
+    // With no item left, the module's own script runs and its entry goes.
+    let (ok, out) = registry_run(&state, &render_run("demo", &module_hash));
+    assert!(rollback_completed(ok, &out), "{out}");
+    assert!(Path::new(&mark("shared")).exists());
+    let (ok, out) = registry_run(&state, &render_forget("demo", &module_hash));
+    assert!(completed(ok, &out) && !out.contains(ITEMS_KEPT), "{out}");
+    assert!(!Path::new(&format!("{state}/applied/demo")).exists());
+
+    // A staged item (its module's layout never committed) is never run,
+    // shown through a symlink, or deleted by the config's rollback.
+    let state2 = format!("{}/state", scratch("item-staged"));
+    let plain = Entry::new(&Declaration::new("demo").rollback_script(":\n"), "app");
+    let (ok, _) = registry_run(&state2, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(ok);
+    let staged = format!("{state2}/applied/demo/items/{}", hex("project:a"));
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(format!("{staged}/rollback.sh"), "touch /nonexistent/x\n").unwrap();
+    fs::write(format!("{staged}/meta"), "rollback_sha256=x\n").unwrap();
+    let (ok, out) = registry_run(&state2, &render_show_item("demo", "project:a"));
+    let (staged_hash, _) = parse_show(&out).unwrap();
+    assert!(ok);
+    let (ok, out) = registry_run(&state2, &render_run_item("demo", "project:a", &staged_hash));
+    assert!(
+        !rollback_completed(ok, &out) && out.contains("holds no committed items"),
+        "{out}"
+    );
+    let items = [("project:a".to_string(), ":\n".to_string())];
+    let (ok, out) = registry_run(&state2, &render_forget_items("demo", &items));
+    assert!(completed(ok, &out) && Path::new(&staged).exists(), "{out}");
+    // An items directory that is a symlink is never followed.
+    let items_dir = format!("{state2}/applied/demo/items");
+    let moved = format!("{}/elsewhere", scratch("item-link"));
+    fs::rename(&items_dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &items_dir).unwrap();
+    let (_, out) = registry_run(&state2, &render_show_item("demo", "project:a"));
+    assert!(parse_show(&out).is_none(), "{out}");
+    let (ok, out) = registry_run(
+        &state2,
+        &render_forget_item("demo", "project:a", &staged_hash),
+    );
+    assert!(completed(ok, &out), "{out}");
+    assert!(Path::new(&format!("{moved}/{}", hex("project:a"))).exists());
+    let (ok, out) = registry_run(&state2, &render_run_item("demo", "project:a", &staged_hash));
+    assert!(!ok && out.contains("is a symlink"), "{out}");
+}
+
 fn hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }

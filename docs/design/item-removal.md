@@ -326,6 +326,36 @@ Step 1 as built (two PRs: the engine, then the registry):
 - Left-item reporting moves to step 2, with removal: until something can
   remove an item, every line about one would only say that nothing can.
 
+Step 2 as built:
+
+- A left item is a row of the "no longer in the config" block, under its
+  module, in `apply`, `check`, `status` and `diff`; `left_config` JSON rows
+  carry `item`. `check` exits 3 for an app's item and for a left
+  `account:`, `keys:` or `authkey:` item.
+- `apply` removes a left app item with left apps: one question, or
+  `--remove-apps`; never under `--only`. An item recorded `meta` only is
+  reported and keeps `apply` from exiting 0, like a `meta`-only app.
+- `rollback --only <module> --item <key>`: rendered from the config while
+  the config names the item, and its record is then deleted only if it was
+  recorded for exactly that rollback; otherwise the host's stored script
+  runs, by the hash read with it. For `users`, the stored header's accounts
+  are checked against the login account first.
+- `rollback --only <module>` for a module in the config deletes the records
+  of the items the config names (same rule), then the module's; items the
+  config dropped are named in its output and stay.
+- A module that left the config: every stored script (items, then the
+  module) is read and guard-checked before the first runs; one item
+  without a script stops the removal before anything runs.
+- A stored item script runs only under a module whose items are committed.
+- The first module with items is caddy (`auth:<domain>`), so the paths
+  above run against a real declaration.
+- Known limit: left items are removed before the apply loop (as designed),
+  so between that removal and the module's converge the module's shared
+  files may still refer to the item (the Caddyfile importing the auth
+  file). A converge that then fails leaves that reference dangling until
+  the next successful apply; the running service is not reloaded in
+  between.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.

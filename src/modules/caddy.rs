@@ -640,14 +640,20 @@ impl Module for CaddyModule {
             "0644",
             "root:root",
         ));
+        // Each site's auth file is an item (#51): a site that drops its
+        // basic_auth, or leaves the config, leaves a record to remove it by.
+        decl = decl.itemized();
         for site in auth_sites {
             if let Some(generator) = Self::auth_generator(site) {
-                decl = decl.file(ManagedFile::computed(
-                    Self::auth_path(site),
-                    generator,
-                    "0640",
-                    "root:caddy",
-                ));
+                decl = decl.item(
+                    format!("auth:{}", site.domain),
+                    Declaration::new("caddy").file(ManagedFile::computed(
+                        Self::auth_path(site),
+                        generator,
+                        "0640",
+                        "root:caddy",
+                    )),
+                );
             }
         }
         if self.uses_dns() {
@@ -800,7 +806,24 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         let m = module(with_auth);
         assert!(!m.caddyfile().contains(HASH), "hash must not be diffable");
         let decl = m.declaration();
-        let snippet = decl
+        // The auth file is the site's item (#51), not part of the shared
+        // declaration: its rollback touches that file alone.
+        assert!(decl.overlaps().is_empty(), "{:?}", decl.overlaps());
+        let keys: Vec<&str> = decl.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["auth:git.example.com"]);
+        assert!(decl.files.iter().all(|f| !f.path.starts_with(AUTH_DIR)));
+        let alone = decl.render_item_rollback("auth:git.example.com").unwrap();
+        assert!(
+            alone.contains("/etc/caddy/anvil-auth/git.example.com.caddy")
+                && !alone.contains(CADDYFILE)
+                && !alone.contains("rmdir"),
+            "{alone}"
+        );
+        assert!(!decl
+            .render_shared_rollback()
+            .contains("git.example.com.caddy"));
+        let whole = decl.whole();
+        let snippet = whole
             .files
             .iter()
             .find(|f| f.path == "/etc/caddy/anvil-auth/git.example.com.caddy")
@@ -850,6 +873,9 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         assert_eq!(decl.files.len(), 1);
         assert!(!decl.render_apply().contains(AUTH_DIR));
         assert!(decl.rollback.is_none());
+        // Still itemized: the record of an auth file the config dropped
+        // must outlive the last one (#51).
+        assert!(decl.itemized && decl.items().is_empty());
     }
 
     #[test]

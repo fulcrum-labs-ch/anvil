@@ -272,6 +272,48 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
     s
 }
 
+/// Bash setting `__m`, the entry of module `id`, and `__e`, the entry a step
+/// acts on: `__m`, or the record of its item `item` (#51).
+fn address(id: &str, item: Option<&str>) -> String {
+    let m = format!("__m=\"$__d\"/{}\n", shell_escape(id));
+    match item {
+        Some(key) => format!("{m}__e=\"$__m/items\"/{}\n", item_dir(key)),
+        None => format!("{m}__e=$__m\n"),
+    }
+}
+
+/// Bash test: `__e` is not reached through a symlink. For a module that is
+/// its own entry; an item's path also crosses the module and `items`.
+fn plain(item: Option<&str>) -> &'static str {
+    match item {
+        Some(_) => "[ ! -L \"$__m\" ] && [ ! -L \"$__m/items\" ] && [ ! -L \"$__e\" ]",
+        None => "[ ! -L \"$__e\" ]",
+    }
+}
+
+/// Delete the records of `items` (key, the rollback that just ran for it,
+/// as [`fingerprinted`]) under module `id`, each only if it was recorded for
+/// exactly that rollback (#51): after a rollback rendered from the config,
+/// which undid the items the config names and no others.
+pub fn render_forget_items(id: &str, items: &[(String, String)]) -> String {
+    let mut s = prologue("forget-items");
+    s.push_str(COMMITTED);
+    s.push_str(&address(id, None));
+    s.push_str("if [ -d \"$__m/items\" ] && [ ! -L \"$__m\" ] && [ ! -L \"$__m/items\" ]; then\n");
+    s.push_str(LOCK);
+    s.push_str("if __committed \"$__m\"; then\n");
+    for (key, rollback) in items {
+        s.push_str(&format!(
+            "__i=\"$__m/items\"/{dir}\n\
+             if [ -d \"$__i\" ] && [ ! -L \"$__i\" ] && grep -qsxF \"rollback_sha256={sum}\" \"$__i/meta\"; then rm -rf -- \"$__i\"; fi\n",
+            dir = item_dir(key),
+            sum = fingerprint(rollback),
+        ));
+    }
+    s.push_str(&format!("fi\nfi\nprintf '%s\\n' {}\n", shell_escape(DONE)));
+    s
+}
+
 /// Read-only: print `<id>\t<sha256>` for each of `ids` that has an entry.
 pub fn render_hashes(ids: &[&str]) -> String {
     let mut s = prologue("hashes");
@@ -333,10 +375,19 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
 /// after its stored script ran ([`render_run`] checked that same hash) or as
 /// the acknowledgement of an entry anvil cannot undo.
 pub fn render_forget(id: &str, hash: &str) -> String {
+    forget(id, None, hash)
+}
+
+/// [`render_forget`] for the item `key` of `id` (#51): its record alone.
+pub fn render_forget_item(id: &str, key: &str, hash: &str) -> String {
+    forget(id, Some(key), hash)
+}
+
+fn forget(id: &str, item: Option<&str>, hash: &str) -> String {
     let mut s = prologue("forget");
     s.push_str(COMMITTED);
-    s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
-    s.push_str("if [ -d \"$__e\" ] && [ ! -L \"$__e\" ]; then\n");
+    s.push_str(&address(id, item));
+    s.push_str(&format!("if [ -d \"$__e\" ] && {}; then\n", plain(item)));
     s.push_str(LOCK);
     s.push_str(ENTRY_HASH);
     s.push_str(&format!(
@@ -364,10 +415,20 @@ pub const ITEMS_KEPT: &str = "anvil-registry: kept, it still holds items";
 /// Read-only: `script <sha256> <base64>` for `id`'s stored rollback, or
 /// `none` when the entry has no regular, non-symlinked `rollback.sh`.
 pub fn render_show(id: &str) -> String {
+    show(id, None)
+}
+
+/// [`render_show`] for the item `key` of `id` (#51).
+pub fn render_show_item(id: &str, key: &str) -> String {
+    show(id, Some(key))
+}
+
+fn show(id: &str, item: Option<&str>) -> String {
     let mut s = prologue("show");
+    s.push_str(&address(id, item));
     s.push_str(&format!(
-        "__f=\"$__d\"/{id}/rollback.sh\n\
-         if [ ! -L \"$__d\"/{id} ] && [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then\n\
+        "__f=\"$__e/rollback.sh\"\n\
+         if {plain} && [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then\n\
          \x20 # One read: hash and text describe the same bytes.\n\
          \x20 __t=$(mktemp)\n\
          \x20 trap 'rm -f \"$__t\"' EXIT\n\
@@ -377,7 +438,7 @@ pub fn render_show(id: &str) -> String {
          \x20 echo none\n\
          fi\n\
          printf '%s\\n' {done}\n",
-        id = shell_escape(id),
+        plain = plain(item),
         done = shell_escape(DONE),
     ));
     s
@@ -418,13 +479,33 @@ pub fn guard_accounts(script: &str) -> Option<Vec<String>> {
 /// still has `hash`, the one listed and checked before. Prints [`DONE`]
 /// after the script returned 0, as [`wrap_rollback`] does.
 pub fn render_run(id: &str, hash: &str) -> String {
+    run(id, None, hash)
+}
+
+/// [`render_run`] for the item `key` of `id` (#51): its stored rollback
+/// alone, and only under a module whose items are committed.
+pub fn render_run_item(id: &str, key: &str, hash: &str) -> String {
+    run(id, Some(key), hash)
+}
+
+fn run(id: &str, item: Option<&str>, hash: &str) -> String {
     let mut s = prologue("run");
     s.push_str(COMMITTED);
+    s.push_str(&address(id, item));
+    let name = match item {
+        Some(k) => format!("{id} {k}"),
+        None => id.to_string(),
+    };
+    // A staged item was never applied: only a committed one may run.
+    let committed = if item.is_some() {
+        "__committed \"$__m\" || __refuse 'its module holds no committed items'\n"
+    } else {
+        ""
+    };
     s.push_str(&format!(
-        "__e=\"$__d\"/{id}\n\
-         __f=\"$__e/rollback.sh\"\n\
-         __refuse() {{ printf 'FAILED: stored rollback of %s refused: %s\\n' {id} \"$1\"; exit 1; }}\n\
-         [ ! -L \"$__d\" ] && [ ! -L \"$__e\" ] || __refuse 'its registry entry is a symlink'\n\
+        "__f=\"$__e/rollback.sh\"\n\
+         __refuse() {{ printf 'FAILED: stored rollback of %s refused: %s\\n' {name} \"$1\"; exit 1; }}\n\
+         [ ! -L \"$__d\" ] && {plain} || __refuse 'its registry entry is a symlink'\n\
          [ -f \"$__f\" ] && [ ! -L \"$__f\" ] || __refuse 'no regular rollback.sh'\n\
          [ \"$(stat -c %u \"$__f\")\" = \"$(id -u)\" ] || __refuse 'not owned by root'\n\
          [ $(( 8#$(stat -c %a \"$__f\") & 8#022 )) -eq 0 ] || __refuse 'group- or world-writable'\n\
@@ -435,6 +516,7 @@ pub fn render_run(id: &str, hash: &str) -> String {
          # items are recorded (#51).\n\
          exec 9>\"$__d/.lock\"\n\
          flock 9\n\
+         {committed}\
          ! __has_items \"$__e\" || __refuse 'it still holds item records'\n\
          cat \"$__f\" > \"$__t\"\n\
          flock -u 9\n\
@@ -445,7 +527,8 @@ pub fn render_run(id: &str, hash: &str) -> String {
          __rc=$?\n\
          [ \"$__rc\" -ne 0 ] || printf '\\n%s\\n' {done}\n\
          exit \"$__rc\"\n",
-        id = shell_escape(id),
+        name = shell_escape(&name),
+        plain = plain(item),
         hash = shell_escape(hash),
         done = shell_escape(DONE),
     ));
@@ -526,6 +609,32 @@ pub struct Listed {
     pub hash: Option<String>,
     /// The listing named items under this entry (#51).
     pub has_items: bool,
+}
+
+/// Everything [`render_list`] printed: the entries and, per module, its
+/// items as (module, item) with the item's key in `id` (#51).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Listing {
+    pub entries: Vec<Listed>,
+    pub items: Vec<(String, Listed)>,
+}
+
+impl Listing {
+    /// The items recorded under module `id`.
+    pub fn items_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Listed> {
+        self.items
+            .iter()
+            .filter(move |(m, _)| m == id)
+            .map(|(_, i)| i)
+    }
+}
+
+/// [`parse_list`] and [`parse_items`] of one listing.
+pub fn parse_listing(stdout: &str) -> Listing {
+    Listing {
+        entries: parse_list(stdout),
+        items: parse_items(stdout),
+    }
 }
 
 /// The entries in [`render_list`]'s output. A malformed `entry` line becomes
