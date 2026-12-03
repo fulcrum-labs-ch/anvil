@@ -794,7 +794,9 @@ fn removable(left: &std::result::Result<Vec<Left>, String>) -> Vec<String> {
         |_| Vec::new(),
         |l| {
             l.iter()
-                .filter(|e| e.class == "app" && e.action == "remove" && e.has_script)
+                .filter(|e| {
+                    e.class == "app" && e.action == "remove" && e.has_script && !e.has_items
+                })
                 .map(|e| e.id.clone())
                 .collect()
         },
@@ -1225,7 +1227,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
         .iter()
         .flatten()
         .flatten()
-        .filter(|e| e.class == "app" && !e.has_script)
+        .filter(|e| e.class == "app" && (!e.has_script || e.has_items))
         .count();
     let decision = removal_decision(
         pending.iter().map(|(_, a)| a.len()).sum(),
@@ -1352,6 +1354,8 @@ struct Left {
     todo: String,
     /// Whether the host keeps its rollback script, so anvil can run it.
     has_script: bool,
+    /// Item records are kept under it (#51): nothing may remove it yet.
+    has_items: bool,
     /// The anvil version that recorded it, as the host said (untrusted).
     version: Option<String>,
     /// The entry's hash when it was listed: a removal acts on exactly that.
@@ -1449,6 +1453,15 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                          know; clean up by hand, then acknowledge it: {rollback}"
                     ),
                 ),
+                // Its stored script is the shared part only (#51).
+                Some(c) if e.has_items => (
+                    c.as_str(),
+                    if c == Class::App { "remove" } else { "keep" },
+                    format!(
+                        "holds item records this anvil cannot remove, so it stays on this host \
+                         as recorded by anvil {version}"
+                    ),
+                ),
                 Some(Class::App) if e.has_script => (
                     "app",
                     "remove",
@@ -1491,6 +1504,7 @@ fn left_config(plan: &[String], listed: &[registry::Listed], target: &str) -> Ve
                 origin,
                 todo,
                 has_script: e.has_script,
+                has_items: e.has_items,
                 version: e.version.clone(),
                 hash: e.hash.clone(),
             })
@@ -2487,6 +2501,14 @@ fn rollback_left(
             Err(e) => failed(format!("could not clear its record: {e}")),
         };
     }
+    // Its stored script is the shared part only: running it would leave the
+    // items behind, and the record could not be cleared (#51).
+    if entry.has_items {
+        return failed(format!(
+            "{id} still holds item records on this host, which this anvil cannot \
+             remove; nothing was run{skew}"
+        ));
+    }
     if !entry.has_script {
         return failed(format!(
             "only meta is recorded for {id} on this host; put its section back as it was \
@@ -2579,6 +2601,12 @@ fn forget_hash(
                 && out.stdout.contains(registry::KEPT) =>
         {
             Err("its record changed since it was read, so it was kept".into())
+        }
+        Ok(out)
+            if registry::completed(out.success(), &out.stdout)
+                && out.stdout.contains(registry::ITEMS_KEPT) =>
+        {
+            Err("it still holds item records, so it was kept".into())
         }
         Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(()),
         Ok(out) if out.success() => Err("the delete step did not complete".into()),
@@ -3347,6 +3375,27 @@ mod tests {
             config: Some("harden.toml".into()),
             has_script: true,
             hash: Some("ab".repeat(32)),
+            has_items: false,
+        }
+    }
+
+    #[test]
+    fn an_entry_holding_items_says_it_stays() {
+        let held = |id: &str| crate::registry::Listed {
+            has_items: true,
+            ..listed(id)
+        };
+        let l = left_config(&[], &[held("itsaplan"), held("kernel")], " -c c --host h");
+        assert_eq!((l[0].id.as_str(), l[0].action), ("itsaplan", "remove"));
+        assert_eq!((l[1].id.as_str(), l[1].action), ("kernel", "keep"));
+        for e in &l {
+            assert!(
+                e.todo
+                    .starts_with("holds item records this anvil cannot remove")
+                    && e.has_items,
+                "{}",
+                e.todo
+            );
         }
     }
 

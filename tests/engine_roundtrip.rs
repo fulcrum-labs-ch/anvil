@@ -1035,3 +1035,214 @@ fn stored_rollbacks_run_only_when_trusted_and_unchanged() {
         "absent: a no-op: {out}"
     );
 }
+
+#[test]
+fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
+    use fulcrum_anvil::registry::{
+        completed, parse_items, render_delete, render_forget, render_list, render_record,
+        stored_rollback, Entry, ITEMS_KEPT,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    let state = format!("{}/state", scratch("items"));
+    let part =
+        |n: &str| Declaration::new("demo").rollback_script(format!("printf 'CHANGED: {n}\\n'\n"));
+    let both = Declaration::new("demo")
+        .rollback_script(":\n")
+        .item("project:a", part("a"))
+        .item("project:b", part("b"));
+    let rec = |d: &Declaration| {
+        let e = Entry::new(d, "app");
+        let (ok, out) = registry_run(&state, &render_record(&[&e], Path::new("h.toml")));
+        assert!(completed(ok, &out), "{out}");
+    };
+    let items = || {
+        let (ok, out) = registry_run(&state, &render_list());
+        assert!(completed(ok, &out), "{out}");
+        let mut v: Vec<(String, String, bool)> = parse_items(&out)
+            .into_iter()
+            .map(|(m, l)| (m, l.id, l.has_script && l.hash.is_some()))
+            .collect();
+        v.sort();
+        v
+    };
+    let key = |m: &str, k: &str| (m.to_string(), k.to_string(), true);
+
+    // Before any itemized record, items found on disk are staged: not listed,
+    // and discarded by the first itemized record.
+    rec(&Declaration::new("demo").rollback_script(":\n"));
+    let staged = format!("{state}/applied/demo/items/{}", hex("project:c"));
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(format!("{staged}/rollback.sh"), ":\n").unwrap();
+    assert!(items().is_empty());
+    rec(&both);
+    assert_eq!(
+        items(),
+        [key("demo", "project:a"), key("demo", "project:b")]
+    );
+    assert!(!Path::new(&staged).exists());
+    // The module's own script is the shared part, flagged itemized in meta.
+    let applied = format!("{state}/applied/demo");
+    assert_eq!(
+        fs::read_to_string(format!("{applied}/rollback.sh")).unwrap(),
+        stored_rollback(&both)
+    );
+    assert!(!fs::read_to_string(format!("{applied}/rollback.sh"))
+        .unwrap()
+        .contains("CHANGED: a"));
+    // The stored script commits the layout; meta carries no marker for it.
+    assert!(fs::read_to_string(format!("{applied}/rollback.sh"))
+        .unwrap()
+        .contains("\n# anvil-items: 1\n"));
+    assert!(!fs::read_to_string(format!("{applied}/meta"))
+        .unwrap()
+        .contains("items=1"));
+
+    // An item the config dropped keeps its record; so does the last one.
+    rec(&Declaration::new("demo")
+        .rollback_script(":\n")
+        .item("project:a", part("a")));
+    assert_eq!(
+        items(),
+        [key("demo", "project:a"), key("demo", "project:b")]
+    );
+    rec(&Declaration::new("demo").rollback_script(":\n").itemized());
+    assert_eq!(items().len(), 2);
+
+    // A module entry is never deleted while it holds items.
+    let (ok, out) = registry_run(&state, &render_list());
+    let hash = fulcrum_anvil::registry::parse_list(&out)[0]
+        .hash
+        .clone()
+        .unwrap();
+    let shared = Declaration::new("demo").rollback_script(":\n").itemized();
+    let (ok2, out2) = registry_run(
+        &state,
+        &render_delete("demo", &hash, &stored_rollback(&shared)),
+    );
+    assert!(ok && completed(ok2, &out2), "{out2}");
+    assert!(Path::new(&applied).exists());
+    let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
+    assert!(completed(ok, &out) && out.contains(ITEMS_KEPT), "{out}");
+    assert!(Path::new(&applied).exists());
+
+    // A record that does not write items refuses to drop their commit.
+    let plain = Entry::new(&Declaration::new("demo").rollback_script(":\n"), "app");
+    let (ok, out) = registry_run(&state, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(
+        !ok && !completed(ok, &out),
+        "a record dropping committed items must fail: {out}"
+    );
+    assert_eq!(items().len(), 2);
+
+    // An items directory that cannot be read fails the listing, and is
+    // treated as holding items by delete and forget.
+    let dir = format!("{applied}/items");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it anyway: the subcase needs an unprivileged run.
+    if fs::read_dir(&dir).is_err() {
+        let (ok, out) = registry_run(&state, &render_list());
+        assert!(!completed(ok, &out), "{out}");
+        let (ok, out) = registry_run(&state, &render_forget("demo", &hash));
+        assert!(completed(ok, &out) && out.contains(ITEMS_KEPT), "{out}");
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // A committed items path that is a symlink fails the listing.
+    let moved = format!("{}/elsewhere", scratch("items-link"));
+    fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    let (ok, out) = registry_run(&state, &render_list());
+    assert!(!completed(ok, &out), "{out}");
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&moved, &dir).unwrap();
+
+    // A first conversion interrupted after meta, before the script with
+    // its header: the old script stays in charge and the items are staged.
+    let state2 = format!("{}/state", scratch("items-interrupted"));
+    let (ok, _) = registry_run(&state2, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(ok);
+    let e2 = format!("{state2}/applied/demo");
+    fs::create_dir_all(format!("{e2}/items/{}", hex("project:a"))).unwrap();
+    fs::write(
+        format!("{e2}/items/{}/rollback.sh", hex("project:a")),
+        ":\n",
+    )
+    .unwrap();
+    let mut meta = fs::read_to_string(format!("{e2}/meta")).unwrap();
+    meta.push_str("items=1\n");
+    fs::write(format!("{e2}/meta"), meta).unwrap();
+    let (ok, out) = registry_run(&state2, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).is_empty(), "{out}");
+    // ... and a record that does not write items discards that staging, so
+    // nothing keeps the entry from being deleted.
+    let (ok, _) = registry_run(&state2, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(ok);
+    assert!(!Path::new(&format!("{e2}/items")).exists());
+
+    // A new entry interrupted before its script: meta holds no commit, so
+    // its items stay staged.
+    let state3 = format!("{}/state", scratch("items-new"));
+    let (ok, _) = registry_run(
+        &state3,
+        &render_record(&[&Entry::new(&both, "app")], Path::new("h.toml")),
+    );
+    assert!(ok);
+    fs::remove_file(format!("{state3}/applied/demo/rollback.sh")).unwrap();
+    let (ok, out) = registry_run(&state3, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).is_empty(), "{out}");
+
+    // An entry without a stored script commits through meta; until the old
+    // script is gone, that script is still in charge.
+    let mut marked = both.clone();
+    marked.rollback_not_stored = true;
+    let state4 = format!("{}/state", scratch("items-meta"));
+    let (ok, _) = registry_run(&state4, &render_record(&[&plain], Path::new("h.toml")));
+    assert!(ok);
+    let full = fs::read_to_string(format!("{state4}/applied/demo/rollback.sh")).unwrap();
+    let (ok, _) = registry_run(
+        &state4,
+        &render_record(&[&Entry::new(&marked, "app")], Path::new("h.toml")),
+    );
+    assert!(ok);
+    let (ok, out) = registry_run(&state4, &render_list());
+    assert_eq!(parse_items(&out).len(), 2, "{out}");
+    assert!(completed(ok, &out));
+    // A committed meta-only entry that becomes scripted, interrupted before
+    // its new script: meta keeps its commit, so no committed item is lost.
+    let only_a = Declaration::new("demo")
+        .rollback_script(":\n")
+        .item("project:a", part("a"));
+    let rec = render_record(&[&Entry::new(&only_a, "app")], Path::new("h.toml"));
+    let cut = rec.rfind("__t=$(mktemp \"$__e/.rollback.").unwrap();
+    let (ok, out) = registry_run(&state4, &rec[..cut]);
+    assert!(ok, "{out}");
+    let (ok, out) = registry_run(&state4, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).len() == 2, "{out}");
+    // The finished record commits by the script; project:b keeps its record.
+    let (ok, _) = registry_run(&state4, &rec);
+    assert!(ok);
+    let (ok, out) = registry_run(&state4, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).len() == 2, "{out}");
+    // The run step refuses an entry whose items are recorded, under the lock.
+    let listed = fulcrum_anvil::registry::parse_list(&out);
+    let hash = listed[0].hash.clone().unwrap();
+    let (ok, out) = registry_run(&state4, &fulcrum_anvil::registry::render_run("demo", &hash));
+    assert!(!ok && out.contains("it still holds item records"), "{out}");
+    let (ok, _) = registry_run(
+        &state4,
+        &render_record(&[&Entry::new(&marked, "app")], Path::new("h.toml")),
+    );
+    assert!(ok);
+    // Put the old script back, as an interruption before its removal leaves it.
+    fs::write(format!("{state4}/applied/demo/rollback.sh"), full).unwrap();
+    let (ok, out) = registry_run(&state4, &render_list());
+    assert!(completed(ok, &out) && parse_items(&out).is_empty(), "{out}");
+}
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}

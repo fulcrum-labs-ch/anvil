@@ -1,6 +1,7 @@
 # Removing an item inside a section (#51)
 
-Status: **accepted by the owner on 2026-12-03.** No code yet. Builds on
+Status: **accepted by the owner on 2026-12-03. Step 1 (engine and
+registry) is implemented.** Builds on
 [`section-removal.md`](section-removal.md) (#39, steps 1 to 3 implemented)
 and keeps its rules: apps follow the config after confirmation, access is
 never removed by `apply`, data is kept.
@@ -300,6 +301,30 @@ One PR each, after this design is accepted.
 3. **Modules, one PR each:** containers; github_runner and forgejo_runner
    slots; users accounts; beszel and caddy; headscale keys; firewall rules
    (as decided below).
+
+Step 1 as built (two PRs: the engine, then the registry):
+
+- The commit point is the last rename of the record: the module's
+  `rollback.sh` carrying `# anvil-items: 1`, or, for a module recorded
+  `meta` only, its `meta` carrying `items=1`. Until then the old script,
+  which still covers the items, stays in charge; item directories under an
+  uncommitted entry are staged, never listed, and discarded by the next
+  record.
+- A record that does not write items (an anvil or module without them)
+  refuses, failing closed, to overwrite an entry whose items are committed.
+- An `items` directory that cannot be read fails the listing and counts as
+  holding items for delete and forget.
+- A module marks itself itemized (`Declaration::itemized`) even while its
+  config names no item, so dropping its last item still leaves that item's
+  record to report.
+- An item's directory is the hex of its key. The listing prints
+  `item <module> <dir> <meta> <script> <hash>` lines after the module's
+  `entry` line; an older anvil ignores them.
+- A module entry that still holds items is never deleted: the delete step
+  keeps it, and `forget` reports it kept (`anvil-registry: kept, it still
+  holds items`).
+- Left-item reporting moves to step 2, with removal: until something can
+  remove an item, every line about one would only say that nothing can.
 
 ## Decisions
 

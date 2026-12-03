@@ -16,6 +16,27 @@ pub const DONE: &str = "anvil-registry: done";
 /// Header line of a stored rollback naming the accounts its `users` guard
 /// checks against the login account.
 pub const GUARD_HEADER: &str = "# anvil-guard-accounts:";
+/// Header line of an itemized module's stored rollback (#51): its items are
+/// stored apart, and this script is the shared part only. Written last, the
+/// script carrying it commits the layout; see [`COMMITTED`].
+pub const ITEMS_HEADER: &str = "# anvil-items: 1";
+
+/// Shell helpers for an entry `$1`. `__committed`: its items count, because
+/// the layout was committed: by the stored script's [`ITEMS_HEADER`], or by
+/// `items=1` in `meta` for an entry without a script. `__has_items`: its
+/// layout is committed and its `items` directory is not empty, or cannot be
+/// read. Uncommitted (staged) items were never applied and hold nothing.
+const COMMITTED: &str = "__committed() {\n\
+  if [ -f \"$1/rollback.sh\" ] && [ ! -L \"$1/rollback.sh\" ]; then grep -qxF '# anvil-items: 1' \"$1/rollback.sh\"\n\
+  else grep -qsxF 'items=1' \"$1/meta\"; fi\n\
+}\n\
+__has_items() {\n\
+  __committed \"$1\" || return 1\n\
+  [ -e \"$1/items\" ] || [ -L \"$1/items\" ] || return 1\n\
+  [ -r \"$1/items\" ] && [ -x \"$1/items\" ] || return 0\n\
+  __l=$(ls -A -- \"$1/items\") || return 0\n\
+  [ -n \"$__l\" ]\n\
+}\n";
 
 /// One module's registry entry, rendered once per run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,26 +48,66 @@ pub struct Entry {
     /// What `meta` keeps the SHA-256 of, so a rollback can prove it is the
     /// one the entry was recorded for: see [`fingerprinted`].
     pub rollback: String,
+    /// The module keeps its items apart (#51): `meta` says so, and `script`
+    /// is its shared part only.
+    pub itemized: bool,
+    pub items: Vec<ItemEntry>,
+}
+
+/// One item's record under its module's entry (#51).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemEntry {
+    pub key: String,
+    pub script: Option<String>,
+    pub rollback: String,
 }
 
 impl Entry {
     pub fn new(decl: &Declaration, class: &'static str) -> Entry {
+        let items = decl
+            .items()
+            .iter()
+            .map(|i| {
+                let mut part = i.part.clone();
+                part.module_id = decl.module_id.clone();
+                part.runs_locally = decl.runs_locally;
+                ItemEntry {
+                    key: i.key.clone(),
+                    script: storable(&part).then(|| stored_rollback(&part)),
+                    rollback: fingerprinted(&part),
+                }
+            })
+            .collect();
         Entry {
             id: decl.module_id.clone(),
             class,
             script: storable(decl).then(|| stored_rollback(decl)),
             rollback: fingerprinted(decl),
+            itemized: decl.itemized,
+            items,
         }
     }
 }
 
+/// An item's directory name: the hex of its key, so no key byte can name a
+/// path of its own.
+fn item_dir(key: &str) -> String {
+    key.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The module's rollback with the guard inputs in its header (after the
-/// shebang), so script and guard always come from the same apply.
+/// shebang), so script and guard always come from the same apply. For a
+/// module with items, the shared part only: each item is stored apart.
 pub fn stored_rollback(decl: &Declaration) -> String {
-    let rb = decl.render_rollback();
+    let rb = decl.render_shared_rollback();
     let (first, rest) = rb.split_once('\n').unwrap_or((&rb, ""));
+    let items = if decl.itemized {
+        format!("{ITEMS_HEADER}\n")
+    } else {
+        String::new()
+    };
     format!(
-        "{first}\n{GUARD_HEADER} {}\n{rest}",
+        "{first}\n{GUARD_HEADER} {}\n{items}{rest}",
         decl.guard_accounts.join(" ")
     )
 }
@@ -129,31 +190,83 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
     s.push_str("umask 077\n__at=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n");
     let version = shell_escape(env!("CARGO_PKG_VERSION"));
     let config = shell_escape(&config_label(config));
-    for e in entries {
-        s.push_str(&format!(
-            "__e=\"$__d\"/{id}\n\
-             [ ! -L \"$__e\" ] || {{ echo \"anvil: $__e is a symlink; refusing\" >&2; exit 1; }}\n\
-             mkdir -p \"$__e\"\n",
-            id = shell_escape(&e.id)
-        ));
-        match &e.script {
-            Some(script) => s.push_str(&format!(
-                "__t=$(mktemp \"$__e/.rollback.XXXXXX\")\n\
+    let refuse = |var: &str| {
+        format!("[ ! -L \"${var}\" ] || {{ echo \"anvil: ${var} is a symlink; refusing\" >&2; exit 1; }}\n")
+    };
+    // `rollback.sh` (or none) and `meta`, each through a temp file renamed
+    // over the old one, in the directory `$<var>`.
+    let script_of = |var: &str, script: &Option<String>| match script {
+        Some(script) => format!(
+            "__t=$(mktemp \"${var}/.rollback.XXXXXX\")\n\
                  printf '%s' {b64} | base64 -d > \"$__t\"\n\
                  chmod 0600 \"$__t\"\n\
-                 mv -f \"$__t\" \"$__e/rollback.sh\"\n",
-                b64 = shell_escape(&crate::engine::b64(script)),
-            )),
-            None => s.push_str("rm -f \"$__e/rollback.sh\"\n"),
-        }
-        s.push_str(&format!(
-            "__t=$(mktemp \"$__e/.meta.XXXXXX\")\n\
-             printf 'version=%s\\napplied_at=%s\\nclass=%s\\nconfig=%s\\nrollback_sha256=%s\\n' {version} \"$__at\" {class} {config} \"{sum}\" > \"$__t\"\n\
+                 mv -f \"$__t\" \"${var}/rollback.sh\"\n",
+            b64 = shell_escape(&crate::engine::b64(script)),
+        ),
+        None => format!("rm -f \"${var}/rollback.sh\"\n"),
+    };
+    let meta_of = |var: &str, rollback: &str, extra: &str, class: &str| {
+        format!(
+            "__t=$(mktemp \"${var}/.meta.XXXXXX\")\n\
+             printf 'version=%s\\napplied_at=%s\\nclass=%s\\nconfig=%s\\nrollback_sha256=%s\\n{extra}' {version} \"$__at\" {class} {config} \"{sum}\" > \"$__t\"\n\
              chmod 0600 \"$__t\"\n\
-             mv -f \"$__t\" \"$__e/meta\"\n",
-            class = shell_escape(e.class),
-            sum = fingerprint(&e.rollback),
-        ));
+             mv -f \"$__t\" \"${var}/meta\"\n",
+            sum = fingerprint(rollback),
+        )
+    };
+    s.push_str(COMMITTED);
+    for e in entries {
+        let class = shell_escape(e.class);
+        s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(&e.id)));
+        s.push_str(&refuse("__e"));
+        s.push_str("mkdir -p \"$__e\"\n");
+        if !e.itemized {
+            // Never drop the commit of items this record does not write.
+            s.push_str(
+                "if __committed \"$__e\" && __has_items \"$__e\"; then\n\
+                 \x20 echo \"anvil: $__e holds item records this anvil does not write; refusing\" >&2; exit 1\n\
+                 fi\n\
+                 __committed \"$__e\" || rm -rf -- \"$__e/items\"\n",
+            );
+            s.push_str(&script_of("__e", &e.script));
+            s.push_str(&meta_of("__e", &e.rollback, "", &class));
+            continue;
+        }
+        {
+            // Items under an entry whose layout is not committed were staged
+            // by a record that never finished, so never applied: discard them.
+            // `__mk`: keep meta's commit if the entry had one, so a meta-only
+            // entry becoming scripted stays committed until its new script is.
+            s.push_str(
+                "__mk=''\n\
+                 if __committed \"$__e\"; then __mk=$'items=1\\n'; fi\n\
+                 [ -n \"$__mk\" ] || rm -rf -- \"$__e/items\"\n\
+                 [ ! -L \"$__e/items\" ] || { echo \"anvil: $__e/items is a symlink; refusing\" >&2; exit 1; }\n\
+                 mkdir -p \"$__e/items\"\n",
+            );
+            for i in &e.items {
+                s.push_str(&format!("__i=\"$__e/items\"/{}\n", item_dir(&i.key)));
+                s.push_str(&refuse("__i"));
+                s.push_str("mkdir -p \"$__i\"\n");
+                s.push_str(&script_of("__i", &i.script));
+                s.push_str(&meta_of("__i", &i.rollback, "", &class));
+            }
+        }
+        // The commit is the last change: the rename of the script with its
+        // header, or, for an entry without one, the removal of the old script
+        // once `meta` says `items=1`. Until then the old script, which covers
+        // the items, stays in charge; a new entry has no commit before it.
+        if e.script.is_some() {
+            s.push_str(&meta_of("__e", &e.rollback, "%s", &class).replacen(
+                "> \"$__t\"",
+                "\"$__mk\" > \"$__t\"",
+                1,
+            ));
+            s.push_str(&script_of("__e", &e.script));
+        } else {
+            s.push_str(&meta_of("__e", &e.rollback, "items=1\\n", &class));
+            s.push_str(&script_of("__e", &e.script));
+        }
     }
     s.push_str(&format!("printf '%s\\n' {}\n", shell_escape(DONE)));
     s
@@ -198,13 +311,15 @@ pub fn parse_hashes(stdout: &str, ids: &[&str]) -> Vec<(String, String)> {
 /// `[github_runner]`) covers more than the one that ran, so it is kept.
 pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     let mut s = prologue("delete");
+    s.push_str(COMMITTED);
     s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
     s.push_str("if [ -d \"$__e\" ]; then\n");
     s.push_str(LOCK);
     s.push_str(ENTRY_HASH);
     s.push_str(&format!(
         "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ] \\\n\
-         \x20 && grep -qsxF \"rollback_sha256={sum}\" \"$__e/meta\"; then rm -rf -- \"$__e\"; fi\n\
+         \x20 && grep -qsxF \"rollback_sha256={sum}\" \"$__e/meta\" \\\n\
+         \x20 && ! __has_items \"$__e\"; then rm -rf -- \"$__e\"; fi\n\
          fi\n\
          printf '%s\\n' {done}\n",
         hash = shell_escape(hash),
@@ -219,17 +334,20 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
 /// the acknowledgement of an entry anvil cannot undo.
 pub fn render_forget(id: &str, hash: &str) -> String {
     let mut s = prologue("forget");
+    s.push_str(COMMITTED);
     s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
     s.push_str("if [ -d \"$__e\" ] && [ ! -L \"$__e\" ]; then\n");
     s.push_str(LOCK);
     s.push_str(ENTRY_HASH);
     s.push_str(&format!(
-        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ]; then rm -rf -- \"$__e\"\n\
+        "if __has_items \"$__e\"; then printf '%s\\n' {items_kept}\n\
+         elif [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ]; then rm -rf -- \"$__e\"\n\
          else printf '%s\\n' {kept}; fi\n\
          fi\n\
          printf '%s\\n' {done}\n",
         hash = shell_escape(hash),
         kept = shell_escape(KEPT),
+        items_kept = shell_escape(ITEMS_KEPT),
         done = shell_escape(DONE),
     ));
     s
@@ -238,6 +356,10 @@ pub fn render_forget(id: &str, hash: &str) -> String {
 /// Printed by [`render_forget`] when the entry is there but no longer has the
 /// hash it was read with: it was kept, not deleted.
 pub const KEPT: &str = "anvil-registry: kept, changed since it was read";
+
+/// Printed by [`render_forget`] for an entry that still holds item records
+/// (#51): they were never undone, so the module's record stays.
+pub const ITEMS_KEPT: &str = "anvil-registry: kept, it still holds items";
 
 /// Read-only: `script <sha256> <base64>` for `id`'s stored rollback, or
 /// `none` when the entry has no regular, non-symlinked `rollback.sh`.
@@ -297,6 +419,7 @@ pub fn guard_accounts(script: &str) -> Option<Vec<String>> {
 /// after the script returned 0, as [`wrap_rollback`] does.
 pub fn render_run(id: &str, hash: &str) -> String {
     let mut s = prologue("run");
+    s.push_str(COMMITTED);
     s.push_str(&format!(
         "__e=\"$__d\"/{id}\n\
          __f=\"$__e/rollback.sh\"\n\
@@ -307,7 +430,14 @@ pub fn render_run(id: &str, hash: &str) -> String {
          [ $(( 8#$(stat -c %a \"$__f\") & 8#022 )) -eq 0 ] || __refuse 'group- or world-writable'\n\
          __t=$(mktemp)\n\
          trap 'rm -f \"$__t\"' EXIT\n\
+         # Under the registry lock: no record commits items between the\n\
+         # check and the copy. A shared-only script must not run while its\n\
+         # items are recorded (#51).\n\
+         exec 9>\"$__d/.lock\"\n\
+         flock 9\n\
+         ! __has_items \"$__e\" || __refuse 'it still holds item records'\n\
          cat \"$__f\" > \"$__t\"\n\
+         flock -u 9\n\
          [ \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" = {hash} ] || __refuse 'it changed since it was listed'\n\
          [ -z \"${{ANVIL_STATE_DIR:-}}\" ] || export ANVIL_STATE_DIR\n\
          set +e\n\
@@ -329,6 +459,7 @@ pub fn render_run(id: &str, hash: &str) -> String {
 /// is there but not a plain directory fails: it is not a fresh host.
 pub fn render_list() -> String {
     let mut s = prologue("list");
+    s.push_str(COMMITTED);
     s.push_str(&format!(
         "if [ -L \"$__d\" ] || {{ [ -e \"$__d\" ] && [ ! -d \"$__d\" ]; }}; then\n\
          \x20 echo \"anvil: $__d is not a directory\" >&2\n\
@@ -339,22 +470,38 @@ pub fn render_list() -> String {
          \x20 # make sure it can, so a failed read is never an empty registry.\n\
          \x20 # Names readable but not searchable (mode 0400) would skip every entry.\n\
          \x20 {{ [ -x \"$__d\" ] && ls -A -- \"$__d\" > /dev/null; }} || {{ echo \"anvil: cannot read $__d\" >&2; exit 1; }}\n\
-         for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
-         \x20 # A symlinked entry is listed but never read through.\n\
-         \x20 [ -d \"$__e\" ] || [ -L \"$__e\" ] || continue\n\
-         \x20 __n=$(printf '%s' \"${{__e##*/}}\" | base64 -w0)\n\
+         # __read <dir>: its base64 name, meta, whether it has a script, hash.\n\
+         __read() {{\n\
+         \x20 __n=$(printf '%s' \"${{1##*/}}\" | base64 -w0)\n\
          \x20 __m=-\n\
          \x20 __r=0\n\
          \x20 __h=-\n\
-         \x20 if [ ! -L \"$__e\" ]; then\n\
-         \x20\x20 if [ -f \"$__e/meta\" ] && [ ! -L \"$__e/meta\" ] && [ -s \"$__e/meta\" ]; then __m=$(base64 -w0 < \"$__e/meta\"); fi\n\
-         \x20\x20 if [ -f \"$__e/rollback.sh\" ] && [ ! -L \"$__e/rollback.sh\" ]; then __r=1; fi\n\
+         \x20 if [ ! -L \"$1\" ]; then\n\
+         \x20\x20 if [ -f \"$1/meta\" ] && [ ! -L \"$1/meta\" ] && [ -s \"$1/meta\" ]; then __m=$(base64 -w0 < \"$1/meta\"); fi\n\
+         \x20\x20 if [ -f \"$1/rollback.sh\" ] && [ ! -L \"$1/rollback.sh\" ]; then __r=1; fi\n\
          \x20\x20 # The entry's hash, as the delete and forget steps take it.\n\
-         \x20\x20 __f=\"$__e/rollback.sh\"\n\
-         \x20\x20 if [ ! -f \"$__f\" ] || [ -L \"$__f\" ]; then __f=\"$__e/meta\"; fi\n\
+         \x20\x20 __f=\"$1/rollback.sh\"\n\
+         \x20\x20 if [ ! -f \"$__f\" ] || [ -L \"$__f\" ]; then __f=\"$1/meta\"; fi\n\
          \x20\x20 if [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then __h=$(sha256sum < \"$__f\" | cut -d' ' -f1); fi\n\
          \x20 fi\n\
+         }}\n\
+         for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
+         \x20 # A symlinked entry is listed but never read through.\n\
+         \x20 [ -d \"$__e\" ] || [ -L \"$__e\" ] || continue\n\
+         \x20 __read \"$__e\"\n\
+         \x20 __en=$__n\n\
          \x20 printf 'entry %s %s %s %s\\n' \"$__n\" \"$__m\" \"$__r\" \"$__h\"\n\
+         \x20 # Items count only once their layout was committed (#51).\n\
+         \x20 if [ ! -L \"$__e\" ] && __committed \"$__e\" && {{ [ -e \"$__e/items\" ] || [ -L \"$__e/items\" ]; }}; then\n\
+         \x20\x20 {{ [ -d \"$__e/items\" ] && [ ! -L \"$__e/items\" ] && [ -r \"$__e/items\" ] && [ -x \"$__e/items\" ] \\\n\
+         \x20\x20\x20 && ls -A -- \"$__e/items\" > /dev/null; }} \\\n\
+         \x20\x20\x20 || {{ echo \"anvil: cannot read $__e/items\" >&2; exit 1; }}\n\
+         \x20\x20 for __i in \"$__e/items\"/* \"$__e/items\"/.[!.]* \"$__e/items\"/..?*; do\n\
+         \x20\x20\x20 [ -d \"$__i\" ] || [ -L \"$__i\" ] || continue\n\
+         \x20\x20\x20 __read \"$__i\"\n\
+         \x20\x20\x20 printf 'item %s %s %s %s %s\\n' \"$__en\" \"$__n\" \"$__m\" \"$__r\" \"$__h\"\n\
+         \x20\x20 done\n\
+         \x20 fi\n\
          done\n\
          fi\n\
          printf '%s\\n' {done}\n",
@@ -377,6 +524,8 @@ pub struct Listed {
     /// The entry's hash (of `rollback.sh`, or `meta` without one), so a
     /// later step can act on exactly the entry listed; `None` if unreadable.
     pub hash: Option<String>,
+    /// The listing named items under this entry (#51).
+    pub has_items: bool,
 }
 
 /// The entries in [`render_list`]'s output. A malformed `entry` line becomes
@@ -384,6 +533,7 @@ pub struct Listed {
 /// dropped; other lines are ignored. Whether the step completed is
 /// [`completed`]'s question.
 pub fn parse_list(stdout: &str) -> Vec<Listed> {
+    let items = parse_items(stdout);
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
     let decode = |f: &str| {
@@ -402,33 +552,81 @@ pub fn parse_list(stdout: &str) -> Vec<Listed> {
             let Some(id) = decode(name) else {
                 return Listed::default();
             };
-            let hex = |h: &str| {
-                h.len() == 64
-                    && h.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            };
-            let mut e = Listed {
-                id,
-                has_script: script == "1",
-                hash: hex(hash).then(|| hash.to_string()),
-                ..Listed::default()
-            };
-            for line in decode(meta).unwrap_or_default().lines() {
-                let Some((k, v)) = line.split_once('=') else {
-                    continue;
-                };
-                let v = Some(v.to_string());
-                match k {
-                    "version" => e.version = v,
-                    "applied_at" => e.applied_at = v,
-                    "class" => e.class = v,
-                    "config" => e.config = v,
-                    _ => {}
-                }
-            }
+            let mut e = listed(id, meta, script, hash);
+            e.has_items = items.iter().any(|(m, _)| *m == e.id);
             e
         })
         .collect()
+}
+
+/// The items in [`render_list`]'s output, as (module, item) with the item's
+/// key in `id` (#51). A malformed line, or a directory name that is not the
+/// hex of a key, gives an empty module or key, reported as unreadable.
+pub fn parse_items(stdout: &str) -> Vec<(String, Listed)> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let decode = |f: &str| b64.decode(f).ok();
+    let unhex = |h: Vec<u8>| -> Option<String> {
+        if !h.len().is_multiple_of(2) {
+            return None;
+        }
+        let bytes = h
+            .chunks(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok()
+    };
+    stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("item "))
+        .map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            let [module, key, meta, script, hash] = f[..] else {
+                return (String::new(), Listed::default());
+            };
+            let module = decode(module)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let key = decode(key).and_then(unhex).unwrap_or_default();
+            (module, listed(key, meta, script, hash))
+        })
+        .collect()
+}
+
+/// One listed directory: `id`, then its base64 `meta`, script flag and hash.
+fn listed(id: String, meta: &str, script: &str, hash: &str) -> Listed {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let decode = |f: &str| {
+        b64.decode(f)
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let hex = |h: &str| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let mut e = Listed {
+        id,
+        has_script: script == "1",
+        hash: hex(hash).then(|| hash.to_string()),
+        ..Listed::default()
+    };
+    for line in decode(meta).unwrap_or_default().lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = Some(v.to_string());
+        match k {
+            "version" => e.version = v,
+            "applied_at" => e.applied_at = v,
+            "class" => e.class = v,
+            "config" => e.config = v,
+            _ => {}
+        }
+    }
+    e
 }
 
 /// Run a rollback script in a subshell and print [`DONE`] only after it
@@ -457,6 +655,101 @@ pub fn rollback_completed(exit_ok: bool, stdout: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_itemized_entry_stores_the_shared_part_and_each_item() {
+        let part = |n: &str| Declaration::new("users").rollback_script(format!("echo {n}\n"));
+        let mut b = part("bob");
+        b.guard_accounts = vec!["bob".into()];
+        let d = Declaration::new("users")
+            .rollback_script("echo shared\n")
+            .item("account:alice", part("alice"))
+            .item("account:bob", b);
+        let e = Entry::new(&d, "access");
+        assert!(e.itemized);
+        let shared = e.script.clone().unwrap();
+        assert!(shared.contains("echo shared") && !shared.contains("echo alice"));
+        assert_eq!(e.items.len(), 2);
+        assert_eq!(e.items[0].key, "account:alice");
+        let bob = e.items[1].script.clone().unwrap();
+        assert!(bob.contains("echo bob") && !bob.contains("echo alice"));
+        // Each item carries its own guard header.
+        assert_eq!(guard_accounts(&bob), Some(vec!["bob".to_string()]));
+        assert_eq!(e.items[1].rollback, bob);
+        // Items are written under the hex of their key, before the module's
+        // meta, which commits the layout last.
+        let rec = render_record(&[&e], std::path::Path::new("c.toml"));
+        let item = rec.find("items\"/6163636f756e743a616c696365").unwrap();
+        let meta = rec.rfind("mv -f \"$__t\" \"$__e/meta\"").unwrap();
+        let script = rec.rfind("mv -f \"$__t\" \"$__e/rollback.sh\"").unwrap();
+        // The script carrying the header is renamed last: the commit.
+        assert!(item < meta && meta < script, "{rec}");
+        // A stored script commits by its header; meta says nothing for it.
+        // ... meta only keeps a commit it already had (`$__mk`).
+        assert!(
+            !rec.contains("rollback_sha256=%s\\nitems=1") && rec.contains("\"$__mk\" > \"$__t\"")
+        );
+        assert!(shared.contains(&format!("\n{ITEMS_HEADER}\n")));
+        // An entry without a stored script commits through meta, which is
+        // written before the old script is removed.
+        let mut marked = d.clone();
+        marked.rollback_not_stored = true;
+        let rec = render_record(
+            &[&Entry::new(&marked, "access")],
+            std::path::Path::new("c.toml"),
+        );
+        let meta = rec.rfind("items=1\\n'").unwrap();
+        let rm = rec.rfind("rm -f \"$__e/rollback.sh\"").unwrap();
+        assert!(meta < rm, "{rec}");
+        // Without items nothing changes.
+        let plain = Entry::new(&Declaration::new("users").rollback_script(":\n"), "access");
+        assert!(!plain.itemized && plain.items.is_empty());
+        assert!(!plain.script.clone().unwrap().contains(ITEMS_HEADER));
+        let rec = render_record(&[&plain], std::path::Path::new("c.toml"));
+        assert!(
+            !rec.contains("items=1\\n'") && !rec.contains("/items\"/"),
+            "{rec}"
+        );
+        // ... but it refuses to drop the commit of items it does not write.
+        assert!(rec.contains("holds item records this anvil does not write"));
+    }
+
+    #[test]
+    fn a_marked_item_stores_meta_only_and_hides_its_secret() {
+        let mut part = Declaration::new("github_runner")
+            .rollback_script("remove --token tok-123456\n")
+            .secret("tok-123456");
+        part.rollback_not_stored = true;
+        let d = Declaration::new("github_runner").item("runner:a", part);
+        let e = Entry::new(&d, "app");
+        assert!(e.items[0].script.is_none());
+        assert!(!e.items[0].rollback.contains("tok-123456"));
+    }
+
+    #[test]
+    fn items_lines_parse_into_module_and_key() {
+        use base64::Engine as _;
+        let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let meta = b("version=0.1.0\napplied_at=t\n");
+        let out = format!(
+            "entry {m} - 1 -\nitem {m} {k} {meta} 1 {h}\nitem {m} {bad} - 0 -\nitem x\n{DONE}\n",
+            m = b("containers"),
+            k = b("636f6d706f73653a77696b69"),
+            bad = b("zz"),
+            h = "ab".repeat(32),
+        );
+        let items = parse_items(&out);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].0, "containers");
+        assert_eq!(items[0].1.id, "compose:wiki");
+        assert_eq!(items[0].1.version.as_deref(), Some("0.1.0"));
+        assert!(items[0].1.has_script && items[0].1.hash.is_some());
+        // A key that is not hex, or a malformed line, is reported unreadable.
+        assert_eq!(items[1].1.id, "");
+        assert_eq!(items[2], (String::new(), Listed::default()));
+        // Item lines are not entries.
+        assert_eq!(parse_list(&out).len(), 1);
+    }
     use super::*;
     use std::path::Path;
 
@@ -577,6 +870,7 @@ mod tests {
                     config: Some("h.toml".into()),
                     has_script: true,
                     hash: Some("c".repeat(64)),
+                    has_items: false,
                 },
                 Listed {
                     id: "bad\nid".into(),
@@ -655,7 +949,8 @@ mod tests {
         let rm = s
             .find(
                 "= 'abc' ] \\\n  && grep -qsxF \"rollback_sha256=$(printf '%s' 'eA==' | base64 -d \
-                 | sha256sum | cut -d' ' -f1)\" \"$__e/meta\"; then rm -rf -- \"$__e\"; fi",
+                 | sha256sum | cut -d' ' -f1)\" \"$__e/meta\" \\\n  \
+                 && ! __has_items \"$__e\"; then rm -rf -- \"$__e\"; fi",
             )
             .unwrap();
         assert!(s.contains("__e=\"$__d\"/'sshd'"));

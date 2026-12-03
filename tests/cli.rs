@@ -3890,10 +3890,60 @@ fn every_registry_step_must_finish_before_rollback_acts_on_it() {
             vec![("FAKE_FORGET", "exit 0")],
             "could not clear its record: the delete step did not complete",
         ),
+        (
+            "st-forget-items",
+            "itsaplan",
+            vec![(
+                "FAKE_FORGET",
+                "echo 'anvil-registry: kept, it still holds items'; echo 'anvil-registry: done'",
+            )],
+            "rolled back, but its record on the host was kept: it still holds item records",
+        ),
     ] {
         let (code, v_, reason) = left_with(t, "rollback", id, &env, v);
         assert_eq!(code, Some(1), "{t}: {v_}");
         assert!(reason.starts_with(want), "{t}: {reason}");
+    }
+}
+
+#[test]
+fn an_entry_holding_items_is_never_run_from_its_shared_script() {
+    use base64::Engine as _;
+    // #51: an itemized entry's stored script is its shared part only; with
+    // item records under it, rollback and apply run nothing.
+    let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let meta = b(&format!("version={}\n", env!("CARGO_PKG_VERSION")));
+    let list = format!(
+        "echo 'entry {m} {meta} 1 {h}'; echo 'item {m} {k} - 1 {h}'; echo 'anvil-registry: done'",
+        m = b("itsaplan"),
+        k = b("636f6d706f73653a61"),
+        h = "ab".repeat(32),
+    );
+    for cmd in ["rollback", "apply"] {
+        let test = format!("items-held-{cmd}");
+        let (code, v, reason) = left_with(
+            &test,
+            cmd,
+            "itsaplan",
+            &[("FAKE_LIST", list.as_str())],
+            env!("CARGO_PKG_VERSION"),
+        );
+        assert_eq!(code, Some(1), "{cmd}: {v}");
+        if cmd == "apply" {
+            let out = v.to_string();
+            assert!(out.contains("\"action\":\"remove\""), "{out}");
+        }
+        if cmd == "rollback" {
+            assert!(
+                reason.starts_with("itsaplan still holds item records on this host"),
+                "{reason}"
+            );
+        }
+        let log = shim_log(&test);
+        assert!(
+            !log.contains("show") && !log.contains("run"),
+            "{cmd}: {log}"
+        );
     }
 }
 

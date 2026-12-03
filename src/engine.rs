@@ -221,6 +221,10 @@ pub struct Declaration {
     /// one, so its secrets, guarded accounts and "do not store" mark always
     /// reach the module. See [`Declaration::items`].
     items: Vec<Item>,
+    /// The module keeps its items' records apart (#51), even while its
+    /// config names none: the registry then still reports one it dropped.
+    /// Set by [`Declaration::item`] and [`Declaration::itemized`].
+    pub itemized: bool,
 }
 
 /// One named part of a module (#51), e.g. `compose:wiki`.
@@ -314,6 +318,7 @@ impl Declaration {
             .extend(part.guard_accounts.iter().cloned());
         self.rollback_env.extend(part.rollback_env.iter().cloned());
         self.rollback_not_stored |= part.rollback_not_stored;
+        self.itemized = true;
         self.items.push(Item {
             key: key.into(),
             part,
@@ -324,6 +329,13 @@ impl Declaration {
     /// The module's items, in the order they were added.
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// Mark a module whose items the registry keeps apart, for a config that
+    /// names none of them. See [`Declaration::itemized`].
+    pub fn itemized(mut self) -> Self {
+        self.itemized = true;
+        self
     }
 
     /// The module as one declaration: the shared part, then each item in
@@ -1189,6 +1201,10 @@ mod tests {
             Some("echo a-last\necho shared-last\n")
         );
         assert!(w.items.is_empty());
+        // A module marks itself itemized without items, keeping the rest.
+        let marked = Declaration::new("demo").file(f("/etc/demo/x")).itemized();
+        assert!(marked.itemized && marked.files.len() == 1);
+        assert!(with_items().itemized && !Declaration::new("demo").itemized);
         let d = with_items();
         let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
         assert_eq!(keys, ["project:a", "project:b"]);
