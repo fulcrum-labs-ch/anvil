@@ -900,19 +900,26 @@ fn expire_key(name: &str) -> String {
     // The key comes in through the environment, never an argument: other
     // users can read a process's arguments.
     let find = r#"awk 'BEGIN { k = ENVIRON["__k"] }
-/^(\[|\[\]|null)$/ { open = 1 }
-!/^(\[|\]|\[\]|null|\t\{|\t\},?|\t\t.*|)$/ { bad = 1 }
-/^\t\{$/ { objs++; id = ""; key = ""; have = 0 }
+/^(\[\]|null)$/ { whole = 1 }
+/^\[$/ { opened = 1 }
+/^\]$/ { if (opened && !inobj) whole = 1; else bad = 1 }
+# Only the lines of that layout: the brackets, the braces of an object alone
+# on a line, and inside an object its fields and what nests in them.
+!/^(\[|\]|\[\]|null|\t\{|\t\},?|\t\t("|\}|\]|\t).*|)$/ { bad = 1 }
+/^\t\t/ { if (!inobj) bad = 1 }
+/^\t\{$/ { if (inobj || !opened || whole) bad = 1; inobj = 1; objs++; id = ""; key = ""; have = 0 }
 /^\t\t"id": "?[0-9]+"?,?$/ { id = $0; gsub(/[^0-9]/, "", id) }
 /^\t\t"key": "/ { key = $0; sub(/^\t\t"key": "/, "", key); sub(/",?$/, "", key); have = 1 }
 /^\t\},?$/ {
+  if (!inobj) bad = 1
+  inobj = 0
   if (have) {
     parsed++
     if (found == "" && (key == k || (key ~ /-\*\*\*$/ && index(k, substr(key, 1, length(key) - 3)) == 1))) found = (id == "" ? "?" : id)
   }
 }
 END {
-  if (bad || !open || objs != parsed) exit
+  if (bad || !whole || inobj || objs != parsed) exit
   if (found != "") print "id:" found
   else print "absent"
 }'"#;
@@ -1687,6 +1694,19 @@ mod tests {
                 "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t},\n\t{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n]".to_string(),
             ),
             ("new-open", "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n".to_string()),
+            // A complete object that does not match, and then no closing bracket.
+            ("new-unclosed", "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t}".to_string()),
+            // The matching object on one line, indented like a field.
+            (
+                "new-mixed-field",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t},\n\t\t{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n]".to_string(),
+            ),
+            (
+                "new-mixed-inside",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\",\n\t\t{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n\t}\n]".to_string(),
+            ),
+            ("new-nested-open", "[\n\t{\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"k\"\n\t}\n]".to_string()),
+            ("new-after-close", format!("{list}\n\t{{\n\t\t\"id\": 5,\n\t\t\"key\": \"k\"\n\t}}")),
             ("new-trailer", format!("{list}\nwarning: something")),
         ] {
             let (ok, out, calls, kept) =
