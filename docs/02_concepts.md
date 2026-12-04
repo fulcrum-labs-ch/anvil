@@ -138,8 +138,9 @@ Two different wishes, two different ways:
   one (an *item*, named `<kind>:<name>`): a `[containers]` compose project
   (`compose:<name>`) or Quadlet (`quadlet:<name>`), a GitHub runner
   (`runner:<name>`) or one sandbox slot of an ephemeral runner
-  (`slot:<name>-<n>`), a headscale pre-auth key (`authkey:<name>`). When
-  the config stops naming an item while its
+  (`slot:<name>-<n>`), a headscale pre-auth key (`authkey:<name>`), an
+  account's SSH keys (`keys:<name>`) and its sudo rule (`account:<name>`)
+  in `[users]`. When the config stops naming an item while its
   section stays, the host still has the item's record, and the list shows
   it under its module. It is handled like a module that left: an app's item
   is removed by the next `apply` (it asks first; `--remove-apps` in CI); an

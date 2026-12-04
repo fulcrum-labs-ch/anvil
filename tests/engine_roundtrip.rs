@@ -112,12 +112,11 @@ fn run_script(script: &str, chown_dir: &str) -> (bool, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn bash");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .expect("write script");
+    // A script that exits early leaves the rest unread: with a small pipe
+    // buffer the write then ends in a broken pipe, which is no failure.
+    if let Err(e) = child.stdin.take().unwrap().write_all(script.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write script");
+    }
     let out = child.wait_with_output().expect("wait bash");
     (
         out.status.success(),
@@ -1388,6 +1387,103 @@ fn an_item_is_shown_run_and_forgotten_by_itself() {
     assert!(Path::new(&format!("{moved}/{}", hex("project:a"))).exists());
     let (ok, out) = registry_run(&state2, &render_run_item("demo", "project:a", &staged_hash));
     assert!(!ok && out.contains("is a symlink"), "{out}");
+}
+
+#[test]
+fn a_failing_record_check_refuses_the_whole_record_step() {
+    use fulcrum_anvil::registry::{completed, parse_listing, render_list, render_record, Entry};
+    use std::path::Path;
+    if !ready() {
+        return;
+    }
+    // #51: a module's own check runs before anything is written.
+    let state = format!("{}/state", scratch("record-check"));
+    let plain = Entry::new(&Declaration::new("first").rollback_script(":\n"), "app");
+    let refused = |check: &str| {
+        Entry::new(
+            &Declaration::new("demo")
+                .rollback_script(":\n")
+                .item("x:1", Declaration::new("demo").rollback_script(":\n"))
+                .record_check(check),
+            "access",
+        )
+    };
+    let bad = refused("echo 'anvil: demo: two items share a file' >&2\nexit 1");
+    let (ok, out) = registry_run(&state, &render_record(&[&plain, &bad], Path::new("h.toml")));
+    assert!(!ok && !completed(ok, &out), "{out}");
+    // Not even the entry listed before it was written.
+    assert!(!Path::new(&format!("{state}/applied/first")).exists());
+    assert!(!Path::new(&format!("{state}/applied/demo")).exists());
+    // A check that passes records everything; `false` as its last command
+    // refuses too.
+    let (ok, out) = registry_run(
+        &state,
+        &render_record(&[&plain, &refused("false")], Path::new("h.toml")),
+    );
+    assert!(!completed(ok, &out), "{out}");
+    let (ok, out) = registry_run(
+        &state,
+        &render_record(&[&plain, &refused("true")], Path::new("h.toml")),
+    );
+    assert!(completed(ok, &out), "{out}");
+    let (ok, out) = registry_run(&state, &render_list());
+    assert!(completed(ok, &out));
+    let l = parse_listing(&out);
+    assert_eq!(l.entries.len(), 2);
+    assert_eq!(l.items_of("demo").count(), 1);
+
+    // The check is handed the keys of the committed item records, the one
+    // the config dropped included, and nothing staged or malformed.
+    let items = format!("{state}/applied/demo/items");
+    fs::create_dir_all(format!("{items}/not-hex")).unwrap();
+    // An odd number of hex digits is no key (the listing rejects it too).
+    fs::create_dir_all(format!("{items}/{}f", hex("keys:alice"))).unwrap();
+    let seen = format!("{state}/seen");
+    let report = format!("printf '%s' \"$__recorded\" > '{seen}'");
+    let dropped = Entry::new(
+        &Declaration::new("demo")
+            .rollback_script(":\n")
+            .item("keys:o'ps", Declaration::new("demo").rollback_script(":\n"))
+            .record_check(&report),
+        "access",
+    );
+    let (ok, out) = registry_run(&state, &render_record(&[&dropped], Path::new("h.toml")));
+    assert!(completed(ok, &out), "{out}");
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        "x:1\n",
+        "before this record wrote its own"
+    );
+    let (ok, out) = registry_run(&state, &render_record(&[&dropped], Path::new("h.toml")));
+    assert!(completed(ok, &out), "{out}");
+    let mut keys: Vec<String> = fs::read_to_string(&seen)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["keys:o'ps", "x:1"]);
+    // An entry whose items were never committed has none to hand over.
+    let state2 = format!("{}/state", scratch("record-check-staged"));
+    let seen2 = format!("{state2}/seen");
+    let plain2 = Entry::new(&Declaration::new("demo").rollback_script(":\n"), "access");
+    let (ok, _) = registry_run(&state2, &render_record(&[&plain2], Path::new("h.toml")));
+    assert!(ok);
+    fs::create_dir_all(format!(
+        "{state2}/applied/demo/items/{}",
+        hex("keys:staged")
+    ))
+    .unwrap();
+    let first = Entry::new(
+        &Declaration::new("demo")
+            .rollback_script(":\n")
+            .itemized()
+            .record_check(format!("printf '%s' \"$__recorded\" > '{seen2}'")),
+        "access",
+    );
+    let (ok, out) = registry_run(&state2, &render_record(&[&first], Path::new("h.toml")));
+    assert!(completed(ok, &out), "{out}");
+    assert_eq!(fs::read_to_string(&seen2).unwrap(), "");
 }
 
 fn hex(s: &str) -> String {

@@ -408,6 +408,34 @@ Step 3 as built, runners:
   slot's record.
 - In a rollback of the whole module each slot is now undone whole (stopped,
   then its volume and user) before the shared image goes.
+Step 3 as built, users:
+
+- `keys:<name>` for an account with keys (its `~/.ssh` and
+  `authorized_keys`) and `account:<name>` for one with `sudo = true` (its
+  sudoers drop-in). An account with neither has no item: nothing of it is
+  ever undone. Creating the accounts stays in the shared part.
+- So `sudo = true` turned off, or a key list emptied, for an account that
+  stays leaves a dropped item: reported, `check` exits 3, undone with
+  `rollback --only users --item <key>`.
+- Each item guards its own account; the module's guard still names every
+  created account, each once.
+- Shared homes: the module's record step first resolves every key item's
+  `authorized_keys` on the host and refuses the record when two are one
+  file (`Declaration::record_check`). A refusal writes none of that record
+  step's entries and keeps `users` from converging; what the same apply did
+  before it (an app it removed, an earlier module) stays done. Compared
+  are the accounts the config gives keys and every `keys:` item the host
+  still records for an account it no longer does (the record step hands
+  the check those keys): that item's stored rollback is still there to
+  run. An account that does not exist yet counts with the home `useradd`
+  will give it.
+- A home can also change between applies, and an account can be deleted.
+  So a key item's rollback first checks, on the host, that the file it
+  would restore or delete is this account's, and refuses before it touches
+  anything otherwise: the file belongs to another owner (anvil writes it
+  owned by its account, which needs no complete account list), another
+  listed account has the same file, or the account has no passwd entry
+  while a key file anvil wrote is still there without an owner.
 
 Step 3 as built, headscale:
 
