@@ -1901,6 +1901,13 @@ pub struct CodingAgentsSection {
     pub memory_max: Option<String>,
     #[serde(default)]
     pub tasks_max: Option<u32>,
+    /// Size cap per Cargo project in `build_cache_dirs`, e.g. `"100G"`
+    /// (whole G or T), kept by a cargo-sweep timer. Unset: off.
+    #[serde(default)]
+    pub build_cache_max: Option<String>,
+    /// Cargo project roots: `~/…` (the agent's home) or absolute.
+    #[serde(default)]
+    pub build_cache_dirs: Vec<String>,
     /// `"none"` or `"rootless"`: the host's engine, rootless as the user.
     #[serde(default = "CodingAgentsSection::d_docker")]
     pub docker: String,

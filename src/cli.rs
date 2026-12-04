@@ -4207,6 +4207,8 @@ opencode_mcp = { example-mcp = ["npx", "-y", "example-mcp@latest", "server", "--
 cpu_quota = "400%"                         # caps on everything the agent runs
 memory_max = "12G"
 tasks_max = 4096
+build_cache_max = "100G"                   # soft cap per Cargo project below (cargo-sweep 0.8.0, every 15 min); the agent needs cargo. Unset = off
+build_cache_dirs = ["~/src/myproject"]     # Cargo project roots; ~/ = the agent's home
 docker = "rootless"                        # the host's engine as the agent (DOCKER_HOST set); or "none"
 # Remote Orca Server as the agent: phone and laptop pair over the tailnet
 # (needs [tailscale] + [firewall]); pairing steps in docs/modules/coding-agents.md.

@@ -35,6 +35,8 @@ opencode_mcp = { example-mcp = ["npx", "-y", "example-mcp@latest", "server", "--
 cpu_quota = "400%"
 memory_max = "12G"
 tasks_max = 4096
+build_cache_max = "100G"                   # optional: size cap per Cargo project (below)
+build_cache_dirs = ["~/src/myproject"]
 docker = "rootless"                        # optional: Docker/Podman as agent (below)
 ```
 
@@ -56,6 +58,37 @@ After `anvil apply`:
 Both agents update themselves (`claude update` works); anvil only checks
 that they run, so an update is never drift. Lists only add; `anvil apply --no-check` refreshes them. A private `setup` repo waits
 until `agent` has a GitHub login (below), then the next apply runs it.
+
+## Build directory cap (`build_cache_max`)
+
+The caps above cover CPU, memory and tasks, not disk: one Rust `target/`
+directory can fill the root filesystem. With `build_cache_max` set (whole
+`G` or `T`; unset = off), anvil
+
+- builds [cargo-sweep](https://github.com/holmgr/cargo-sweep) 0.8.0 as
+  `agent` with its own cargo (`cargo install --locked`, into
+  `~/.cargo/bin`). anvil does not install Rust: without `cargo` for `agent`
+  the apply reports `coding_agents` failed and says so; install Rust as
+  `agent` (rustup) and apply again.
+- runs `cargo-sweep sweep --maxsize <cap>` on each project in
+  `build_cache_dirs` every 15 minutes, as `agent`, at nice 19
+  (`anvil-build-cache.timer`; the interval is fixed). A path is a Cargo
+  project root, under `~/` (the agent's home) or absolute; one that does not
+  exist yet is skipped. The cap is per project.
+
+It is a **soft** cap. Leave headroom on the disk for all of these:
+
+| | |
+|---|---|
+| Between runs | a build can grow past the cap for up to 15 minutes |
+| Lands above the cap | cargo-sweep removes whole artifacts, oldest first by access time, and stops before the one that would take it below the cap: a run ends less than one artifact above it. It can skip a large old artifact and remove smaller newer ones instead |
+| Not removed | `target/*/incremental` and the final binaries in `target/<profile>/` count toward the size but are never removed. If they alone exceed the cap, every run removes all dependency artifacts and the next build starts from scratch: set the cap well above them |
+| `noatime` mounts | "oldest" is then the oldest built, not the least recently used |
+
+`systemctl list-timers anvil-build-cache.timer` shows the runs,
+`journalctl -u anvil-build-cache` what each removed. Unsetting the field
+does not stop a timer that is already installed: roll back first, or
+`systemctl disable --now anvil-build-cache.timer`.
 
 ## Containers (`docker = "rootless"`)
 
@@ -202,7 +235,8 @@ in the Orca app. The phone must be on the tailnet.
 
 `anvil rollback --only coding_agents` removes, if anvil installed them,
 `~/.local/bin/claude`, `~/.local/share/claude` `~/.opencode/bin` and `~/.local/bin/opencode`, plus
-linger, the caps drop-in, the `TMPDIR` script, the `tmpfiles.d` rule, the marker and the `setup`
+linger, the caps drop-in, the `TMPDIR` script, the `tmpfiles.d` rule, the
+build cache timer with cargo-sweep, the marker and the `setup`
 checkout. With `orca_server`, it stops the server, removes its unit and ufw
 rule, and keeps `orca-ide` installed (`apt purge orca-ide`); roll back
 before removing the table.

@@ -91,6 +91,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[coding_agents] build_cache_max` + `build_cache_dirs` (#83): a soft size
+  cap per Cargo project for the agent user. anvil builds cargo-sweep 0.8.0
+  as that user (`cargo install --locked`; it needs its own `cargo`) and runs
+  `cargo-sweep sweep --maxsize` on each project every 15 minutes at low
+  priority (`anvil-build-cache.timer`). Unset = off. Rollback removes the
+  timer, its service and script, and the cargo-sweep it installed.
 - `[vector] log_rate_limit` (#83): at most this many journal lines per
   systemd unit per minute are shipped to GreptimeDB (a Vector `throttle`
   transform); the local journal keeps every line. `0`, the default, is no
