@@ -177,6 +177,8 @@ fn keys_are_its_own(name: &str) -> String {
          \x20 while IFS= read -r __c; do\n\
          \x20\x20 case \"$__c\" in */.ssh/authorized_keys) ;; *) continue ;; esac\n\
          \x20\x20 [ -e \"$__c\" ] || continue\n\
+         \x20\x20 # A file a rollback restored is as it was before anvil: undone.\n\
+         \x20\x20 if ! __anvil_created \"$__c\" && [ \"$(__anvil_last_change \"$__c\")\" = Restored ]; then continue; fi\n\
          \x20\x20 if [ \"$(stat -c %U -- \"$__c\" 2>/dev/null)\" = UNKNOWN ]; then __orphan=$__c; break; fi\n\
          \x20 done <<__ANVIL_WRITTEN__\n\
          $({{ cat \"$__created_list\" 2>/dev/null; awk -F '\\t' 'NF >= 2 {{ print $2 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null; }} || true)\n\
@@ -557,11 +559,9 @@ mod tests {
         // directory): it is still one path, not two lines.
         let nl = dir.join("nl");
         let keys = nl.join("keys");
-        let odd_dir = format!(
-            "{}/team\n{}",
-            nl.display(),
-            keys.display().to_string().trim_start_matches('/')
-        );
+        // The second line of the resolved path is the other account's
+        // path, whole: what a line-wise comparison would take for it.
+        let odd_dir = format!("{}/team\n{}", nl.display(), keys.display());
         std::fs::create_dir_all(&odd_dir).unwrap();
         std::fs::create_dir_all(&keys).unwrap();
         let link = nl.join("alice-home");
@@ -724,7 +724,10 @@ mod tests {
                 .args([
                     "-c",
                     &format!(
-                        "set -euo pipefail\n__created_list='{}/created'\n{}\necho reached",
+                        "set -euo pipefail\n__created_list='{}/created'\n\
+                         __anvil_created() {{ grep -qsxF -- \"$1\" \"$__created_list\"; }}\n\
+                         __anvil_last_change() {{ awk -F '\\t' -v p=\"$1\" '$2 == p {{ v = $1 }} END {{ print v }}' \"$ANVIL_STATE_DIR\"/runs/* 2>/dev/null; }}\n\
+                         {}\necho reached",
                         state.display(),
                         keys_are_its_own("al'ice")
                     ),
@@ -751,6 +754,9 @@ mod tests {
             // The same file with an owner is some account's: not this one's to mind.
             assert!(with_state(&created, &manifest, "bob").ends_with("reached\n"));
         }
+        // A file a rollback restored since is undone, whoever owns it now.
+        let restored = format!("Modified\t{o}\t1\nRestored\t{o}\t2\n");
+        assert!(with_state("", &restored, "UNKNOWN").ends_with("reached\n"));
         // Not a key file, or one that is gone: nothing left.
         let other = format!(
             "{}/gone/.ssh/config\n{o}.missing/.ssh/authorized_keys\n",
