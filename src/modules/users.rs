@@ -179,7 +179,12 @@ fn keys_are_its_own(name: &str) -> String {
          \x20\x20 [ -e \"$__c\" ] || continue\n\
          \x20\x20 # A file a rollback restored is as it was before anvil: undone.\n\
          \x20\x20 if ! __anvil_created \"$__c\" && [ \"$(__anvil_last_change \"$__c\")\" = Restored ]; then continue; fi\n\
-         \x20\x20 if [ \"$(stat -c %U -- \"$__c\" 2>/dev/null)\" = UNKNOWN ]; then __orphan=$__c; break; fi\n\
+         \x20\x20 # Left over when no account owns it, or when its owner's own key\n\
+         \x20\x20 # file is another one: a deleted account's uid given to a new one.\n\
+         \x20\x20 __u=$(stat -c %U -- \"$__c\" 2>/dev/null) || __u=UNKNOWN\n\
+         \x20\x20 if [ \"$__u\" = UNKNOWN ]; then __orphan=$__c; break; fi\n\
+         \x20\x20 __uh=$(getent passwd \"$__u\" | cut -d: -f6) || true\n\
+         \x20\x20 if [ -z \"$__uh\" ] || [ \"$(readlink -m -- \"$__uh/.ssh/authorized_keys\" 2>/dev/null)\" != \"$(readlink -m -- \"$__c\" 2>/dev/null)\" ]; then __orphan=$__c; break; fi\n\
          \x20 done <<__ANVIL_WRITTEN__\n\
          $({{ cat \"$__created_list\" 2>/dev/null; awk -F '\\t' 'NF >= 2 {{ print $2 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null; }} || true)\n\
          __ANVIL_WRITTEN__\n\
@@ -241,15 +246,19 @@ fn distinct_key_files(accounts: &[&str]) -> String {
          \x20\x20 echo \"anvil: users: cannot resolve the authorized_keys of $2\" >&2\n\
          \x20\x20 exit 1\n\
          \x20 fi\n\
-         \x20 # Each path whole: one may hold any character, a newline too.\n\
-         \x20 local s\n\
+         \x20 # Each path whole: one may hold any character, a newline too. A\n\
+         \x20 # file that is there also counts by device and inode: two names\n\
+         \x20 # hard-linked to one file are one file.\n\
+         \x20 local s i=''\n\
+         \x20 if [ -e \"$p\" ]; then i=$(stat -c 'inode %d:%i' -- \"$p\" 2>/dev/null) || i=''; fi\n\
          \x20 for s in \"${{__seen[@]+\"${{__seen[@]}}\"}}\"; do\n\
-         \x20\x20 if [ \"$s\" = \"$p\" ]; then\n\
+         \x20\x20 if [ \"$s\" = \"$p\" ] || {{ [ -n \"$i\" ] && [ \"$s\" = \"$i\" ]; }}; then\n\
          \x20\x20\x20 echo \"anvil: users: $2 would share its authorized_keys ($p) with another account's keys; give each account its own home, or first undo the recorded one (anvil rollback --only users --item keys:<name>)\" >&2\n\
          \x20\x20\x20 exit 1\n\
          \x20\x20 fi\n\
          \x20 done\n\
          \x20 __seen+=(\"$p\")\n\
+         \x20 [ -z \"$i\" ] || __seen+=(\"$i\")\n\
          }}\n\
          for __a in {accounts}; do __claim \"$__a\" \"$__a\"; done\n\
          while IFS= read -r __k; do\n\
@@ -586,6 +595,40 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // Two names hard-linked to one file are one file, whatever the paths.
+        let (ha, hb) = (dir.join("hl-a"), dir.join("hl-b"));
+        for h in [&ha, &hb] {
+            std::fs::create_dir_all(h.join(".ssh")).unwrap();
+        }
+        std::fs::write(ha.join(".ssh/authorized_keys"), "k\n").unwrap();
+        std::fs::hard_link(
+            ha.join(".ssh/authorized_keys"),
+            hb.join(".ssh/authorized_keys"),
+        )
+        .unwrap();
+        let (a, b) = (
+            ha.to_string_lossy().into_owned(),
+            hb.to_string_lossy().into_owned(),
+        );
+        let linked = [
+            ("alice", a.as_str()),
+            ("bo'b", b.as_str()),
+            ("carol", "/srv/c"),
+        ];
+        refused(
+            &run(&check, &linked, "''", None).unwrap(),
+            "bo'b",
+            &format!("{b}/.ssh/authorized_keys"),
+        );
+        // Separate files in those homes are fine.
+        std::fs::remove_file(hb.join(".ssh/authorized_keys")).unwrap();
+        std::fs::write(hb.join(".ssh/authorized_keys"), "k\n").unwrap();
+        let out = run(&check, &linked, "''", None).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         // A path that cannot be resolved is no distinct path: refused.
         {
             use std::os::unix::fs::PermissionsExt;
@@ -751,8 +794,14 @@ mod tests {
         ] {
             let out = with_state(&created, &manifest, "UNKNOWN");
             assert!(out.starts_with(&refused), "{out}");
-            // The same file with an owner is some account's: not this one's to mind.
-            assert!(with_state(&created, &manifest, "bob").ends_with("reached\n"));
+            // Owned by an account whose own key file is elsewhere: a deleted
+            // account's uid went to a new one, and the file is still left over.
+            let _ = run(&[("bob", "/home/bob")], false);
+            assert!(with_state(&created, &manifest, "bob").starts_with(&refused));
+            // Owned by the account it is the key file of: that account's.
+            let gone = dir.join("gone").to_string_lossy().into_owned();
+            let _ = run(&[("carol", gone.as_str())], false);
+            assert!(with_state(&created, &manifest, "carol").ends_with("reached\n"));
         }
         // A file a rollback restored since is undone, whoever owns it now.
         let restored = format!("Modified\t{o}\t1\nRestored\t{o}\t2\n");
