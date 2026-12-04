@@ -2796,8 +2796,11 @@ struct Rendered {
     /// The rollback as the registry records it: an entry is deleted only
     /// if it was recorded for exactly that.
     stored: String,
-    /// The same for each item the config names (#51).
+    /// The same for each item the config names and the module's rollback
+    /// undoes (#51): not a detached one.
     items: Vec<(String, String)>,
+    /// Every item the config names, detached or not.
+    keys: Vec<String>,
     itemized: bool,
 }
 
@@ -3246,6 +3249,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                             .filter(|(_, item)| !item.detached)
                             .map(|(i, _)| (i.key, i.rollback))
                             .collect(),
+                        keys: decl.items().iter().map(|i| i.key.clone()).collect(),
                         itemized: decl.itemized,
                     },
                 ))
@@ -3317,7 +3321,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                                  listed: {e}"
                             )),
                             Ok(l) => {
-                                let still = left_items(l, id, &r.items);
+                                let still = left_items(l, id, &r.keys);
                                 (!still.is_empty()).then(|| {
                                     format!(
                                         "items no longer in the config are still on the host: \
@@ -3566,14 +3570,10 @@ fn forget_items(
 
 /// The items `listed` holds under `id` that are not among `configured`,
 /// made inert: recorded, and no longer named by the config (#51).
-fn left_items(
-    listed: &registry::Listing,
-    id: &str,
-    configured: &[(String, String)],
-) -> Vec<String> {
+fn left_items(listed: &registry::Listing, id: &str, configured: &[String]) -> Vec<String> {
     listed
         .items_of(id)
-        .filter(|i| !configured.iter().any(|(k, _)| *k == i.id))
+        .filter(|i| !configured.contains(&i.id))
         .map(|i| inert(&i.id, ITEM_KEY_SHOWN))
         .collect()
 }
@@ -4551,7 +4551,7 @@ mod tests {
                 ("other".into(), listed("compose:x")),
             ],
         };
-        let configured = [("compose:git".to_string(), String::new())];
+        let configured = ["compose:git".to_string()];
         let got = super::left_items(&listing, "containers", &configured);
         assert_eq!(
             got,

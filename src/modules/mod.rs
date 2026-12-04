@@ -361,7 +361,11 @@ pub(crate) fn ufw_rule_rollback(
              \x20 # it reloads, whatever its configuration says by then.\n\
              \x20 live=$(ss -H -ltnp 2>/dev/null) || return 0\n\
              \x20 ports=$({{ printf '%s\\n' \"$live\" | awk '/\"sshd\"/ {{ n = split($4, a, \":\"); print a[n] }}'\n\
-             \x20\x20 systemctl show ssh.socket sshd.socket --property=Listen --value 2>/dev/null | grep -oE ':[0-9]+ ' | tr -d ': '\n\
+             \x20\x20 for q in ssh.socket sshd.socket; do\n\
+             \x20\x20\x20 # Only a socket that is active listens.\n\
+             \x20\x20\x20 systemctl is-active --quiet \"$q\" 2>/dev/null || continue\n\
+             \x20\x20\x20 systemctl show \"$q\" --property=Listen --value 2>/dev/null | grep -oE ':[0-9]+ ' | tr -d ': '\n\
+             \x20\x20 done\n\
              \x20 }} | grep -E '^[0-9]+$' | sort -u) || true\n\
              \x20 # No SSH listener found: the way in is not known.\n\
              \x20 [ -n \"$ports\" ] || return 0\n\
@@ -385,7 +389,13 @@ pub(crate) fn ufw_rule_rollback(
     format!(
         "\n# rollback (module-authored): {who} firewall rule\n\
          __n={n}\n\
-         if ! command -v ufw >/dev/null 2>&1 || ! ufw show added 2>/dev/null | grep -wF -- \"$__n\" >/dev/null; then\n\
+         if ! command -v ufw >/dev/null 2>&1; then\n\
+         \x20 printf 'OK: {who} firewall rule %s is not there (no ufw)\\n' \"$__n\"\n\
+         elif ! __added=$(ufw show added 2>/dev/null); then\n\
+         \x20 # Not known to be absent: the record stays.\n\
+         \x20 printf 'FAILED: {who} firewall rule %s: ufw cannot list its rules\\n' \"$__n\"\n\
+         \x20 exit 1\n\
+         elif ! printf '%s\\n' \"$__added\" | grep -wF -- \"$__n\" >/dev/null; then\n\
          \x20 printf 'OK: {who} firewall rule %s is not there\\n' \"$__n\"\n\
          else\n\
          \x20 __st=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"\n\
@@ -393,6 +403,13 @@ pub(crate) fn ufw_rule_rollback(
          \x20 for __m in \"$__st\"/*/meta \"$__st\"/*/items/*/meta; do\n\
          \x20\x20 [ -f \"$__m\" ] || continue\n\
          \x20\x20 case \"$__m\" in \"$__st\"/{own}/*) continue ;; esac\n\
+         \x20\x20 # An item counts once its module committed its items: one staged\n\
+         \x20\x20 # by a record that never finished was never applied.\n\
+         \x20\x20 case \"$__m\" in */items/*/meta)\n\
+         \x20\x20\x20 __par=${{__m%/items/*}}\n\
+         \x20\x20\x20 if [ -f \"$__par/rollback.sh\" ]; then grep -qxF '# anvil-items: 1' \"$__par/rollback.sh\" || continue\n\
+         \x20\x20\x20 else grep -qsxF 'items=1' \"$__par/meta\" || continue; fi ;;\n\
+         \x20\x20 esac\n\
          \x20\x20 while IFS= read -r __o; do\n\
          \x20\x20\x20 [ -n \"$__o\" ] || continue\n\
          \x20\x20\x20 if printf '%s\\n' \"$__n\" | grep -wF -- \"$__o\" >/dev/null; then\n\
@@ -762,6 +779,10 @@ mod tests {
     struct RuleHost<'a> {
         /// What `ufw show added` prints.
         added: &'a str,
+        /// `ufw show added` fails.
+        ufw_fails: bool,
+        /// `ssh.socket` is configured but not active.
+        socket_inactive: bool,
         /// Ports in sshd's configuration (`sshd -T`).
         configured: &'a [u16],
         /// Ports an sshd process listens on now (`ss`).
@@ -797,7 +818,8 @@ mod tests {
         write(
             "ufw",
             &format!(
-                "#!/bin/sh\nif [ \"$1 $2\" = 'show added' ]; then cat <<'EOF'\n{}\nEOF\nexit 0; fi\necho \"$*\" >> '{d}/calls'\n",
+                "#!/bin/sh\nif [ \"$1 $2\" = 'show added' ]; then {}cat <<'EOF'\n{}\nEOF\nexit 0; fi\necho \"$*\" >> '{d}/calls'\n",
+                if h.ufw_fails { "exit 1; " } else { "" },
                 h.added
             ),
         );
@@ -831,7 +853,14 @@ mod tests {
         let socket = h
             .socket
             .map_or(String::new(), |p| format!("echo '[::]:{p} (Stream)'\n"));
-        write("systemctl", &format!("#!/bin/sh\n{socket}"));
+        write(
+            "systemctl",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\nis-active) [ \"$3\" = ssh.socket ] && exit {}; exit 3 ;;\n\
+                 show) [ \"$2\" != ssh.socket ] || {{ {socket}:; }} ;;\nesac\n",
+                if h.socket.is_some() && !h.socket_inactive { 0 } else { 3 }
+            ),
+        );
         for (path, content) in h.metas {
             let p = dir.join("state/applied").join(path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -851,8 +880,9 @@ mod tests {
             ])
             .output()
             .ok()?;
-        assert!(
+        assert_eq!(
             out.status.success(),
+            !h.ufw_fails,
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -912,10 +942,22 @@ mod tests {
                 ("beszel/items/bb/meta", "owns=ufw:allow 8443/tcp\n"),
                 "beszel",
             ),
+            (
+                ("vector/items/cc/meta", "owns=ufw:allow 8443/tcp\n"),
+                "vector",
+            ),
             (("caddy/meta", "owns=ufw:allow 8443\n"), "caddy"),
         ] {
+            // Item records count under a module that committed its items:
+            // by its script's header, or in meta for one without a script.
+            let committed = [
+                mine,
+                other,
+                ("beszel/rollback.sh", "#!/x\n# anvil-items: 1\n"),
+                ("vector/meta", "class=app\nitems=1\n"),
+            ];
             let h = RuleHost {
-                metas: &[mine, other],
+                metas: &committed,
                 ..host.clone()
             };
             let (out, calls) = run_rule_rollback("owned", &h, Some("8443")).unwrap();
@@ -959,6 +1001,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(calls, "delete allow 8443/tcp\n");
+
+        // An item staged by a record that never finished claims nothing:
+        // its module's script lacks the header, or its meta the mark.
+        for staged in [
+            &[
+                mine,
+                ("beszel/items/bb/meta", "owns=ufw:allow 8443/tcp\n"),
+                ("beszel/rollback.sh", "#!/x\n"),
+            ][..],
+            &[
+                mine,
+                ("vector/items/cc/meta", "owns=ufw:allow 8443/tcp\n"),
+                ("vector/meta", "class=app\n"),
+            ][..],
+        ] {
+            let h = RuleHost {
+                metas: staged,
+                ..host.clone()
+            };
+            let (_, calls) = run_rule_rollback("staged", &h, Some("8443")).unwrap();
+            assert_eq!(calls, "delete allow 8443/tcp\n");
+        }
+        // ufw cannot list its rules: the rule is not known to be absent,
+        // so the rollback fails and its record stays.
+        let (out, calls) = run_rule_rollback(
+            "ufw-fails",
+            &RuleHost {
+                ufw_fails: true,
+                ..host.clone()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "FAILED: firewall firewall rule allow 8443/tcp: ufw cannot list its rules\n"
+        );
+        assert!(calls.is_empty());
 
         // sshd uses the rule's port: never deleted. Configured, listening
         // now (the daemon has not reloaded a changed port yet), its socket
@@ -1041,6 +1121,18 @@ mod tests {
                 RuleHost {
                     configured: &[],
                     listening: &[],
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            // A socket unit that is not active listens nowhere: it is no
+            // proof of where SSH comes in.
+            (
+                "ssh-socket-inactive",
+                RuleHost {
+                    listening: &[],
+                    socket: Some(22),
+                    socket_inactive: true,
                     ..host.clone()
                 },
                 "8443",

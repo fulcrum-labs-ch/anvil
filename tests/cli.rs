@@ -5579,6 +5579,26 @@ fn a_firewall_rule_is_only_deleted_by_its_own_rollback() {
     // No forget-items: its rules were not undone, so their records stay
     // (and with them the module's entry, which the delete step keeps).
     assert_eq!(log, "hashes\nlist\nrollback firewall\ndelete\n");
+    // Its rule's record is still there, and the config still names the
+    // rule: it is not reported as dropped. One the config dropped is.
+    let list = items_listing(
+        &[("firewall", true)],
+        &[
+            ("firewall", key, true),
+            ("firewall", "rule:allow:9000/tcp", true),
+        ],
+        v_str(),
+    );
+    let (_, out, _, _) = items_run(
+        "items-fw-module-listed",
+        &cfg,
+        &["rollback", "--only", "firewall"],
+        &[("FAKE_LIST", list.as_str())],
+    );
+    assert!(
+        out.contains("still on the host: rule:allow:9000/tcp;") && !out.contains(key),
+        "{out}"
+    );
     // By name: rendered from the config, and then only that record is
     // forgotten.
     let (code, out, _, log) = items_run(
