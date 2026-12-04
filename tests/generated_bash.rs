@@ -496,6 +496,22 @@ fn podman_runtime_scripts_parse_and_embed_content() {
     );
 }
 
+/// #51: every item of `decl` owns its state alone and its rollback, the one
+/// the host stores and runs on its own, parses. `want` items are expected.
+fn items_roll_back_alone(decl: &fulcrum_anvil::engine::Declaration, want: usize) {
+    assert_eq!(decl.overlaps(), Vec::<String>::new(), "{}", decl.module_id);
+    assert_eq!(decl.items().len(), want, "{}", decl.module_id);
+    for i in decl.items() {
+        let script = decl.render_item_rollback(&i.key).expect("item rollback");
+        if let Err(err) = bash_parse_ok(&script) {
+            panic!(
+                "{} {} rollback failed bash -n:\n{err}\n---\n{script}",
+                decl.module_id, i.key
+            );
+        }
+    }
+}
+
 /// `[github_runner] mode = "ephemeral"` replaces the wide config's
 /// persistent runner, so it gets its own gate, on a Docker host (sysbox) and
 /// a Podman host. Its minter, entrypoint and podman wrapper are static
@@ -534,6 +550,7 @@ fn ephemeral_scripts_parse(podman: bool, want: usize, b64: impl Fn(&str) -> Stri
         .find(|m| m.id() == "github_runner")
         .expect("github_runner");
     let decl = m.declaration();
+    items_roll_back_alone(&decl, 3);
     assert_eq!(decl.installs.contains(&"Podman".to_string()), podman);
     let apply = decl.render_apply();
     let mut scripts = vec![
@@ -541,7 +558,7 @@ fn ephemeral_scripts_parse(podman: bool, want: usize, b64: impl Fn(&str) -> Stri
         ("apply".to_string(), apply.clone()),
         ("rollback".to_string(), decl.render_rollback()),
     ];
-    for f in &decl.files {
+    for f in &decl.whole().files {
         if let Some(c) = f.static_content() {
             assert!(apply.contains(&b64(c)), "{} missing from apply", f.path);
             if c.starts_with("#!/bin/") {
@@ -613,6 +630,7 @@ fn ephemeral_forgejo_runner_scripts_parse() {
             .find(|m| m.id() == "forgejo_runner")
             .expect("forgejo_runner")
             .declaration();
+        items_roll_back_alone(&decl, 2);
         let owns_daemon_json = decl
             .files
             .iter()

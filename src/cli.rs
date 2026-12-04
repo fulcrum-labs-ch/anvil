@@ -1827,7 +1827,9 @@ fn item_kept(key: &str) -> &'static str {
     match key.split_once(':').map_or("", |(kind, _)| kind) {
         "compose" => "its named volumes and images",
         "quadlet" => "its volumes and image",
-        "runner" | "slot" => "its work volume",
+        "runner" => "the runner account and the container engine",
+        "slot" => "the sandbox image and the container engine",
+        "minter" => "the sandbox image and the App key",
         _ => "its data",
     }
 }
@@ -4593,8 +4595,18 @@ mod tests {
             "its named volumes and images"
         );
         assert_eq!(super::item_kept("quadlet:a"), "its volumes and image");
-        assert_eq!(super::item_kept("runner:a"), super::item_kept("slot:a-1"));
-        assert_eq!(super::item_kept("runner:a"), "its work volume");
+        assert_eq!(
+            super::item_kept("runner:a"),
+            "the runner account and the container engine"
+        );
+        assert_eq!(
+            super::item_kept("slot:a-1"),
+            "the sandbox image and the container engine"
+        );
+        assert_eq!(
+            super::item_kept("minter:a"),
+            "the sandbox image and the App key"
+        );
         assert_eq!(super::item_kept("other:a"), "its data");
         assert_eq!(super::item_kept("nokey"), "its data");
         assert_eq!(

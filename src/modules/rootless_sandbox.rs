@@ -106,15 +106,14 @@ fn account<'a>(module: &'a str, user: &'a str, home: &'a str) -> Account<'a> {
     }
 }
 
-/// Engine, helper packages and id-mapper check (once), every slot user and
-/// the user unit.
+/// What every slot shares: engine, helper packages and id-mapper check
+/// (once), and the user unit. Each slot user is its slot's own
+/// ([`slot`]), so a slot the config drops takes its user with it (#51).
 pub fn host(
-    module: &str,
     docker_distro: bool,
     users: &[String],
     unit_path: &str,
     unit: String,
-    cpu_weight: u32,
 ) -> (Vec<ManagedCommand>, ManagedFile) {
     let mut v = vec![super::ensure_engine(Engine::Docker, docker_distro)];
     if let Some(first) = users.first() {
@@ -124,11 +123,14 @@ pub fn host(
                 .take(2),
         );
     }
-    for user in users {
-        v.extend(slot_account(module, user));
-        v.push(cpu_weight_cmd(user, cpu_weight));
-    }
     (v, ManagedFile::new(unit_path, unit, "0644", "root:root"))
+}
+
+/// One slot's user: its account ([`slot_account`]) and its CPU weight.
+pub fn slot(module: &str, user: &str, cpu_weight: u32) -> Vec<ManagedCommand> {
+    let mut v = slot_account(module, user);
+    v.push(cpu_weight_cmd(user, cpu_weight));
+    v
 }
 
 /// A slot user: account, root-owned home with the mount point, GECOS
@@ -199,25 +201,27 @@ pub fn umount(user: &str) -> String {
     format!("! mountpoint -q {v} || umount {v}\n")
 }
 
-/// Rollback after the slots stopped: the image tar, then per user its
-/// manager, ids, home and account.
-pub fn rollback(module: &str, tar: &str, tag_file: &str, users: &[String]) -> String {
-    let mut s = format!("rm -f {} {}\n", shell_escape(tar), shell_escape(tag_file));
-    for user in users {
-        let h = home(user);
-        s.push_str(&format!(
-            "! __u=$(id -u {u} 2>/dev/null) || systemctl revert \"user-$__u.slice\" >/dev/null 2>&1 || true\n",
-            u = shell_escape(user)
-        ));
-        s.push_str(&runner_common::rootless_rollback(user));
-        // What the manager wrote under the unmounted home is anvil's too.
-        s.push_str(&format!(
-            "if __anvil_created {cu} && ! mountpoint -q {v}; then rm -rf {he}; fi\n",
-            cu = shell_escape(&format!("user:{user}")),
-            v = shell_escape(&vol(user)),
-            he = shell_escape(&h),
-        ));
-        s.push_str(&account(module, user, &h).rollback());
-    }
+/// Rollback of what the slots share, after they are gone: the image tar.
+pub fn rollback(tar: &str, tag_file: &str) -> String {
+    format!("rm -f {} {}\n", shell_escape(tar), shell_escape(tag_file))
+}
+
+/// Rollback of one slot's user, after the slot stopped: its manager, ids,
+/// home and account.
+pub fn slot_rollback(module: &str, user: &str) -> String {
+    let h = home(user);
+    let mut s = format!(
+        "! __u=$(id -u {u} 2>/dev/null) || systemctl revert \"user-$__u.slice\" >/dev/null 2>&1 || true\n",
+        u = shell_escape(user)
+    );
+    s.push_str(&runner_common::rootless_rollback(user));
+    // What the manager wrote under the unmounted home is anvil's too.
+    s.push_str(&format!(
+        "if __anvil_created {cu} && ! mountpoint -q {v}; then rm -rf {he}; fi\n",
+        cu = shell_escape(&format!("user:{user}")),
+        v = shell_escape(&vol(user)),
+        he = shell_escape(&h),
+    ));
+    s.push_str(&account(module, user, &h).rollback());
     s
 }
