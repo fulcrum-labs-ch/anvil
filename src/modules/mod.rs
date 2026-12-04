@@ -2197,7 +2197,7 @@ mod tests {
             let c = cfg(&format!("{extra}{runners}"));
             assert_eq!(build_module("ci_resources", &c).is_some(), want);
             for id in ["github_runner", "forgejo_runner"] {
-                let decl = build_module(id, &c).unwrap().declaration();
+                let decl = build_module(id, &c).unwrap().declaration().whole();
                 let sliced = decl
                     .files
                     .iter()

@@ -540,24 +540,26 @@ impl GithubRunnerModule {
         runner_common::prune_timer_content("GitHub Actions runner logs and caches")
     }
 
-    /// Runs before the engine deletes the unit files: stop the timer and
-    /// every work mount (stopping a mount stops its runner), so the runner
-    /// tree is never removed over a live mount.
-    fn rollback_first(&self) -> String {
-        let mut s = format!(
-            "\n# rollback github runner prune timer and work volumes\n\
+    /// Runs before the engine deletes the unit files: stop the prune timer.
+    fn rollback_first() -> String {
+        format!(
+            "\n# rollback github runner prune timer\n\
              systemctl disable --now {PRUNE_TIMER_UNIT} 2>/dev/null || true\n\
              rm -f /etc/systemd/system/timers.target.wants/{PRUNE_TIMER_UNIT}\n"
-        );
-        for name in self.cfg.runners.keys() {
-            let work = shell_escape(&work_dir(name));
-            s.push_str(&format!(
-                "systemctl stop {} 2>/dev/null || true\n\
-                 ! mountpoint -q {work} || umount {work}\n",
-                shell_escape(&mount_unit(name)),
-            ));
-        }
-        s
+        )
+    }
+
+    /// Runs before the engine deletes runner `name`'s unit files: stop its
+    /// work mount (stopping a mount stops its runner), so the runner tree
+    /// is never removed over a live mount.
+    fn stop_volume(name: &str) -> String {
+        let work = shell_escape(&work_dir(name));
+        format!(
+            "\n# rollback github runner {name} work volume\n\
+             systemctl stop {} 2>/dev/null || true\n\
+             ! mountpoint -q {work} || umount {work}\n",
+            shell_escape(&mount_unit(name)),
+        )
     }
 
     /// Job-completed hook: wipe checkouts, keep the action/tool caches.
@@ -681,21 +683,12 @@ impl Module for GithubRunnerModule {
             }
             .declaration();
         }
+        // Each runner is an item (#51): one the config drops keeps its
+        // record, also when it was the last.
         let mut decl = Declaration::new("github_runner")
+            .itemized()
             .command(Self::ensure_tools())
             .command(Self::ACCOUNT.ensure());
-        for r in self.cfg.runners.values() {
-            decl = decl.secret(&r.token).secret(&r.remove_token);
-        }
-        // Deregistration embeds the remove_token: never stored on the host.
-        if self
-            .cfg
-            .runners
-            .values()
-            .any(|r| !r.remove_token.is_empty())
-        {
-            decl = decl.rollback_not_stored();
-        }
         if self.cfg.docker == "group" {
             decl = decl
                 .installs(&["Docker"])
@@ -724,12 +717,13 @@ impl Module for GithubRunnerModule {
                 decl = decl.command(c);
             }
         }
-        for name in self.cfg.runners.keys() {
-            decl = decl.command(self.install(name));
-        }
-        if let (Some(dm), Some(bytes)) = (&self.cfg.disk_max, self.cfg.disk_max_bytes()) {
-            for name in self.cfg.runners.keys() {
-                decl = decl
+        for (i, (name, r)) in self.cfg.runners.iter().enumerate() {
+            let mut part = Declaration::new("github_runner")
+                .secret(&r.token)
+                .secret(&r.remove_token)
+                .command(self.install(name));
+            if let (Some(dm), Some(bytes)) = (&self.cfg.disk_max, self.cfg.disk_max_bytes()) {
+                part = part
                     .command(Self::volume_image(name, dm, bytes))
                     .command(Self::volume_mounted(name))
                     .command(Self::volume_usage(name, dm))
@@ -740,14 +734,17 @@ impl Module for GithubRunnerModule {
                         "root:root",
                     ));
             }
-        }
-        for (i, (name, r)) in self.cfg.runners.iter().enumerate() {
             // By index: `-` is valid in a runner name, not in a variable.
             let var = format!("__gr_remove_token_{i}");
             if !r.remove_token.is_empty() {
-                decl = decl.rollback_env(&var, &r.remove_token);
+                // Deregistration needs the remove_token: this runner's
+                // rollback is never stored on the host, and so not the
+                // module's either (#49).
+                part = part
+                    .rollback_env(&var, &r.remove_token)
+                    .rollback_not_stored();
             }
-            decl = decl
+            part = part
                 .command(Self::home_dir(name))
                 .command(self.register(name, r))
                 .command(Self::service_active(name))
@@ -757,17 +754,20 @@ impl Module for GithubRunnerModule {
                     USER,
                 ));
             if self.cfg.clean_workspace {
-                decl = decl.file(ManagedFile::new(
+                part = part.file(ManagedFile::new(
                     hook_path(name),
                     Self::hook_content(name),
                     "0755",
                     "root:root",
                 ));
             }
-            decl = decl.rollback_script(Self::rollback(name, &var));
+            part = part
+                .rollback_first(Self::stop_volume(name))
+                .rollback_script(Self::rollback(name, &var));
+            decl = decl.item(format!("runner:{name}"), part);
         }
         decl = decl
-            .rollback_first(self.rollback_first())
+            .rollback_first(Self::rollback_first())
             .rollback_script(runner_common::rootless_rollback(USER))
             .rollback_script(Self::ACCOUNT.rollback())
             .file(ManagedFile::new(
@@ -1534,12 +1534,95 @@ mod tests {
     }
 
     #[test]
+    fn every_runner_is_an_item_that_rolls_back_alone() {
+        // #51: a runner the config drops keeps taking jobs unless its own
+        // record can stop and remove it.
+        let d = module(|c| {
+            c.disk_max = Some("20G".into());
+            let mut plain = runner("https://github.com/acme/app");
+            plain.remove_token = String::new();
+            c.runners.insert("build-2".into(), plain);
+        })
+        .declaration();
+        assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["runner:build-1", "runner:build-2"]);
+
+        // A runner with a remove_token is never stored (#49), and so not
+        // the module either; one without is.
+        let (first, second) = (&d.items()[0].part, &d.items()[1].part);
+        assert!(first.rollback_not_stored && !second.rollback_not_stored);
+        assert!(d.rollback_not_stored);
+        assert_eq!(
+            first.rollback_env,
+            [(
+                "__gr_remove_token_0".to_string(),
+                "RMTOKEN-s3cret".to_string()
+            )]
+        );
+        assert!(second.rollback_env.is_empty());
+        assert_eq!(d.rollback_env, first.rollback_env);
+        let entry = crate::registry::Entry::new(&d, "app");
+        assert!(entry.script.is_none() && entry.items[0].script.is_none());
+        let stored = entry.items[1].script.as_deref().expect("stored");
+        assert!(!stored.contains("RMTOKEN") && !stored.contains("REGTOKEN"));
+
+        // One runner's rollback: its volume, files, registration and tree,
+        // and nothing shared or of the other runner.
+        let two = d.render_item_rollback("runner:build-2").unwrap();
+        for own in [
+            "# rollback github runner build-2 work volume",
+            "/etc/systemd/system/anvil-github-runner-build-2.service",
+            "/etc/systemd/system/opt-github\\x2drunner-build\\x2d2-_work.mount",
+            "# rollback github runner build-2\n",
+            "__rt=${__gr_remove_token_1:-}",
+            "'/opt/github-runner/build-2'/.anvil-managed",
+            "systemctl daemon-reload",
+        ] {
+            assert!(two.contains(own), "{own}\n{two}");
+        }
+        assert!(
+            !two.contains("build-1") && !two.contains(PRUNE_TIMER_UNIT),
+            "{two}"
+        );
+        assert!(
+            !two.contains("userdel") && !two.contains(NEEDRESTART_CONF),
+            "{two}"
+        );
+        // The volume is stopped before the files go, the tree after.
+        let at = |needle: &str| two.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("work volume") < at("# rollback: /etc/systemd"));
+        assert!(at("# rollback: /etc/systemd") < at("# rollback github runner build-2\n"));
+
+        // What is shared stays shared.
+        let shared = d.render_shared_rollback();
+        assert!(shared.contains(PRUNE_TIMER_UNIT) && shared.contains(NEEDRESTART_CONF));
+        // (Its reload still checks each configured runner's unit.)
+        assert!(
+            !shared.contains("# rollback github runner build-") && !shared.contains("rm -rf"),
+            "{shared}"
+        );
+        // The whole module still undoes every runner before the account.
+        let whole = d.render_rollback();
+        assert!(whole.contains("# rollback github runner build-1\n"));
+        assert!(
+            whole.rfind("# rollback github runner build-").unwrap()
+                < whole.find("userdel").unwrap(),
+            "{whole}"
+        );
+        // Tokens stay the module's to mask.
+        let shown = d.redact(&d.render_apply());
+        assert!(!shown.contains("REGTOKEN-s3cret") && !shown.contains("RMTOKEN-s3cret"));
+    }
+
+    #[test]
     fn every_runner_gets_its_own_unit_and_hook() {
         let d = module(|c| {
             c.runners
                 .insert("build-2".into(), runner("https://github.com/acme/app"));
         })
-        .declaration();
+        .declaration()
+        .whole();
         for p in [
             unit_path("build-1"),
             unit_path("build-2"),
@@ -1636,7 +1719,7 @@ mod tests {
         ] {
             assert!(mount.contains(line), "{line}");
         }
-        let d = m.declaration();
+        let d = m.declaration().whole();
         assert!(d.files.iter().any(|f| f.path
             == "/etc/systemd/system/opt-github\\x2drunner-build\\x2d1-_work.mount"
             && f.static_content() == Some(mount.as_str())));
