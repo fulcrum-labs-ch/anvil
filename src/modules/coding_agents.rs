@@ -672,8 +672,8 @@ impl CodingAgentsModule {
         format!(
             "#!/bin/bash\n\
              # Managed by anvil — do not edit by hand\n\
-             # Keeps each Cargo project's build directory under build_cache_max:\n\
-             # cargo-sweep removes the oldest build artifacts first.\n\
+             # Brings each Cargo project's build directory down to build_cache_max:\n\
+             # cargo-sweep removes the oldest build artifacts first (a soft cap).\n\
              export PATH=\"$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin\"\n\
              command -v cargo-sweep >/dev/null 2>&1 || {{ echo 'cargo-sweep is not installed yet (anvil apply installs it)'; exit 0; }}\n\
              rc=0\n\
