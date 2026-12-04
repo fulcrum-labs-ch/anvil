@@ -54,6 +54,9 @@ pub struct Entry {
     pub items: Vec<ItemEntry>,
     /// What the shared part owns that is not a file, kept in `meta`.
     pub owns: Vec<String>,
+    /// The module's [`Declaration::record_check`]: run before anything is
+    /// written; a failure refuses the whole record step.
+    pub check: Option<String>,
 }
 
 /// One item's record under its module's entry (#51).
@@ -92,6 +95,7 @@ impl Entry {
             itemized: decl.itemized,
             items,
             owns: decl.owns.clone(),
+            check: decl.record_check.clone(),
         }
     }
 }
@@ -246,6 +250,38 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
                     e.id,
                     i.key,
                     i.key.len()
+                )),
+            ));
+        }
+    }
+    // Every module's own check first: a refusal leaves no entry half
+    // written, and none of this step's entries recorded.
+    for e in entries {
+        if let Some(check) = &e.check {
+            // What the host already holds for the module: its committed
+            // item records, by key (their directories are the hex of it).
+            s.push_str(&format!(
+                "__recorded=''\n\
+                 __e=\"$__d\"/{id}\n\
+                 if [ ! -L \"$__e\" ] && [ -d \"$__e/items\" ] && [ ! -L \"$__e/items\" ] && __committed \"$__e\"; then\n\
+                 \x20 for __i in \"$__e/items\"/*; do\n\
+                 \x20\x20 [ -d \"$__i\" ] || continue\n\
+                 \x20\x20 __h=${{__i##*/}}\n\
+                 \x20\x20 case \"$__h\" in *[!0-9a-f]*|'') continue ;; esac\n\
+                 \x20\x20 [ $(( ${{#__h}} % 2 )) -eq 0 ] || continue\n\
+                 \x20\x20 __recorded=\"$__recorded$(printf '%b' \"$(printf '%s' \"$__h\" | sed 's/../\\\\x&/g')\")\n\"\n\
+                 \x20 done\n\
+                 fi\n",
+                id = shell_escape(&e.id),
+            ));
+            s.push_str(&format!(
+                "if ! (\n{check}\n); then\n\
+                 \x20 echo {refused} >&2\n\
+                 \x20 exit 1\n\
+                 fi\n",
+                refused = shell_escape(&format!(
+                    "anvil: {} cannot be recorded; nothing was changed",
+                    e.id
                 )),
             ));
         }
@@ -861,6 +897,31 @@ mod tests {
             refusal < s.find("mkdir -p \"$__e\"").unwrap(),
             "before any write"
         );
+    }
+
+    #[test]
+    fn a_record_check_runs_before_any_entry_is_written() {
+        // #51: the module's own check refuses the whole step up front.
+        let plain = Entry::new(&Declaration::new("first"), "app");
+        let checked = Entry::new(
+            &Declaration::new("demo").record_check("echo why >&2\nexit 1"),
+            "access",
+        );
+        assert_eq!(plain.check, None);
+        assert_eq!(checked.check.as_deref(), Some("echo why >&2\nexit 1"));
+        let s = render_record(&[&plain, &checked], std::path::Path::new("h.toml"));
+        let check = s
+            .find("if ! (\necho why >&2\nexit 1\n); then\n  echo 'anvil: demo cannot be recorded; nothing was changed' >&2\n  exit 1\nfi\n")
+            .expect("check");
+        assert!(s.find("flock 9").unwrap() < check, "under the lock");
+        assert!(check < s.find("mkdir -p \"$__e\"").unwrap(), "{s}");
+        // The check is handed the item keys the host already records.
+        let listed = s
+            .find("__recorded=''\n__e=\"$__d\"/'demo'\n")
+            .expect("recorded");
+        assert!(listed < check, "{s}");
+        let none = render_record(&[&plain], std::path::Path::new("h.toml"));
+        assert!(!none.contains("cannot be recorded") && !none.contains("__recorded"));
     }
 
     #[test]

@@ -225,6 +225,14 @@ pub struct Declaration {
     /// config names none: the registry then still reports one it dropped.
     /// Set by [`Declaration::item`] and [`Declaration::itemized`].
     pub itemized: bool,
+    /// Bash the host runs, read-only, before the registry records this
+    /// module (#51). A non-zero exit refuses the record, and with it the
+    /// apply, before anything changes. For what [`Declaration::overlaps`]
+    /// cannot see from here: two items whose paths, resolved on the host,
+    /// are one file. Its own `exit 1` and stderr line say why. It sees
+    /// `__recorded`: the keys of the item records the host already holds
+    /// for this module, one a line, those the config dropped included.
+    pub record_check: Option<String>,
 }
 
 /// One named part of a module (#51), e.g. `compose:wiki`.
@@ -321,8 +329,12 @@ impl Declaration {
     pub fn item(mut self, key: impl Into<String>, part: Declaration) -> Self {
         self.secrets.extend(part.secrets.iter().cloned());
         self.installs.extend(part.installs.iter().cloned());
-        self.guard_accounts
-            .extend(part.guard_accounts.iter().cloned());
+        // Once each: an account may be guarded by several items.
+        for account in &part.guard_accounts {
+            if !self.guard_accounts.contains(account) {
+                self.guard_accounts.push(account.clone());
+            }
+        }
         self.rollback_env.extend(part.rollback_env.iter().cloned());
         self.rollback_not_stored |= part.rollback_not_stored;
         self.itemized = true;
@@ -343,6 +355,12 @@ impl Declaration {
             i.detached = true;
         }
         decl
+    }
+
+    /// See [`Declaration::record_check`].
+    pub fn record_check(mut self, script: impl Into<String>) -> Self {
+        self.record_check = Some(script.into());
+        self
     }
 
     /// The module's items, in the order they were added.
@@ -1288,6 +1306,15 @@ mod tests {
                 "detached item rule:c has files, which the module's rollback would restore"
             ]
         );
+        // An account several items guard is in the module's guard once.
+        let guarded = Declaration::new("demo")
+            .guard_account("a")
+            .item("x:1", Declaration::new("demo").guard_account("a"))
+            .item("x:2", Declaration::new("demo").guard_account("b"))
+            .record_check("exit 1");
+        assert_eq!(guarded.guard_accounts, ["a", "b"]);
+        assert_eq!(guarded.record_check.as_deref(), Some("exit 1"));
+        assert!(Declaration::new("demo").record_check.is_none());
         let d = with_items();
         let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
         assert_eq!(keys, ["project:a", "project:b"]);

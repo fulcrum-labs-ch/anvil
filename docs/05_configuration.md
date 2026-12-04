@@ -190,6 +190,15 @@ operator.
 `name` is **required** (letters/digits/`_`/`-`, must start with a letter or
 `_`, max 32 chars). `sudo = true` writes a `NOPASSWD` sudoers drop-in.
 
+Removing an account from `create`, emptying its `ssh_authorized_keys` or
+setting `sudo = false` does **not** take that access off the host: anvil
+never removes access because the config stopped naming it. `apply` and
+`check` then list the account's keys (`keys:<name>`) and sudo rule
+(`account:<name>`) as no longer in the config (`check` exits `3`), with the
+command that undoes each: `anvil rollback --only users --item keys:<name>`.
+The account and its home always stay. Two accounts must not share a home:
+their `authorized_keys` would be one file, and `apply` refuses that.
+
 ### `[sudo]`
 
 | Field | Default |
@@ -649,6 +658,12 @@ creates a new one on the next apply after it expires or its flags change
 yourself, e.g.
 `TAILSCALE_AUTH_KEY=$(ssh admin@headscale-host sudo cat /var/lib/headscale/preauth-servers.key)`,
 then `anvil apply` there with `[tailscale] auth_key = "${TAILSCALE_AUTH_KEY}"`.
+
+Deleting a key from `auth_keys` does not revoke it: the key stays valid until
+it expires, and `apply` and `check` list it as no longer in the config
+(`check` exits `3`). Revoke it with
+`anvil rollback --only headscale --item authkey:<name>`: that expires the key
+in headscale and deletes its file. Nodes that already joined with it stay.
 
 Tailscale clients need `https://` on `server_url` (`validate` warns about
 `http://`). Either front headscale with `[caddy]`, keep it on loopback, and

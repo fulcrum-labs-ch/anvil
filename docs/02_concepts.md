@@ -138,7 +138,9 @@ Two different wishes, two different ways:
   one (an *item*, named `<kind>:<name>`): a `[containers]` compose project
   (`compose:<name>`) or Quadlet (`quadlet:<name>`), a GitHub runner
   (`runner:<name>`) or one sandbox slot of an ephemeral runner
-  (`slot:<name>-<n>`), a ufw rule beszel opened (`hub:<port>/<source>`), a
+  (`slot:<name>-<n>`), a headscale pre-auth key (`authkey:<name>`), an
+  account's SSH keys (`keys:<name>`) and its sudo rule (`account:<name>`)
+  in `[users]`, a ufw rule beszel opened (`hub:<port>/<source>`), a
   `[firewall]` rule (`rule:<action>:<port>/<proto>`). When the config stops
   naming an item while its
   section stays, the host still has the item's record, and the list shows
