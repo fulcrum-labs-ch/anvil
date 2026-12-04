@@ -349,19 +349,25 @@ pub(crate) fn ufw_rule_rollback(
 ) -> String {
     let n = crate::escape::shell_escape(needle);
     let ssh = match ssh_port {
-        // The ports sshd is configured for, those it or its socket unit
-        // listens on now, and the one this connection came in on. A port
-        // list or a service name cannot be compared, and no port found at
-        // all proves nothing: kept.
+        // The ports sshd or its socket unit listens on now, those it is
+        // configured for, and the one this connection came in on. Kept
+        // unless the listeners could be read and an SSH one was found: a
+        // configuration or a connection alone does not say what else
+        // listens. A port list or a service name cannot be compared: kept.
         Some(port) => format!(
             "__ufw_ssh() {{\n\
-             \x20 local q ports\n\
-             \x20 ports=$({{ sshd -T 2>/dev/null | awk '$1==\"port\"{{print $2}}'\n\
-             \x20\x20 ss -H -ltnp 2>/dev/null | awk '/\"sshd\"/ {{ n = split($4, a, \":\"); print a[n] }}'\n\
+             \x20 local q live ports\n\
+             \x20 # What listens now has to be known: sshd keeps an old port until\n\
+             \x20 # it reloads, whatever its configuration says by then.\n\
+             \x20 live=$(ss -H -ltnp 2>/dev/null) || return 0\n\
+             \x20 ports=$({{ printf '%s\\n' \"$live\" | awk '/\"sshd\"/ {{ n = split($4, a, \":\"); print a[n] }}'\n\
              \x20\x20 systemctl show ssh.socket sshd.socket --property=Listen --value 2>/dev/null | grep -oE ':[0-9]+ ' | tr -d ': '\n\
-             \x20\x20 printf '%s\\n' \"${{SSH_CONNECTION:-}}\" | awk 'NF >= 4 {{ print $4 }}'\n\
              \x20 }} | grep -E '^[0-9]+$' | sort -u) || true\n\
+             \x20 # No SSH listener found: the way in is not known.\n\
              \x20 [ -n \"$ports\" ] || return 0\n\
+             \x20 ports=\"$ports $({{ sshd -T 2>/dev/null | awk '$1==\"port\"{{print $2}}'\n\
+             \x20\x20 printf '%s\\n' \"${{SSH_CONNECTION:-}}\" | awk 'NF >= 4 {{ print $4 }}'\n\
+             \x20 }} | grep -E '^[0-9]+$' | sort -u | tr '\\n' ' ' || true)\"\n\
              \x20 for q in $ports; do\n\
              \x20\x20 case \"$1\" in\n\
              \x20\x20 *[!0-9:]*|'') return 0 ;;\n\
@@ -762,6 +768,8 @@ mod tests {
         listening: &'a [u16],
         /// Port of `ssh.socket`, if the host uses one.
         socket: Option<u16>,
+        /// `ss` cannot list the listeners.
+        ss_fails: bool,
         /// Server port of the connection the rollback came in on.
         connection: Option<u16>,
         /// Records under `applied/`: (path, content).
@@ -815,7 +823,10 @@ mod tests {
             .collect();
         write(
             "ss",
-            &format!("#!/bin/sh\necho 'LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:((\"caddy\",pid=2,fd=3))'\n{live}"),
+            &format!(
+                "#!/bin/sh\n{}echo 'LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:((\"caddy\",pid=2,fd=3))'\n{live}",
+                if h.ss_fails { "exit 1\n" } else { "" }
+            ),
         );
         let socket = h
             .socket
@@ -860,6 +871,7 @@ mod tests {
         let host = RuleHost {
             added: "ufw allow 8443/tcp",
             configured: &[22],
+            listening: &[22],
             metas: &[mine],
             ..RuleHost::default()
         };
@@ -996,11 +1008,39 @@ mod tests {
             ),
             ("ssh-name", host.clone(), "ssh"),
             ("ssh-list", host.clone(), "80,443"),
-            // No port found anywhere proves nothing.
+            // The listeners cannot be read, or none is SSH's: the way in is
+            // not known, whatever the configuration or the connection says.
+            (
+                "ssh-no-ss",
+                RuleHost {
+                    ss_fails: true,
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            (
+                "ssh-no-ss-conn",
+                RuleHost {
+                    ss_fails: true,
+                    configured: &[],
+                    connection: Some(22),
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            (
+                "ssh-no-listener",
+                RuleHost {
+                    listening: &[],
+                    ..host.clone()
+                },
+                "8443",
+            ),
             (
                 "ssh-unknown",
                 RuleHost {
                     configured: &[],
+                    listening: &[],
                     ..host.clone()
                 },
                 "8443",
@@ -1026,7 +1066,15 @@ mod tests {
                 "free-live",
                 RuleHost {
                     configured: &[],
-                    listening: &[22],
+                    ..host.clone()
+                },
+                Some("8443"),
+            ),
+            (
+                "free-socket",
+                RuleHost {
+                    listening: &[],
+                    socket: Some(22),
                     ..host.clone()
                 },
                 Some("8443"),

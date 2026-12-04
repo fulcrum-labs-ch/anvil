@@ -487,7 +487,9 @@ impl BeszelModule {
                 let spec = conv.strip_prefix("ufw ").unwrap_or(&conv).to_string();
                 (
                     port,
-                    format!("hub:{port}/{from}"),
+                    // The source as ufw stores it: two spellings of one
+                    // network are one rule, so one item.
+                    format!("hub:{port}/{}", super::firewall::canonical_from(from)),
                     rule_needle("allow", &rule),
                     spec,
                 )
@@ -525,8 +527,10 @@ impl BeszelModule {
     /// rollback that deletes it, so a rule for an address or port the
     /// config dropped can be removed from the host's record.
     fn firewall_items(&self) -> Vec<(String, Declaration)> {
+        let mut seen = std::collections::BTreeSet::new();
         self.rules()
             .into_iter()
+            .filter(|(_, key, _, _)| seen.insert(key.clone()))
             .map(|(port, key, needle, spec)| {
                 // Deleted only while no other module's record owns the same
                 // rule (a `[[firewall.allow]]` with the same source and port)
@@ -1122,7 +1126,14 @@ mod tests {
         let d = m.declaration();
         assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
         let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
-        assert_eq!(keys, ["hub:45876/10.0.0.5/24", "hub:45876/192.0.2.7"]);
+        assert_eq!(keys, ["hub:45876/10.0.0.0/24", "hub:45876/192.0.2.7"]);
+        // Another spelling of the same network is the same rule and item.
+        let twice = module(true, |c| {
+            c.hub_addresses = vec!["10.0.0.5/24".into(), "10.0.0.0/24".into()];
+        })
+        .declaration();
+        assert!(twice.overlaps().is_empty(), "{:?}", twice.overlaps());
+        assert_eq!(twice.items().len(), 1);
         assert_eq!(
             d.items()[0].part.owns,
             ["ufw:allow from 10.0.0.0/24 to any port 45876 proto tcp"]

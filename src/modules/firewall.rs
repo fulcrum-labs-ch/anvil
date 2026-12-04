@@ -193,7 +193,7 @@ pub(crate) fn rule_needle(action: &str, rule: &WallRule) -> String {
 /// `2001:db8::1`. Matching the operator's literal spelling would never find the
 /// rule — perpetual drift. Unparseable input (rejected by `validate_cidr`
 /// anyway) is returned unchanged.
-fn canonical_from(from: &str) -> String {
+pub(crate) fn canonical_from(from: &str) -> String {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let (ip, prefix) = match from.split_once('/') {
         Some((ip, p)) => (ip, Some(p)),

@@ -385,7 +385,8 @@ Step 3 as built, containers:
 Step 3 as built, beszel:
 
 - One item per ufw rule the module adds, keyed `hub:<port>/<source>`
-  (`hub:45876/10.0.0.5`, `hub:45876/tailscale0`), not `hub:<address>`: port
+  (`hub:45876/10.0.0.5`, `hub:45876/tailscale0`), not `hub:<address>`, the
+  source as ufw stores it (two spellings of one network are one item): port
   and source together are the rule, so moving the port leaves the old rule
   as a dropped item instead of an open port nobody records.
 - Each item claims its rule (`ufw:<rule>`) for the disjointness gate. The
@@ -416,11 +417,12 @@ Step 3 as built, firewall:
   whole beszel module deletes its rules. beszel's `hub:` items use the same
   rollback.
 - An allow whose port sshd uses is never deleted, whatever the records
-  say: the ports in sshd's configuration, those it or its socket unit
-  listens on now (a changed port is not live until sshd reloads), and the
-  one the rollback's own connection came in on. A port list or service
-  name cannot be compared and is kept; so is any rule when no SSH port can
-  be found at all.
+  say: the ports sshd or its socket unit listens on now (a changed port is
+  not live until sshd reloads), those in its configuration, and the one
+  the rollback's own connection came in on. The rule is also kept when the
+  listeners cannot be read or none of them is SSH's: a configuration or a
+  connection alone does not say what else listens. A port list or service
+  name cannot be compared and is kept.
 - The control plane does not check owners itself (the design had it
   there): the host's registry is the only place that knows every record,
   including those of modules this config no longer has.
