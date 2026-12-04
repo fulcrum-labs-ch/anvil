@@ -327,6 +327,111 @@ sort -u | grep -vxF -f <(printf '%s\n' $__keep $__used | sed 's/^sha256://') )"#
     )
 }
 
+/// Rollback of one ufw rule an item owns (#51): delete it, unless it is not
+/// there or something still needs it. `who` is the module, `needle` the
+/// rule's `ufw show added` line without `ufw `, `spec` the escaped arguments
+/// for `ufw delete`.
+///
+/// Kept, with the reason printed:
+/// - while a record of **another** module on the host owns a rule this one
+///   satisfies (its `meta` lists `owns=ufw:<needle>`, matched as the modules
+///   detect a rule: the needle as whole words of the line). The module's own
+///   records do not count: within one module a rule belongs to one item,
+///   the one being undone.
+/// - with `ssh_port` (the rule's port, for a rule that lets traffic in),
+///   when sshd listens on that port, is configured to, or the ports it uses
+///   cannot be found: a module must never close the way anvil comes in.
+pub(crate) fn ufw_rule_rollback(
+    who: &str,
+    needle: &str,
+    spec: &str,
+    ssh_port: Option<&str>,
+) -> String {
+    let n = crate::escape::shell_escape(needle);
+    let ssh = match ssh_port {
+        // The ports sshd or its socket unit listens on now, those it is
+        // configured for, and the one this connection came in on. Kept
+        // unless the listeners could be read and an SSH one was found: a
+        // configuration or a connection alone does not say what else
+        // listens. A port list or a service name cannot be compared: kept.
+        Some(port) => format!(
+            "__ufw_ssh() {{\n\
+             \x20 local q live ports\n\
+             \x20 # What listens now has to be known: sshd keeps an old port until\n\
+             \x20 # it reloads, whatever its configuration says by then.\n\
+             \x20 live=$(ss -H -ltnp 2>/dev/null) || return 0\n\
+             \x20 ports=$({{ printf '%s\\n' \"$live\" | awk '/\"sshd\"/ {{ n = split($4, a, \":\"); print a[n] }}'\n\
+             \x20\x20 for q in ssh.socket sshd.socket; do\n\
+             \x20\x20\x20 # Only a socket that is active listens.\n\
+             \x20\x20\x20 systemctl is-active --quiet \"$q\" 2>/dev/null || continue\n\
+             \x20\x20\x20 systemctl show \"$q\" --property=Listen --value 2>/dev/null | grep -oE ':[0-9]+ ' | tr -d ': '\n\
+             \x20\x20 done\n\
+             \x20 }} | grep -E '^[0-9]+$' | sort -u) || true\n\
+             \x20 # No SSH listener found: the way in is not known.\n\
+             \x20 [ -n \"$ports\" ] || return 0\n\
+             \x20 ports=\"$ports $({{ sshd -T 2>/dev/null | awk '$1==\"port\"{{print $2}}'\n\
+             \x20\x20 printf '%s\\n' \"${{SSH_CONNECTION:-}}\" | awk 'NF >= 4 {{ print $4 }}'\n\
+             \x20 }} | grep -E '^[0-9]+$' | sort -u | tr '\\n' ' ' || true)\"\n\
+             \x20 for q in $ports; do\n\
+             \x20\x20 case \"$1\" in\n\
+             \x20\x20 *[!0-9:]*|'') return 0 ;;\n\
+             \x20\x20 *:*) if [ \"$q\" -ge \"${{1%%:*}}\" ] && [ \"$q\" -le \"${{1##*:}}\" ]; then return 0; fi ;;\n\
+             \x20\x20 *) if [ \"$q\" = \"$1\" ]; then return 0; fi ;;\n\
+             \x20\x20 esac\n\
+             \x20 done\n\
+             \x20 return 1\n\
+             }}\n\
+             __ufw_ssh {}",
+            crate::escape::shell_escape(port)
+        ),
+        None => "false".to_string(),
+    };
+    format!(
+        "\n# rollback (module-authored): {who} firewall rule\n\
+         __n={n}\n\
+         if ! command -v ufw >/dev/null 2>&1; then\n\
+         \x20 printf 'OK: {who} firewall rule %s is not there (no ufw)\\n' \"$__n\"\n\
+         elif ! __added=$(ufw show added 2>/dev/null); then\n\
+         \x20 # Not known to be absent: the record stays.\n\
+         \x20 printf 'FAILED: {who} firewall rule %s: ufw cannot list its rules\\n' \"$__n\"\n\
+         \x20 exit 1\n\
+         elif ! printf '%s\\n' \"$__added\" | grep -wF -- \"$__n\" >/dev/null; then\n\
+         \x20 printf 'OK: {who} firewall rule %s is not there\\n' \"$__n\"\n\
+         else\n\
+         \x20 __st=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"\n\
+         \x20 __other=''\n\
+         \x20 for __m in \"$__st\"/*/meta \"$__st\"/*/items/*/meta; do\n\
+         \x20\x20 [ -f \"$__m\" ] || continue\n\
+         \x20\x20 case \"$__m\" in \"$__st\"/{own}/*) continue ;; esac\n\
+         \x20\x20 # An item counts once its module committed its items: one staged\n\
+         \x20\x20 # by a record that never finished was never applied.\n\
+         \x20\x20 case \"$__m\" in */items/*/meta)\n\
+         \x20\x20\x20 __par=${{__m%/items/*}}\n\
+         \x20\x20\x20 if [ -f \"$__par/rollback.sh\" ]; then grep -qxF '# anvil-items: 1' \"$__par/rollback.sh\" || continue\n\
+         \x20\x20\x20 else grep -qsxF 'items=1' \"$__par/meta\" || continue; fi ;;\n\
+         \x20\x20 esac\n\
+         \x20\x20 while IFS= read -r __o; do\n\
+         \x20\x20\x20 [ -n \"$__o\" ] || continue\n\
+         \x20\x20\x20 if printf '%s\\n' \"$__n\" | grep -wF -- \"$__o\" >/dev/null; then\n\
+         \x20\x20\x20\x20 __other=${{__m#\"$__st\"/}}\n\
+         \x20\x20\x20\x20 __other=${{__other%%/*}}\n\
+         \x20\x20\x20\x20 break 2\n\
+         \x20\x20\x20 fi\n\
+         \x20\x20 done < <(sed -n 's/^owns=ufw://p' \"$__m\")\n\
+         \x20 done\n\
+         \x20 if [ -n \"$__other\" ]; then\n\
+         \x20\x20 printf 'OK: {who} firewall rule %s kept: %s still needs it\\n' \"$__n\" \"$__other\"\n\
+         \x20 elif {ssh}; then\n\
+         \x20\x20 printf 'OK: {who} firewall rule %s kept: sshd may listen on its port\\n' \"$__n\"\n\
+         \x20 else\n\
+         \x20\x20 ufw delete {spec} >/dev/null\n\
+         \x20\x20 printf 'CHANGED: {who} removed firewall rule %s\\n' \"$__n\"\n\
+         \x20 fi\n\
+         fi\n",
+        own = crate::escape::shell_escape(who),
+    )
+}
+
 /// An image a pull or rebuild superseded goes once no container uses
 /// it: probe-visible as drift, removed by apply before and again after the
 /// (re)start that releases it. Never forced; rollback keeps images.
@@ -667,6 +772,417 @@ mod tests {
 
     fn cfg(toml: &str) -> Config {
         toml::from_str(toml).unwrap()
+    }
+
+    /// What the host looks like to [`ufw_rule_rollback`] in a test.
+    #[derive(Default, Clone)]
+    struct RuleHost<'a> {
+        /// What `ufw show added` prints.
+        added: &'a str,
+        /// `ufw show added` fails.
+        ufw_fails: bool,
+        /// `ssh.socket` is configured but not active.
+        socket_inactive: bool,
+        /// Ports in sshd's configuration (`sshd -T`).
+        configured: &'a [u16],
+        /// Ports an sshd process listens on now (`ss`).
+        listening: &'a [u16],
+        /// Port of `ssh.socket`, if the host uses one.
+        socket: Option<u16>,
+        /// `ss` cannot list the listeners.
+        ss_fails: bool,
+        /// Server port of the connection the rollback came in on.
+        connection: Option<u16>,
+        /// Records under `applied/`: (path, content).
+        metas: &'a [(&'a str, &'a str)],
+    }
+
+    /// Runs [`ufw_rule_rollback`] for firewall's rule `allow 8443/tcp`
+    /// against stub `ufw`, `sshd`, `ss` and `systemctl` commands and a
+    /// registry under a temp directory. Returns stdout and the ufw calls.
+    fn run_rule_rollback(
+        tag: &str,
+        h: &RuleHost,
+        ssh_port: Option<&str>,
+    ) -> Option<(String, String)> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("anvil-ufw-rule-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state/applied")).ok()?;
+        let d = dir.to_string_lossy().into_owned();
+        let write = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write(
+            "ufw",
+            &format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = 'show added' ]; then {}cat <<'EOF'\n{}\nEOF\nexit 0; fi\necho \"$*\" >> '{d}/calls'\n",
+                if h.ufw_fails { "exit 1; " } else { "" },
+                h.added
+            ),
+        );
+        let lines: String = h
+            .configured
+            .iter()
+            .map(|p| format!("echo 'port {p}'\n"))
+            .collect();
+        // No configured port: `sshd -T` fails, as on a config that does not parse.
+        let fail = if h.configured.is_empty() {
+            "exit 1\n"
+        } else {
+            ""
+        };
+        write(
+            "sshd",
+            &format!("#!/bin/sh\n{fail}{lines}echo 'addressfamily any'\n"),
+        );
+        let live: String = h
+            .listening
+            .iter()
+            .map(|p| format!("echo 'LISTEN 0 128 [::]:{p} [::]:* users:((\"sshd\",pid=1,fd=3))'\n"))
+            .collect();
+        write(
+            "ss",
+            &format!(
+                "#!/bin/sh\n{}echo 'LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:((\"caddy\",pid=2,fd=3))'\n{live}",
+                if h.ss_fails { "exit 1\n" } else { "" }
+            ),
+        );
+        let socket = h
+            .socket
+            .map_or(String::new(), |p| format!("echo '[::]:{p} (Stream)'\n"));
+        write(
+            "systemctl",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\nis-active) [ \"$3\" = ssh.socket ] && exit {}; exit 3 ;;\n\
+                 show) [ \"$2\" != ssh.socket ] || {{ {socket}:; }} ;;\nesac\n",
+                if h.socket.is_some() && !h.socket_inactive { 0 } else { 3 }
+            ),
+        );
+        for (path, content) in h.metas {
+            let p = dir.join("state/applied").join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+        let script =
+            ufw_rule_rollback("firewall", "allow 8443/tcp", "allow '8443'/'tcp'", ssh_port);
+        let conn = h
+            .connection
+            .map_or("unset SSH_CONNECTION\n".to_string(), |p| {
+                format!("export SSH_CONNECTION='203.0.113.9 50000 10.0.0.9 {p}'\n")
+            });
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &format!("set -euo pipefail\nPATH='{d}':$PATH\nexport ANVIL_STATE_DIR='{d}/state'\n{conn}{script}"),
+            ])
+            .output()
+            .ok()?;
+        assert_eq!(
+            out.status.success(),
+            !h.ufw_fails,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        Some((String::from_utf8_lossy(&out.stdout).into_owned(), calls))
+    }
+
+    #[test]
+    fn a_ufw_rule_is_deleted_only_when_nothing_else_needs_it() {
+        // #51: the rule of an item the config dropped.
+        let mine = (
+            "firewall/items/aa/meta",
+            "class=access\nowns=ufw:allow 8443/tcp\n",
+        );
+        let host = RuleHost {
+            added: "ufw allow 8443/tcp",
+            configured: &[22],
+            listening: &[22],
+            metas: &[mine],
+            ..RuleHost::default()
+        };
+        let Some((out, calls)) = run_rule_rollback("gone", &host, Some("8443")) else {
+            return; // no bash on this machine
+        };
+        assert_eq!(
+            out,
+            "CHANGED: firewall removed firewall rule allow 8443/tcp\n"
+        );
+        assert_eq!(calls, "delete allow 8443/tcp\n");
+        // Not there (also: only a longer rule that contains it): nothing to do.
+        for added in ["", "ufw allow 18443/tcp", "ufw allow 8443/tcp0"] {
+            let h = RuleHost {
+                added,
+                ..host.clone()
+            };
+            let (out, calls) = run_rule_rollback("absent", &h, None).unwrap();
+            assert_eq!(
+                out, "OK: firewall firewall rule allow 8443/tcp is not there\n",
+                "{added}"
+            );
+            assert!(calls.is_empty());
+        }
+
+        // Another module's record owns a rule this one satisfies: its
+        // shared part, or one of its items. Matched as a rule is detected:
+        // `allow 8443` (any protocol) is satisfied by `allow 8443/tcp`.
+        for (other, name) in [
+            (
+                (
+                    "caddy/meta",
+                    "owns=ufw:allow 80/tcp\nowns=ufw:allow 8443/tcp\n",
+                ),
+                "caddy",
+            ),
+            (
+                ("beszel/items/bb/meta", "owns=ufw:allow 8443/tcp\n"),
+                "beszel",
+            ),
+            (
+                ("vector/items/cc/meta", "owns=ufw:allow 8443/tcp\n"),
+                "vector",
+            ),
+            (("caddy/meta", "owns=ufw:allow 8443\n"), "caddy"),
+        ] {
+            // Item records count under a module that committed its items:
+            // by its script's header, or in meta for one without a script.
+            let committed = [
+                mine,
+                other,
+                ("beszel/rollback.sh", "#!/x\n# anvil-items: 1\n"),
+                ("vector/meta", "class=app\nitems=1\n"),
+            ];
+            let h = RuleHost {
+                metas: &committed,
+                ..host.clone()
+            };
+            let (out, calls) = run_rule_rollback("owned", &h, Some("8443")).unwrap();
+            assert_eq!(
+                out,
+                format!("OK: firewall firewall rule allow 8443/tcp kept: {name} still needs it\n")
+            );
+            assert!(calls.is_empty(), "{calls}");
+        }
+        // The module's own records never hold it: within one module a rule
+        // has one item, the one being undone. So a rollback of the whole
+        // module deletes its rules too.
+        let own = [
+            mine,
+            ("firewall/meta", "owns=ufw:allow 8443/tcp\n"),
+            ("firewall/items/cc/meta", "owns=ufw:allow 8443/tcp\n"),
+        ];
+        let (_, calls) = run_rule_rollback(
+            "own",
+            &RuleHost {
+                metas: &own,
+                ..host.clone()
+            },
+            Some("8443"),
+        )
+        .unwrap();
+        assert_eq!(calls, "delete allow 8443/tcp\n");
+        // A record that owns another rule, a narrower one, or only looks
+        // like an owner, does not hold it.
+        let near = (
+            "caddy/meta",
+            "owns=ufw:allow 8443/tcp from 10.0.0.1\nowns=ufw:allow 443/tcp\nowns=ufw:allow 8443/tcpx\nxowns=ufw:allow 8443/tcp\nowns=ufw:\n",
+        );
+        let (_, calls) = run_rule_rollback(
+            "near",
+            &RuleHost {
+                metas: &[mine, near],
+                ..host.clone()
+            },
+            Some("8443"),
+        )
+        .unwrap();
+        assert_eq!(calls, "delete allow 8443/tcp\n");
+
+        // An item staged by a record that never finished claims nothing:
+        // its module's script lacks the header, or its meta the mark.
+        for staged in [
+            &[
+                mine,
+                ("beszel/items/bb/meta", "owns=ufw:allow 8443/tcp\n"),
+                ("beszel/rollback.sh", "#!/x\n"),
+            ][..],
+            &[
+                mine,
+                ("vector/items/cc/meta", "owns=ufw:allow 8443/tcp\n"),
+                ("vector/meta", "class=app\n"),
+            ][..],
+        ] {
+            let h = RuleHost {
+                metas: staged,
+                ..host.clone()
+            };
+            let (_, calls) = run_rule_rollback("staged", &h, Some("8443")).unwrap();
+            assert_eq!(calls, "delete allow 8443/tcp\n");
+        }
+        // ufw cannot list its rules: the rule is not known to be absent,
+        // so the rollback fails and its record stays.
+        let (out, calls) = run_rule_rollback(
+            "ufw-fails",
+            &RuleHost {
+                ufw_fails: true,
+                ..host.clone()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "FAILED: firewall firewall rule allow 8443/tcp: ufw cannot list its rules\n"
+        );
+        assert!(calls.is_empty());
+
+        // sshd uses the rule's port: never deleted. Configured, listening
+        // now (the daemon has not reloaded a changed port yet), its socket
+        // unit, or the port this connection came in on.
+        let kept = "OK: firewall firewall rule allow 8443/tcp kept: sshd may listen on its port\n";
+        for (tag, h, spec) in [
+            (
+                "ssh-conf",
+                RuleHost {
+                    configured: &[22, 8443],
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            (
+                "ssh-live",
+                RuleHost {
+                    listening: &[8443],
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            (
+                "ssh-socket",
+                RuleHost {
+                    socket: Some(8443),
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            (
+                "ssh-conn",
+                RuleHost {
+                    connection: Some(8443),
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            // A range that holds a port, and a spec that cannot be compared.
+            (
+                "ssh-range",
+                RuleHost {
+                    listening: &[8100],
+                    ..host.clone()
+                },
+                "8000:9000",
+            ),
+            ("ssh-name", host.clone(), "ssh"),
+            ("ssh-list", host.clone(), "80,443"),
+            // The listeners cannot be read, or none is SSH's: the way in is
+            // not known, whatever the configuration or the connection says.
+            (
+                "ssh-no-ss",
+                RuleHost {
+                    ss_fails: true,
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            (
+                "ssh-no-ss-conn",
+                RuleHost {
+                    ss_fails: true,
+                    configured: &[],
+                    connection: Some(22),
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            (
+                "ssh-no-listener",
+                RuleHost {
+                    listening: &[],
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            (
+                "ssh-unknown",
+                RuleHost {
+                    configured: &[],
+                    listening: &[],
+                    ..host.clone()
+                },
+                "8443",
+            ),
+            // A socket unit that is not active listens nowhere: it is no
+            // proof of where SSH comes in.
+            (
+                "ssh-socket-inactive",
+                RuleHost {
+                    listening: &[],
+                    socket: Some(22),
+                    socket_inactive: true,
+                    ..host.clone()
+                },
+                "8443",
+            ),
+        ] {
+            let (out, calls) = run_rule_rollback(tag, &h, Some(spec)).unwrap();
+            assert_eq!(out, kept, "{tag}");
+            assert!(calls.is_empty(), "{tag}");
+        }
+        // Another port, a range without any, a port another process listens
+        // on (the stub's caddy on 8443), or a rule that lets nothing in.
+        for (tag, h, spec) in [
+            ("free", host.clone(), Some("8443")),
+            (
+                "free-range",
+                RuleHost {
+                    listening: &[9001],
+                    ..host.clone()
+                },
+                Some("8000:9000"),
+            ),
+            (
+                "free-live",
+                RuleHost {
+                    configured: &[],
+                    ..host.clone()
+                },
+                Some("8443"),
+            ),
+            (
+                "free-socket",
+                RuleHost {
+                    listening: &[],
+                    socket: Some(22),
+                    ..host.clone()
+                },
+                Some("8443"),
+            ),
+            (
+                "free-deny",
+                RuleHost {
+                    configured: &[8443],
+                    ..host.clone()
+                },
+                None,
+            ),
+        ] {
+            let (_, calls) = run_rule_rollback(tag, &h, spec).unwrap();
+            assert_eq!(calls, "delete allow 8443/tcp\n", "{tag}");
+        }
     }
 
     #[test]

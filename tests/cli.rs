@@ -4435,7 +4435,7 @@ answer() { if [ -n "$1" ]; then eval "$1"; exit; fi; }
 ok='anvil-registry: done'
 case "$__reg" in
 list) say list; answer "${FAKE_LIST:-}"; echo "$ok" ;;
-hashes) say hashes; printf '%s\t%s\n' containers HASH users HASH; echo "$ok" ;;
+hashes) say hashes; printf '%s\t%s\n' containers HASH users HASH firewall HASH; echo "$ok" ;;
 show) say show; answer "${FAKE_SHOW:-}"; echo 'script HASH SCRIPT'; echo "$ok" ;;
 run) say run; answer "${FAKE_RUN:-}"; echo 'CHANGED: undone'; echo; echo "$ok" ;;
 forget) say forget; answer "${FAKE_FORGET:-}"; echo "$ok" ;;
@@ -5547,6 +5547,79 @@ fn item_records_are_written_and_cleared_as_the_commands_send_them() {
         "{}",
         shim_log(t)
     );
+}
+
+#[test]
+fn a_firewall_rule_is_only_deleted_by_its_own_rollback() {
+    // #51: rules are detached items. Rolling the module back deletes none,
+    // so their records stay; one rule is undone by name.
+    let cfg = tmpdir().join("items-firewall.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+            [host]
+            address = "10.0.0.9"
+            user = "admin"
+            [sshd]
+            [firewall]
+            [[firewall.allow]]
+            port = "8443"
+            proto = "tcp"
+        "#,
+    )
+    .unwrap();
+    let key = "rule:allow:8443/tcp";
+    let (code, out, _, log) = items_run(
+        "items-fw-module",
+        &cfg,
+        &["rollback", "--only", "firewall"],
+        &[],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    // No forget-items: its rules were not undone, so their records stay
+    // (and with them the module's entry, which the delete step keeps).
+    assert_eq!(log, "hashes\nlist\nrollback firewall\ndelete\n");
+    // Its rule's record is still there, and the config still names the
+    // rule: it is not reported as dropped. One the config dropped is.
+    let list = items_listing(
+        &[("firewall", true)],
+        &[
+            ("firewall", key, true),
+            ("firewall", "rule:allow:9000/tcp", true),
+        ],
+        v_str(),
+    );
+    let (_, out, _, _) = items_run(
+        "items-fw-module-listed",
+        &cfg,
+        &["rollback", "--only", "firewall"],
+        &[("FAKE_LIST", list.as_str())],
+    );
+    assert!(
+        out.contains("still on the host: rule:allow:9000/tcp;") && !out.contains(key),
+        "{out}"
+    );
+    // By name: rendered from the config, and then only that record is
+    // forgotten.
+    let (code, out, _, log) = items_run(
+        "items-fw-rule",
+        &cfg,
+        &["rollback", "--only", "firewall", "--item", key],
+        &[],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(
+        log,
+        format!("rollback firewall\nforget-items {}\n", hex(key))
+    );
+    // --dry-run shows the rule's own rollback.
+    let (_, shown, _, _) = items_run(
+        "items-fw-dry",
+        &cfg,
+        &["rollback", "--only", "firewall", "--item", key, "--dry-run"],
+        &[],
+    );
+    assert!(shown.contains("ufw delete allow '8443'/'tcp'"), "{shown}");
 }
 
 #[test]

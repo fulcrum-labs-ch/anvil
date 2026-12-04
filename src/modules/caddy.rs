@@ -192,6 +192,9 @@ fn changed_or_rollback(paths: &[&str]) -> String {
     s
 }
 
+/// A ufw rule and the comment clause it is added with.
+type UfwRule = (String, &'static str);
+
 pub struct CaddyModule {
     cfg: CaddySection,
     /// `[firewall] allow` rules as ufw needles: never deleted as caddy's.
@@ -474,30 +477,8 @@ impl CaddyModule {
     /// Tailnet: no ACME site is allowed there, so HTTP stays shut.
     /// Switching `listen` deletes the other mode's rules.
     fn ufw_commands(&self) -> Vec<ManagedCommand> {
+        let (add, stale) = self.ufw_rules();
         let c = &self.cfg;
-        let public = [
-            (c.http_port, "tcp"),
-            (c.https_port, "tcp"),
-            (c.https_port, "udp"),
-        ]
-        .map(|(port, proto)| (format!("allow {port}/{proto}"), ""));
-        // The comment keeps tailscale's rollback (which re-opens every bare
-        // `… proto tcp` tailscale0 rule as world-open SSH) off these ports,
-        // and marks the rule as caddy's for the delete below.
-        let tailnet = ["tcp", "udp"].map(|proto| {
-            (
-                format!(
-                    "allow in on tailscale0 to any port {} proto {proto}",
-                    c.https_port
-                ),
-                " comment 'anvil caddy'",
-            )
-        });
-        let (add, stale): (&[_], &[_]) = if c.listen == "tailnet" {
-            (&tailnet, &public)
-        } else {
-            (&public, &tailnet)
-        };
         let adds = add.iter().map(|(rule, comment)| {
             ManagedCommand::new(
                 format!("firewall {rule} (caddy)"),
@@ -529,6 +510,35 @@ impl CaddyModule {
                 )
             });
         adds.chain(deletes).collect()
+    }
+
+    /// The ufw rules for the configured `listen` (rule, its comment clause),
+    /// then the other mode's, which are stale.
+    fn ufw_rules(&self) -> (Vec<UfwRule>, Vec<UfwRule>) {
+        let c = &self.cfg;
+        let public = [
+            (c.http_port, "tcp"),
+            (c.https_port, "tcp"),
+            (c.https_port, "udp"),
+        ]
+        .map(|(port, proto)| (format!("allow {port}/{proto}"), ""));
+        // The comment keeps tailscale's rollback (which re-opens every bare
+        // `… proto tcp` tailscale0 rule as world-open SSH) off these ports,
+        // and marks the rule as caddy's for the delete below.
+        let tailnet = ["tcp", "udp"].map(|proto| {
+            (
+                format!(
+                    "allow in on tailscale0 to any port {} proto {proto}",
+                    c.https_port
+                ),
+                " comment 'anvil caddy'",
+            )
+        });
+        if c.listen == "tailnet" {
+            (tailnet.to_vec(), public.to_vec())
+        } else {
+            (public.to_vec(), tailnet.to_vec())
+        }
     }
 
     /// Restart tailscaled when its drop-in changed (or always in rollback,
@@ -625,6 +635,11 @@ impl Module for CaddyModule {
         }
         for c in self.ufw_commands() {
             decl = decl.command(c);
+        }
+        // Its ports are caddy's in the host's record too (#51): a dropped
+        // `[[firewall.allow]]` for the same port is then not deleted.
+        for (rule, _) in self.ufw_rules().0 {
+            decl = decl.owns(format!("ufw:{rule}"));
         }
         decl = decl.command(if self.uses_dns() {
             Self::dns_build_command()
@@ -896,6 +911,25 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             format!("basic_auth {{\n\tops {HASH}\n}}\n")
+        );
+    }
+
+    #[test]
+    fn its_ufw_rules_are_claimed_in_the_record() {
+        // #51: a dropped `[[firewall.allow]]` for a port caddy serves must
+        // not take caddy's rule with it.
+        let d = module(|_| {}).declaration();
+        assert_eq!(
+            d.owns,
+            ["ufw:allow 80/tcp", "ufw:allow 443/tcp", "ufw:allow 443/udp"]
+        );
+        let t = module(tailnet).declaration();
+        assert_eq!(
+            t.owns,
+            [
+                "ufw:allow in on tailscale0 to any port 443 proto tcp",
+                "ufw:allow in on tailscale0 to any port 443 proto udp"
+            ]
         );
     }
 

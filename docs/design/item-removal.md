@@ -459,6 +459,48 @@ Step 3 as built, headscale:
   module (which did not touch keys before) the daemon then still serves
   the managed config, and a key that cannot be expired stops the rollback
   before anything is removed.
+Step 3 as built, beszel:
+
+- One item per ufw rule the module adds, keyed `hub:<port>/<source>`
+  (`hub:45876/10.0.0.5`, `hub:45876/tailscale0`), not `hub:<address>`, the
+  source as ufw stores it (two spellings of one network are one item): port
+  and source together are the rule, so moving the port leaves the old rule
+  as a dropped item instead of an open port nobody records.
+- Each item claims its rule (`ufw:<rule>`), for the disjointness gate and
+  for the check against other modules that need the same rule (below).
+- In a rollback of the whole module the rules are now deleted before the
+  services stop, not after.
+
+Step 3 as built, firewall:
+
+- `rule:<action>:<port>[/<proto>][@<source>]` per `allow`/`deny` rule, the
+  source as ufw stores it. The item holds only the rule's rollback: its
+  command stays in the shared part, in the order that keeps SSH open.
+- The items are **detached** (`Declaration::detached_item`): their rollback
+  is not part of the module's. `rollback --only firewall` with the section
+  in the config deletes no rule, as before, and keeps the rule records. A
+  rule is deleted by `rollback --only firewall --item <key>`, or with the
+  module once the whole section left the config.
+- Who else needs a rule is asked on the host. Every part's `owns` claims
+  are written to its `meta` (`owns=ufw:<rule>`); a rule's rollback reads the
+  registry and keeps the rule while a record of **another** module owns a
+  rule it satisfies: a module still applied (caddy claims its ports), or an
+  item (a beszel `hub:` rule with the same source and port). The match is
+  the one the modules detect a rule by, so an `allow 443` still holds an
+  `allow 443/tcp`. The module's own records do not count: within one module
+  a rule belongs to one item, the one being undone, so a rollback of the
+  whole beszel module deletes its rules. beszel's `hub:` items use the same
+  rollback.
+- An allow whose port sshd uses is never deleted, whatever the records
+  say: the ports sshd or its socket unit listens on now (a changed port is
+  not live until sshd reloads), those in its configuration, and the one
+  the rollback's own connection came in on. The rule is also kept when the
+  listeners cannot be read or none of them is SSH's: a configuration or a
+  connection alone does not say what else listens. A port list or service
+  name cannot be compared and is kept.
+- The control plane does not check owners itself (the design had it
+  there): the host's registry is the only place that knows every record,
+  including those of modules this config no longer has.
 
 ## Decisions
 
