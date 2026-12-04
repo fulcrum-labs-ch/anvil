@@ -54,7 +54,10 @@ GROUP BY "_SYSTEMD_UNIT", m ORDER BY n DESC LIMIT 10;
 
 Containers that log through the journald driver all carry
 `_SYSTEMD_UNIT = docker.service`, so they share one budget. Lines without a
-unit (kernel, firewall log) and `extra_log_files` are not limited.
+unit (kernel, firewall log) and `extra_log_files` are not limited. The limit
+counts lines as Vector reads them, not by their own time: a backlog (first
+start with a retained journal, or after Vector was down) is cut to the same
+rate.
 
 ## Memory limit and crash loops
 
