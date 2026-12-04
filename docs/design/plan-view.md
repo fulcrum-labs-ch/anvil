@@ -183,6 +183,22 @@ Step 1 as built:
 - Reasons are always shown; `check --verbose` is kept as a no-op so scripts
   that pass it keep working.
 
+Step 2 as built:
+
+- The plan and the question go to stderr, so `--output json` at a terminal
+  still prints one document on stdout (`[]` after a no).
+- The question names what a yes removes: `Apply this plan to 1 host? It
+  removes itsaplan from 10.0.0.9; their data is kept. [y/N]`. Under `--only`
+  nothing is removed, so it names nothing.
+- `--yes` without `--remove-apps`, with an app waiting for removal: nothing
+  is removed and the run exits 1, as without a terminal.
+- `--no-check` at a terminal: every row is `apply`, `not probed
+  (--no-check)`; the question is always asked.
+- A module planned `ok` that drifts by the time `apply` reaches it is
+  converged and reported with `drifted after the plan`; one planned to
+  change that is aligned by then is reported `ok`, as before.
+- Left modules and items keep their block above the rows, as in `check`.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.

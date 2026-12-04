@@ -422,7 +422,11 @@ impl Module for ForgejoRunnerModule {
             }
             .declaration(self.install());
         }
-        let mut decl = Declaration::new("forgejo_runner").secret(&self.cfg.token);
+        // No items of its own, but the ephemeral mode has (#51): a switch
+        // to this mode must be able to take over an entry that holds slots.
+        let mut decl = Declaration::new("forgejo_runner")
+            .itemized()
+            .secret(&self.cfg.token);
         if self.cfg.token.is_empty() {
             decl = decl.command(Self::token_missing());
         }
