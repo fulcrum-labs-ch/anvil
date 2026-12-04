@@ -1,7 +1,7 @@
 # A plan before apply acts (#52)
 
-Status: **accepted by the owner on 2026-12-03. Step 1 (the plan in `check`)
-is implemented.** Follows
+Status: **accepted by the owner on 2026-12-03 and implemented** (both
+steps; see "as built" in the implementation plan). Follows
 [`section-removal.md`](section-removal.md) (#39) and
 [`item-removal.md`](item-removal.md) (#51).
 

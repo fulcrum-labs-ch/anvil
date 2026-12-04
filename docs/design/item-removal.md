@@ -1,7 +1,9 @@
 # Removing an item inside a section (#51)
 
-Status: **accepted by the owner on 2026-12-03. Step 1 (engine and
-registry) is implemented.** Builds on
+Status: **accepted by the owner on 2026-12-03 and implemented** (steps 1
+to 3; what was built, and where it differs from this design, is under
+"as built" in the implementation plan). Not yet run against a real host.
+Builds on
 [`section-removal.md`](section-removal.md) (#39, steps 1 to 3 implemented)
 and keeps its rules: apps follow the config after confirmation, access is
 never removed by `apply`, data is kept.
