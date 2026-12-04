@@ -935,7 +935,7 @@ in the default `mode = "persistent"`):
 | `app_id` / `installation_id` | required — the GitHub App and its org installation |
 | `app_key` | required — the App's PEM private key, use `"${GITHUB_APP_KEY}"` |
 | `runner_group_id` | required — org runner group the runners join |
-| `capacity` | `1` — sandboxes waiting or running at once, per runner (1–32) |
+| `capacity` | `1` — sandboxes waiting or running at once, per runner (1–32). Lowering it, or deleting a runner, takes the surplus slots off the host on the next `apply`, after it asked (`--remove-apps` in CI) |
 | `sandbox_cpus` / `sandbox_memory` / `sandbox_pids` | `"2"` / `"4g"` / `2048` — per sandbox |
 | `sandbox_disk` | `"40G"` — per slot, for the sandbox's Docker data and `_work`; never resized |
 | `sandbox_packages` | `[]` — apt packages baked into the sandbox image, e.g. `["build-essential"]` |
