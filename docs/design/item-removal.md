@@ -439,6 +439,11 @@ Step 3 as built, users:
   listed account has the same file, or the account has no passwd entry
   while a key file anvil wrote is still there without an owner.
 
+- A key file anvil wrote counts as left over when no account owns it, and
+  also when its owner's own `authorized_keys` is another file: a deleted
+  account's uid that went to a new account. Two key items whose files are
+  one inode (hard links) are refused like a shared home.
+
 Step 3 as built, headscale:
 
 - `authkey:<name>` per pre-auth key. Its rollback expires the key in
