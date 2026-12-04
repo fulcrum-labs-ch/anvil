@@ -903,9 +903,18 @@ fn expire_key(name: &str) -> String {
 /^(\[\]|null)$/ { whole = 1 }
 /^\[$/ { opened = 1 }
 /^\]$/ { if (opened && !inobj) whole = 1; else bad = 1 }
-# Only the lines of that layout: the brackets, the braces of an object alone
-# on a line, and inside an object its fields and what nests in them.
-!/^(\[|\]|\[\]|null|\t\{|\t\},?|\t\t("|\}|\]|\t).*|)$/ { bad = 1 }
+# Only the lines of that layout, each matched whole: the brackets, the braces
+# of an object alone on a line, and inside an object one field or one array
+# element a line. A string value ends at its closing quote, so nothing can
+# follow it on the line.
+{ ok = 0 }
+/^(\[|\]|\[\]|null|\t\{|\t\},?|)$/ { ok = 1 }
+/^\t\t+"[A-Za-z0-9_]+": ("([^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*|true|false|null|\{\}|\[\]),?$/ { ok = 1 }
+/^\t\t+"[A-Za-z0-9_]+": [[{]$/ { ok = 1 }
+/^\t\t+[]}],?$/ { ok = 1 }
+/^\t\t\t+("([^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*|true|false|null),?$/ { ok = 1 }
+/^\t\t\t+[[{]$/ { ok = 1 }
+!ok { bad = 1 }
 /^\t\t/ { if (!inobj) bad = 1 }
 /^\t\{$/ { if (inobj || !opened || whole) bad = 1; inobj = 1; objs++; id = ""; key = ""; have = 0 }
 /^\t\t"id": "?[0-9]+"?,?$/ { id = $0; gsub(/[^0-9]/, "", id) }
@@ -925,7 +934,11 @@ END {
 }'"#;
     format!(
         "\n# rollback (before files): headscale pre-auth key {name}\n\
-         __k=$(cat {marker} 2>/dev/null || true)\n\
+         __k=''\n\
+         if [ -e {marker} ] && ! __k=$(cat {marker} 2>/dev/null); then\n\
+         \x20 printf '{MARK_FAILED} headscale pre-auth key %s: its key file cannot be read, so the key was not expired\\n' {n}\n\
+         \x20 exit 1\n\
+         fi\n\
          if [ -z \"$__k\" ]; then\n\
          \x20 rm -f {marker} {marker}.tmp {spec}\n\
          \x20 printf 'OK: headscale pre-auth key %s: no key file, nothing to expire\\n' {n}\n\
@@ -1705,6 +1718,11 @@ mod tests {
                 "new-mixed-inside",
                 "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\",\n\t\t{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n\t}\n]".to_string(),
             ),
+            // A field line that carries the boundary to the next object.
+            (
+                "new-boundary",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"}, {\"id\": 2, \"key\": \"hskey-auth-abc123-***\"\n\t}\n]".to_string(),
+            ),
             ("new-nested-open", "[\n\t{\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"k\"\n\t}\n]".to_string()),
             ("new-after-close", format!("{list}\n\t{{\n\t\t\"id\": 5,\n\t\t\"key\": \"k\"\n\t}}")),
             ("new-trailer", format!("{list}\nwarning: something")),
@@ -1811,6 +1829,24 @@ mod tests {
             out.starts_with("FAILED: headscale pre-auth key ci: headscale is not installed"),
             "{out}"
         );
+        // A key file that is there but cannot be read is no missing key.
+        {
+            let dir = std::env::temp_dir().join(format!("anvil-hs-unread-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("preauth-ci.key")).unwrap();
+            let script = expire_key("ci").replace("/var/lib/headscale", &dir.to_string_lossy());
+            let out = std::process::Command::new("bash")
+                .args(["-c", &format!("set -euo pipefail\n{script}")])
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "FAILED: headscale pre-auth key ci: its key file cannot be read, so the key was not expired\n"
+            );
+            assert!(dir.join("preauth-ci.key").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         // No key file: nothing to expire, and headscale is not asked.
         let (ok, out, calls, _) = run_expire("nokey", Some("exit 1"), None).unwrap();
         assert!(ok && calls.is_empty(), "{out}\n{calls}");
