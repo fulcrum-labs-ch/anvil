@@ -4068,6 +4068,7 @@ memory_max = "2G"                          # container memory limit
 
 [vector]
 greptimedb_host = "127.0.0.1"
+log_rate_limit = 0                         # lines shipped per systemd unit per minute; 0 = no limit (the journal keeps every line)
 cgroups_include = ["system.slice/docker-*.scope", "ci.slice/**", "apps.slice/**", "user.slice/user-*.slice", "system.slice/*.service"]  # CPU/memory per container, CI, apps, user, service; [] = all
 
 # [tls] above already binds 80/443; with it gone, drop the ports and ca.

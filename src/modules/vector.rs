@@ -145,7 +145,12 @@ impl VectorModule {
         let c = &self.cfg;
         let has_extra = !c.extra_log_files.is_empty();
 
-        let mut log_inputs = vec!["journald_quiet"];
+        let throttled = c.log_rate_limit > 0;
+        let mut log_inputs = vec![if throttled {
+            "logs_throttle"
+        } else {
+            "journald_quiet"
+        }];
         if has_extra {
             log_inputs.push("extra_files");
         }
@@ -178,6 +183,19 @@ impl VectorModule {
              (match(msg, r'^Interface \".+\" not found\\.$') || contains(msg, \"GetLLDPNeighbors()\")))\n\
              '''\n\n",
         );
+
+        // A unit that floods the journal must not flood GreptimeDB. Lines
+        // without a unit (kernel) pass: a missing key would put them all in
+        // one bucket and make Vector warn on each.
+        if throttled {
+            s.push_str("[transforms.logs_throttle]\n");
+            s.push_str("type = \"throttle\"\n");
+            s.push_str("inputs = [\"journald_quiet\"]\n");
+            s.push_str(&format!("threshold = {}\n", c.log_rate_limit));
+            s.push_str("window_secs = 60\n");
+            s.push_str("key_field = \"{{ _SYSTEMD_UNIT }}\"\n");
+            s.push_str("exclude = '!exists(.\"_SYSTEMD_UNIT\")'\n\n");
+        }
 
         // The line's own time (journald: when it was logged; files:
         // when read) as GreptimeDB's time index, not the arrival time, so a
@@ -397,6 +415,7 @@ mod tests {
             extra_log_files: Vec::new(),
             scrape_interval_secs: 15,
             cgroups_include: vec!["system.slice/docker-*.scope".into(), "ci.slice/**".into()],
+            log_rate_limit: 0,
             order_override: Default::default(),
         };
         mutate(&mut cfg);
@@ -540,6 +559,35 @@ mod tests {
             "[sinks.greptimedb_logs.extra_params]\n\
              custom_time_index = \"greptime_timestamp;epoch;ns\"\n"
         ));
+    }
+
+    #[test]
+    fn log_rate_limit_throttles_per_unit_between_filter_and_remap() {
+        let conf = module(|c| c.log_rate_limit = 600).config_content();
+        assert_eq!(conf.matches("[transforms.").count(), 3, "{conf}");
+        let at = |h: &str| conf.find(h).unwrap_or_else(|| panic!("{h}:\n{conf}"));
+        let (quiet, throttle, time) = (
+            at("[transforms.journald_quiet]"),
+            at("[transforms.logs_throttle]"),
+            at("[transforms.logs_time]"),
+        );
+        assert!(quiet < throttle && throttle < time, "{conf}");
+        assert!(conf[throttle..time].contains(
+            "type = \"throttle\"\ninputs = [\"journald_quiet\"]\nthreshold = 600\n\
+             window_secs = 60\nkey_field = \"{{ _SYSTEMD_UNIT }}\"\n\
+             exclude = '!exists(.\"_SYSTEMD_UNIT\")'\n"
+        ));
+        // The remap reads the throttled stream, not the filter directly.
+        assert!(conf[time..].contains("inputs = [\"logs_throttle\"]\n"));
+        assert!(toml::from_str::<toml::Value>(&conf).is_ok(), "{conf}");
+        // Listed files have no unit: they join after the throttle.
+        let files = module(|c| {
+            c.log_rate_limit = 1;
+            c.extra_log_files = vec!["/var/log/app.log".into()];
+        })
+        .config_content();
+        assert!(files.contains("threshold = 1\n"));
+        assert!(files.contains("inputs = [\"logs_throttle\", \"extra_files\"]"));
     }
 
     #[test]

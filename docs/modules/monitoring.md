@@ -38,6 +38,23 @@ others with `docker compose up -d --force-recreate`. `docker logs` keeps
 working. The journal's size is then the cap: journald's `SystemMaxUse`
 (default 10 % of the filesystem, at most 4G).
 
+## Log floods
+
+`[vector] log_rate_limit = <n>` ships at most `n` journal lines per systemd
+unit per minute and drops the rest before GreptimeDB; the journal on the
+host keeps every line. `0` (the default) is no limit. Pick a value above your
+busiest unit's normal rate:
+
+```sql
+SELECT "_SYSTEMD_UNIT", date_trunc('minute', greptime_timestamp) AS m, count(*) AS n
+FROM vector_logs WHERE greptime_timestamp > now() - INTERVAL '1 day'
+GROUP BY "_SYSTEMD_UNIT", m ORDER BY n DESC LIMIT 10;
+```
+
+Containers that log through the journald driver all carry
+`_SYSTEMD_UNIT = docker.service`, so they share one budget. Lines without a
+unit (kernel, firewall log) and `extra_log_files` are not limited.
+
 ## Open the dashboards
 
 GreptimeDB listens on 127.0.0.1 only. Tunnel to it, or put it behind a

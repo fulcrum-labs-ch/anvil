@@ -91,6 +91,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[vector] log_rate_limit` (#83): at most this many journal lines per
+  systemd unit per minute are shipped to GreptimeDB (a Vector `throttle`
+  transform); the local journal keeps every line. `0`, the default, is no
+  limit.
 - `[sudo]` module (#13, CIS 5.3): `Defaults use_pty`, `logfile=`
   (`/var/log/sudo.log`, with a logrotate rule) and `timestamp_timeout=` (15
   minutes) in `/etc/sudoers.d/99-anvil-defaults`. The drop-in is checked with

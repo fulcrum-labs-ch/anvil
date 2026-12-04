@@ -1157,6 +1157,10 @@ pub struct VectorSection {
     /// user slices. `[]`: every cgroup.
     #[serde(default = "VectorSection::d_cgroups_include")]
     pub cgroups_include: Vec<String>,
+    /// Journal lines shipped per systemd unit per minute; the rest are
+    /// dropped before GreptimeDB (the journal keeps them). `0`: no limit.
+    #[serde(default)]
+    pub log_rate_limit: u32,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -2150,6 +2154,7 @@ jwt_secret = "j"
         let v: VectorSection = empty();
         assert_eq!(v.greptimedb_host, "127.0.0.1");
         assert_eq!(v.db_name, "public");
+        assert_eq!(v.log_rate_limit, 0, "off until a default is measured");
     }
 
     // The default *values* below are the hardening contract shipped to every
