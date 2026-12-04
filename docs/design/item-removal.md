@@ -403,9 +403,13 @@ Step 3 as built, users:
   the check those keys): that item's stored rollback is still there to
   run. An account that does not exist yet counts with the home `useradd`
   will give it.
-- A home can also change between applies. So a key item's rollback first
-  checks, on the host, that no other account has the same `authorized_keys`
-  now, and refuses before it touches anything if one does.
+- A home can also change between applies, and an account can be deleted.
+  So a key item's rollback first checks, on the host, that the file it
+  would restore or delete is this account's, and refuses before it touches
+  anything otherwise: the file belongs to another owner (anvil writes it
+  owned by its account, which needs no complete account list), another
+  listed account has the same file, or the account has no passwd entry
+  while a key file anvil wrote is still there without an owner.
 
 ## Decisions
 

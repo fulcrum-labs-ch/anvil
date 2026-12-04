@@ -151,20 +151,52 @@ impl Module for UsersModule {
     }
 }
 
-/// Runs before the key item of `name` is undone: refuses when another
-/// account on the host now has the same `authorized_keys` file. The file's
-/// path is resolved from the account's home when the rollback runs, so a
-/// home changed since the last apply could point it at another account's
-/// keys, which this rollback would then restore over or delete. Nothing is
-/// touched in that case.
+/// Runs before the key item of `name` is undone, and refuses, touching
+/// nothing, unless the file it would restore or delete is provably this
+/// account's. The file's path is resolved from the account's home when the
+/// rollback runs, so a home changed, or an account deleted, since the last
+/// apply could point it at another account's keys or at nothing:
+/// - the account has no passwd entry, and a key file anvil wrote is still
+///   there with no account owning it: that may be this account's, and
+///   "nothing to roll back" would clear the record over it. With no such
+///   file there is nothing of a deleted account to undo (also the case of
+///   an account that was never created);
+/// - the file is there and belongs to someone else: anvil writes it owned
+///   by the account, so another owner means another account's file;
+/// - another account that can be listed has the same file. The list may be
+///   incomplete (a directory service that does not enumerate), which is why
+///   the owner is checked first and on its own.
 fn keys_are_its_own(name: &str) -> String {
     let n = shell_escape(name);
     format!(
         "\n# rollback (before files): the authorized_keys of {name} must be its own\n\
          __h=$(getent passwd {n} | cut -d: -f6) || true\n\
-         if [ -n \"$__h\" ]; then\n\
+         if [ -z \"$__h\" ]; then\n\
+         \x20 # Every authorized_keys anvil created or changed, from its own records.\n\
+         \x20 __orphan=''\n\
+         \x20 while IFS= read -r __c; do\n\
+         \x20\x20 case \"$__c\" in */.ssh/authorized_keys) ;; *) continue ;; esac\n\
+         \x20\x20 [ -e \"$__c\" ] || continue\n\
+         \x20\x20 if [ \"$(stat -c %U -- \"$__c\" 2>/dev/null)\" = UNKNOWN ]; then __orphan=$__c; break; fi\n\
+         \x20 done <<__ANVIL_WRITTEN__\n\
+         $({{ cat \"$__created_list\" 2>/dev/null; awk -F '\\t' 'NF >= 2 {{ print $2 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null; }} || true)\n\
+         __ANVIL_WRITTEN__\n\
+         \x20 if [ -n \"$__orphan\" ]; then\n\
+         \x20\x20 printf 'FAILED: users: %s has no passwd entry, and a key file anvil wrote for a deleted account is still there (%s); nothing was removed. Delete that file, or recreate the account with its home, then run this again\\n' {n} \"$__orphan\"\n\
+         \x20\x20 exit 1\n\
+         \x20 fi\n\
+         \x20 printf 'OK: users: %s has no passwd entry and no key file of a deleted account is left\\n' {n}\n\
+         else\n\
          \x20 if ! __p=$(readlink -m -- \"$__h/.ssh/authorized_keys\") || [ -z \"$__p\" ]; then\n\
          \x20\x20 printf 'FAILED: users: cannot resolve the authorized_keys of %s; nothing was removed\\n' {n}\n\
+         \x20\x20 exit 1\n\
+         \x20 fi\n\
+         \x20 if [ -e \"$__p\" ] && [ \"$(stat -c %U -- \"$__p\" 2>/dev/null)\" != {n} ]; then\n\
+         \x20\x20 printf 'FAILED: users: the authorized_keys of %s (%s) belongs to another account by now; nothing was removed. Give each account its own home, then run this again\\n' {n} \"$__p\"\n\
+         \x20\x20 exit 1\n\
+         \x20 fi\n\
+         \x20 if ! __all=$(getent passwd); then\n\
+         \x20\x20 printf 'FAILED: users: cannot list the accounts of this host to check the authorized_keys of %s; nothing was removed\\n' {n}\n\
          \x20\x20 exit 1\n\
          \x20 fi\n\
          \x20 while IFS=: read -r __o _ _ _ _ __oh _; do\n\
@@ -174,7 +206,9 @@ fn keys_are_its_own(name: &str) -> String {
          \x20\x20\x20 printf 'FAILED: users: %s now shares its authorized_keys (%s) with %s; nothing was removed. Give each account its own home, then run this again\\n' {n} \"$__p\" \"$__o\"\n\
          \x20\x20\x20 exit 1\n\
          \x20\x20 fi\n\
-         \x20 done < <(getent passwd)\n\
+         \x20 done <<__ANVIL_PASSWD__\n\
+         $__all\n\
+         __ANVIL_PASSWD__\n\
          fi\n"
     )
 }
@@ -191,7 +225,7 @@ fn keys_are_its_own(name: &str) -> String {
 /// yet is taken at the home `useradd -m` will give it.
 fn distinct_key_files(accounts: &[&str]) -> String {
     format!(
-        "__seen=''\n\
+        "__seen=()\n\
          __configured={padded}\n\
          # __claim <account> <what it is called in the message>\n\
          __claim() {{\n\
@@ -205,12 +239,15 @@ fn distinct_key_files(accounts: &[&str]) -> String {
          \x20\x20 echo \"anvil: users: cannot resolve the authorized_keys of $2\" >&2\n\
          \x20\x20 exit 1\n\
          \x20 fi\n\
-         \x20 # One path a line, compared whole.\n\
-         \x20 if printf '%s' \"$__seen\" | grep -qxF -- \"$p\"; then\n\
-         \x20\x20 echo \"anvil: users: $2 would share its authorized_keys ($p) with another account's keys; give each account its own home, or first undo the recorded one (anvil rollback --only users --item keys:<name>)\" >&2\n\
-         \x20\x20 exit 1\n\
-         \x20 fi\n\
-         \x20 __seen=\"$__seen$p\n\"\n\
+         \x20 # Each path whole: one may hold any character, a newline too.\n\
+         \x20 local s\n\
+         \x20 for s in \"${{__seen[@]+\"${{__seen[@]}}\"}}\"; do\n\
+         \x20\x20 if [ \"$s\" = \"$p\" ]; then\n\
+         \x20\x20\x20 echo \"anvil: users: $2 would share its authorized_keys ($p) with another account's keys; give each account its own home, or first undo the recorded one (anvil rollback --only users --item keys:<name>)\" >&2\n\
+         \x20\x20\x20 exit 1\n\
+         \x20\x20 fi\n\
+         \x20 done\n\
+         \x20 __seen+=(\"$p\")\n\
          }}\n\
          for __a in {accounts}; do __claim \"$__a\" \"$__a\"; done\n\
          while IFS= read -r __k; do\n\
@@ -516,6 +553,39 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // A resolved path may hold a newline (a symlink into such a
+        // directory): it is still one path, not two lines.
+        let nl = dir.join("nl");
+        let keys = nl.join("keys");
+        let odd_dir = format!(
+            "{}/team\n{}",
+            nl.display(),
+            keys.display().to_string().trim_start_matches('/')
+        );
+        std::fs::create_dir_all(&odd_dir).unwrap();
+        std::fs::create_dir_all(&keys).unwrap();
+        let link = nl.join("alice-home");
+        std::os::unix::fs::symlink(&odd_dir, &link).unwrap();
+        let (l, k) = (
+            link.to_string_lossy().into_owned(),
+            keys.to_string_lossy().into_owned(),
+        );
+        let out = run(
+            &check,
+            &[
+                ("alice", l.as_str()),
+                ("bo'b", k.as_str()),
+                ("carol", "/srv/c"),
+            ],
+            "''",
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         // A path that cannot be resolved is no distinct path: refused.
         {
             use std::os::unix::fs::PermissionsExt;
@@ -622,9 +692,122 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             "FAILED: users: al'ice now shares its authorized_keys (/home/team/.ssh/authorized_keys) with bob; nothing was removed. Give each account its own home, then run this again\n"
         );
-        // The account is gone: there is no file of its to mistake.
+        // The account is gone (or never was), and anvil's records name no
+        // key file without an owner: nothing of it to undo.
         let out = run(&[("bob", "/home/bob")], false).unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "reached\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "OK: users: al'ice has no passwd entry and no key file of a deleted account is left\nreached\n"
+        );
+        // A key file anvil wrote is still there with no account owning it:
+        // "nothing to roll back" must not clear the record over it. From
+        // the created list, or from a run's manifest.
+        let state = dir.join("state");
+        let orphan = dir.join("gone/.ssh/authorized_keys");
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(state.join("runs")).unwrap();
+        std::fs::write(&orphan, "k\n").unwrap();
+        let o = orphan.to_string_lossy().into_owned();
+        let with_state = |created: &str, manifest: &str, owner: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(state.join("created"), created).unwrap();
+            std::fs::write(state.join("runs/users.1"), manifest).unwrap();
+            let p = dir.join("stat");
+            std::fs::write(&p, format!("#!/bin/sh\necho {owner}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!(
+                        "set -euo pipefail\n__created_list='{}/created'\n{}\necho reached",
+                        state.display(),
+                        keys_are_its_own("al'ice")
+                    ),
+                ])
+                .env("PATH", path)
+                .env("ANVIL_STATE_DIR", &state)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(dir.join("stat"));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let refused = format!(
+            "FAILED: users: al'ice has no passwd entry, and a key file anvil wrote for a deleted account is still there ({o}); nothing was removed."
+        );
+        for (created, manifest) in [
+            (format!("/etc/x\n{o}\n"), String::new()),
+            (
+                String::new(),
+                format!("Modified\t/etc/x\t1\nModified\t{o}\t2\n"),
+            ),
+        ] {
+            let out = with_state(&created, &manifest, "UNKNOWN");
+            assert!(out.starts_with(&refused), "{out}");
+            // The same file with an owner is some account's: not this one's to mind.
+            assert!(with_state(&created, &manifest, "bob").ends_with("reached\n"));
+        }
+        // Not a key file, or one that is gone: nothing left.
+        let other = format!(
+            "{}/gone/.ssh/config\n{o}.missing/.ssh/authorized_keys\n",
+            dir.display()
+        );
+        assert!(with_state(&other, "", "UNKNOWN").ends_with("reached\n"));
+        let _ = std::fs::remove_dir_all(&state);
+        // The file is there and belongs to someone else: anvil writes it
+        // owned by the account, so it is another account's by now. This
+        // does not depend on the account list being complete.
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/authorized_keys"), "k\n").unwrap();
+        let h = home.to_string_lossy().into_owned();
+        let out = run(&[("al'ice", h.as_str())], false).unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).starts_with(&format!(
+                "FAILED: users: the authorized_keys of al'ice ({h}/.ssh/authorized_keys) belongs to another account by now"
+            )),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        // The accounts cannot be listed: unshared is not proven.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("getent");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\n[ -n \"${2:-}\" ] || exit 2\necho \"$2:x:1:1::/home/alice:/bin/sh\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!(
+                        "set -euo pipefail\n{}\necho reached",
+                        keys_are_its_own("al'ice")
+                    ),
+                ])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stdout)
+                    .starts_with("FAILED: users: cannot list the accounts of this host"),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
         // Its path cannot be resolved: nothing is removed.
         let out = run(&[("al'ice", "/home/alice")], true).unwrap();
         assert!(!out.status.success());
