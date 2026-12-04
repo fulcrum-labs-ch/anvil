@@ -20,6 +20,8 @@ use super::runner_common::{self, cgroup_caps, Download};
 use super::{apt_install, dpkg_installed, Module, APT_LOCK_TIMEOUT};
 
 pub const PROFILE_PATH: &str = "/etc/profile.d/anvil-coding-agents.sh";
+/// Ages out the agent's `~/.cache/tmp` (systemd-tmpfiles-clean.timer, daily).
+pub const TMPFILES_PATH: &str = "/etc/tmpfiles.d/anvil-coding-agents.conf";
 
 /// Node 24 from NodeSource (D6): context-mode v2 needs >= 24.15; the distro
 /// ships 20/22. Hardcoded: one major line, no config field.
@@ -588,6 +590,21 @@ impl CodingAgentsModule {
         )
     }
 
+    /// Prints the tmpfiles.d file: the home is only known on the host. `e`
+    /// never creates the directory; a file goes once its atime, mtime and
+    /// ctime are all 7 days old, so a running session keeps what it uses.
+    fn tmpfiles(&self) -> String {
+        format!(
+            "__th=$(getent passwd {u} | cut -d: -f6 || true)\n\
+             printf '%s\\n' {head} \"e \\\"$__th/.cache/tmp\\\" - - - 7d\"",
+            u = self.user(),
+            head = shell_escape(&format!(
+                "# Managed by anvil — {}'s temp files, removed 7 days after their last use",
+                self.cfg.user
+            )),
+        )
+    }
+
     /// `profile.d` runs for login shells (ssh, Orca terminals): a home
     /// `TMPDIR` when /tmp is noexec, `DOCKER_HOST` for the rootless engine.
     fn profile(&self) -> String {
@@ -1088,6 +1105,13 @@ impl Module for CodingAgentsModule {
                 "root:root",
             ));
         }
+        // Always: the installers above use ~/.cache/tmp with or without tmp_noexec.
+        decl = decl.file(ManagedFile::computed(
+            TMPFILES_PATH,
+            self.tmpfiles(),
+            "0644",
+            "root:root",
+        ));
         if let Some(f) = self.caps() {
             // daemon-reload applies changed limits to the live slice.
             decl = decl.file(f);
@@ -1300,6 +1324,52 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         assert!(module("")
             .profile()
             .contains("if [ \"$(id -un)\" = 'agent' ]"));
+    }
+
+    #[test]
+    fn temp_dir_is_aged_by_one_tmpfiles_rule_for_the_agents_home() {
+        for m in [module(""), module(WIDE).tmp_noexec(true)] {
+            let d = m.declaration();
+            let n = d.files.iter().filter(|f| f.path == TMPFILES_PATH).count();
+            assert_eq!(n, 1);
+            // An engine file: rollback removes it.
+            assert!(d.render_rollback().contains(TMPFILES_PATH));
+        }
+        // The generator, with `getent passwd` stubbed.
+        let dir = std::env::temp_dir().join(format!("anvil-ca-tmpfiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("getent");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n[ \"$2\" = \"o'brien\" ] && echo \"o'brien:x:1001:1001::/srv/home/ob:/bin/bash\"\n",
+        )
+        .unwrap();
+        std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(&stub)
+            .status()
+            .unwrap();
+        let out = std::process::Command::new("bash")
+            .args([
+                "-euo",
+                "pipefail",
+                "-c",
+                &module("user = \"o'brien\"").tmpfiles(),
+            ])
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "# Managed by anvil — o'brien's temp files, removed 7 days after their last use\n\
+             e \"/srv/home/ob/.cache/tmp\" - - - 7d\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]

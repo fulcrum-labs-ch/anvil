@@ -311,6 +311,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Changed
 
+- `[coding_agents]` cleans the agent's temp directory (#83): a new
+  `/etc/tmpfiles.d/anvil-coding-agents.conf` removes files in the agent
+  user's `~/.cache/tmp` 7 days after their last use. **Behaviour change:** a
+  host with `[coding_agents]` gets it on the next `apply`, and stale temp
+  files there are then deleted daily. Rollback removes the rule.
 - `[kernel]` also sets kernel self-protection sysctls (#13), each group with
   its own switch, all on by default: `restrict_ptrace`
   (`kernel.yama.ptrace_scope = 1`), `restrict_unprivileged_bpf`

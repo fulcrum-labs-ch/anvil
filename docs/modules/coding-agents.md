@@ -50,6 +50,7 @@ After `anvil apply`:
 | Linger | `agent`'s user manager runs without a login |
 | Caps | everything `agent` runs shares 4 cores, 12 GB, 4096 tasks |
 | `TMPDIR=~/.cache/tmp` | only with `[filesystem] tmp_noexec` |
+| `/etc/tmpfiles.d/anvil-coding-agents.conf` | files in `~agent/.cache/tmp` are removed 7 days after their last use (read, write or change), by the daily `systemd-tmpfiles-clean.timer`. Per file: a long session keeps what it still uses |
 | Rootless Docker or Podman, `DOCKER_HOST` | only with `docker = "rootless"` (below) |
 
 Both agents update themselves (`claude update` works); anvil only checks
@@ -201,7 +202,7 @@ in the Orca app. The phone must be on the tailnet.
 
 `anvil rollback --only coding_agents` removes, if anvil installed them,
 `~/.local/bin/claude`, `~/.local/share/claude` `~/.opencode/bin` and `~/.local/bin/opencode`, plus
-linger, the caps drop-in, the `TMPDIR` script, the marker and the `setup`
+linger, the caps drop-in, the `TMPDIR` script, the `tmpfiles.d` rule, the marker and the `setup`
 checkout. With `orca_server`, it stops the server, removes its unit and ufw
 rule, and keeps `orca-ide` installed (`apt purge orca-ide`); roll back
 before removing the table.
