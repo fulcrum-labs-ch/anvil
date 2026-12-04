@@ -1105,6 +1105,10 @@ pub struct GreptimedbSection {
     /// Container memory limit, e.g. `"2G"` (K/M/G/T). Unset: none.
     #[serde(default)]
     pub memory_max: Option<String>,
+    /// Failed restarts after which the container stays stopped until the
+    /// next apply or reboot. `0`: no limit.
+    #[serde(default = "GreptimedbSection::d_max_restarts")]
+    pub max_restarts: u16,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -1130,6 +1134,9 @@ impl GreptimedbSection {
     }
     fn d_version() -> String {
         "v1.3.0".into()
+    }
+    fn d_max_restarts() -> u16 {
+        5
     }
 }
 
@@ -2257,6 +2264,7 @@ jwt_secret = "j"
     #[test]
     fn greptimedb_and_vector_defaults_are_pinned() {
         let g: GreptimedbSection = empty();
+        assert_eq!(g.max_restarts, 5);
         assert_eq!(g.http_port, 4000);
         assert_eq!(g.grpc_port, 4001);
         assert_eq!(g.mysql_port, 4002);

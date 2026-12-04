@@ -223,6 +223,11 @@ pub(super) fn env_escape(v: &str) -> String {
         .replace('$', "\\$")
 }
 
+/// Set to 1 by a command to make the reload (re)start the `i`th project.
+pub(super) fn compose_up_flag(i: usize) -> String {
+    format!("__compose_up_{i}")
+}
+
 /// True (exit 0) when any file under `name`'s directory or its unit was
 /// created or modified this run. No `grep -q` in a pipe (§ bash gate).
 fn changed_test(name: &str) -> String {
@@ -277,7 +282,7 @@ impl Module for ContainersModule {
             let project = shell_escape(name);
             // "start/reload this project"; by index, as `-` is not valid in a
             // variable name and `a-b`/`a_b` must not share a flag.
-            let flag = format!("__compose_up_{i}");
+            let flag = compose_up_flag(i);
 
             let mut part = Declaration::new("containers")
                 .command(ManagedCommand::new(

@@ -4064,7 +4064,11 @@ login_server = "https://headscale.example.com"
 
 [greptimedb]
 # retention = "30d"                        # TTL on every database at apply; needs version >= "v0.12.0"
+# memory_max: leave headroom. After a large ingest the database can need more
+# memory to start than it uses in steady state; below that it is killed on
+# every start. Unset = no limit.
 memory_max = "2G"                          # container memory limit
+max_restarts = 5                           # failed restarts until it stays stopped (next apply or reboot starts it); 0 = no limit
 
 [vector]
 greptimedb_host = "127.0.0.1"

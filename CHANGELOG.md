@@ -311,6 +311,15 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Changed
 
+- `[greptimedb] max_restarts` (#83, default 5): after this many failed
+  restarts the container stays stopped instead of crash-looping; the next
+  `apply` or a reboot starts it. Docker: compose `restart: "on-failure:5"`
+  (was `always`); Podman: a start limit on the Quadlet unit. **Behaviour
+  change:** the next `apply` recreates the container once (a short restart
+  of GreptimeDB), and on Docker a dockerd restart no longer brings back a
+  container that exited cleanly. `max_restarts = 0` keeps the old behaviour.
+  `apply` now also reports a stopped `greptimedb` container as drift and
+  starts it.
 - `[coding_agents]` cleans the agent's temp directory (#83): a new
   `/etc/tmpfiles.d/anvil-coding-agents.conf` removes files in the agent
   user's `~/.cache/tmp` 7 days after their last use. **Behaviour change:** a
