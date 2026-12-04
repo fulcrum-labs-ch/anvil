@@ -867,6 +867,128 @@ fn provision_key(k: &AuthKeySpec, by_name: bool) -> String {
     )
 }
 
+/// Rollback of the pre-auth key `name` (#51): expire it in headscale, then
+/// delete its files. Only the expiry makes a key the config dropped useless;
+/// deleting the file would leave it valid until it runs out. The key file
+/// goes last, so a failed run is retried with the key still at hand, and a
+/// run without one has nothing to expire.
+///
+/// Runs before any file is undone: in a rollback of the whole module the
+/// daemon still serves the managed config then, and a key that cannot be
+/// expired stops the rollback before anything is removed.
+///
+/// The syntax is found on the host, not at render time: a stored rollback
+/// may run against a later headscale than it was rendered for. From 0.28
+/// `expire` takes `--id`, and `list` shows a key as `hskey-auth-<prefix>-***`;
+/// before, it takes the key itself for its user (an ID from 0.26, the name
+/// before).
+///
+/// It fails closed: headscale missing or not answering, a key list it
+/// cannot read, or an expiry that fails keeps the files and the record.
+/// Only a list it can read that does not hold the key means there is
+/// nothing to expire.
+fn expire_key(name: &str) -> String {
+    let n = shell_escape(name);
+    let marker = shell_escape(&key_path(name));
+    let spec = shell_escape(&spec_path(name));
+    let uid = user_id(&n);
+    // Reads `list -o json` (tab-indented by headscale, one field a line)
+    // to its end and prints `id:<n>` for the object whose `key` is the
+    // stored key or its masked prefix, `absent` when the whole list is in
+    // the layout it knows, every object could be read and none is it, and
+    // nothing otherwise: one line it does not expect makes the list unread.
+    // The key comes in through the environment, never an argument: other
+    // users can read a process's arguments.
+    let find = r#"awk 'BEGIN { k = ENVIRON["__k"] }
+/^(\[\]|null)$/ { whole = 1 }
+/^\[$/ { opened = 1 }
+/^\]$/ { if (opened && !inobj) whole = 1; else bad = 1 }
+# Only the lines of that layout, each matched whole: the brackets, the braces
+# of an object alone on a line, and inside an object one field or one array
+# element a line. A string value ends at its closing quote, so nothing can
+# follow it on the line.
+{ ok = 0 }
+/^(\[|\]|\[\]|null|\t\{|\t\},?|)$/ { ok = 1 }
+/^\t\t+"[A-Za-z0-9_]+": ("([^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*|true|false|null|\{\}|\[\]),?$/ { ok = 1 }
+/^\t\t+"[A-Za-z0-9_]+": [[{]$/ { ok = 1 }
+/^\t\t+[]}],?$/ { ok = 1 }
+/^\t\t\t+("([^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*|true|false|null),?$/ { ok = 1 }
+/^\t\t\t+[[{]$/ { ok = 1 }
+!ok { bad = 1 }
+/^\t\t/ { if (!inobj) bad = 1 }
+/^\t\{$/ { if (inobj || !opened || whole) bad = 1; inobj = 1; objs++; id = ""; key = ""; have = 0 }
+/^\t\t"id": "?[0-9]+"?,?$/ { id = $0; gsub(/[^0-9]/, "", id) }
+/^\t\t"key": "/ { key = $0; sub(/^\t\t"key": "/, "", key); sub(/",?$/, "", key); have = 1 }
+/^\t\},?$/ {
+  if (!inobj) bad = 1
+  inobj = 0
+  if (have) {
+    parsed++
+    if (found == "" && (key == k || (key ~ /-\*\*\*$/ && index(k, substr(key, 1, length(key) - 3)) == 1))) found = (id == "" ? "?" : id)
+  }
+}
+END {
+  if (bad || !whole || inobj || objs != parsed) exit
+  if (found != "") print "id:" found
+  else print "absent"
+}'"#;
+    format!(
+        "\n# rollback (before files): headscale pre-auth key {name}\n\
+         __k=''\n\
+         if [ -e {marker} ] && ! __k=$(cat {marker} 2>/dev/null); then\n\
+         \x20 printf '{MARK_FAILED} headscale pre-auth key %s: its key file cannot be read, so the key was not expired\\n' {n}\n\
+         \x20 exit 1\n\
+         fi\n\
+         if [ -z \"$__k\" ]; then\n\
+         \x20 rm -f {marker} {marker}.tmp {spec}\n\
+         \x20 printf 'OK: headscale pre-auth key %s: no key file, nothing to expire\\n' {n}\n\
+         elif ! command -v headscale >/dev/null 2>&1 || ! {HS} users list >/dev/null 2>&1; then\n\
+         \x20 printf '{MARK_FAILED} headscale pre-auth key %s: headscale is not installed or does not answer, so the key cannot be expired; start headscale and run this again (or delete %s to leave the key as it is)\\n' {n} {marker}\n\
+         \x20 exit 1\n\
+         else\n\
+         \x20 __hs_gone=0\n\
+         \x20 if {HS} preauthkeys expire --help 2>&1 | grep -F -- '--id' >/dev/null; then\n\
+         \x20\x20 __list=$({HS} preauthkeys list -o json 2>/dev/null) || __list=''\n\
+         \x20\x20 __found=$(printf '%s\\n' \"$__list\" | __k=\"$__k\" {find})\n\
+         \x20\x20 case \"$__found\" in\n\
+         \x20\x20 absent) __hs_gone=1 ;;\n\
+         \x20\x20 id:[0-9]*)\n\
+         \x20\x20\x20 if ! {HS} preauthkeys expire --id \"${{__found#id:}}\" >/dev/null 2>&1; then\n\
+         \x20\x20\x20\x20 printf '{MARK_FAILED} headscale pre-auth key %s: could not expire it (id %s)\\n' {n} \"${{__found#id:}}\"\n\
+         \x20\x20\x20\x20 exit 1\n\
+         \x20\x20\x20 fi ;;\n\
+         \x20\x20 *)\n\
+         \x20\x20\x20 printf '{MARK_FAILED} headscale pre-auth key %s: cannot read the key list of headscale, so the key was not expired\\n' {n}\n\
+         \x20\x20\x20 exit 1 ;;\n\
+         \x20\x20 esac\n\
+         \x20 else\n\
+         \x20\x20 {uid}\n\
+         \x20\x20 if {{ [ -n \"$__hs_uid\" ] && {HS} preauthkeys expire --user \"$__hs_uid\" \"$__k\" >/dev/null 2>&1; }} \\\n\
+         \x20\x20\x20 || {HS} preauthkeys expire --user {n} \"$__k\" >/dev/null 2>&1; then\n\
+         \x20\x20\x20 :\n\
+         \x20\x20 else\n\
+         \x20\x20\x20 # Not expired: only fine if its user's key list can be read and lacks it.\n\
+         \x20\x20\x20 __u=$__hs_uid\n\
+         \x20\x20\x20 [ -n \"$__u\" ] || __u={n}\n\
+         \x20\x20\x20 __list=$({HS} preauthkeys list --user \"$__u\" -o json 2>/dev/null) || __list=''\n\
+         \x20\x20\x20 if [ \"$(printf '%s\\n' \"$__list\" | __k=\"$__k\" {find})\" = absent ]; then\n\
+         \x20\x20\x20\x20 __hs_gone=1\n\
+         \x20\x20\x20 else\n\
+         \x20\x20\x20\x20 printf '{MARK_FAILED} headscale pre-auth key %s: could not expire it\\n' {n}\n\
+         \x20\x20\x20\x20 exit 1\n\
+         \x20\x20\x20 fi\n\
+         \x20\x20 fi\n\
+         \x20 fi\n\
+         \x20 rm -f {marker}.tmp {spec} {marker}\n\
+         \x20 if [ \"$__hs_gone\" = 1 ]; then\n\
+         \x20\x20 printf 'CHANGED: headscale pre-auth key %s: headscale no longer has it; its files removed\\n' {n}\n\
+         \x20 else\n\
+         \x20\x20 printf 'CHANGED: headscale pre-auth key %s expired and its files removed\\n' {n}\n\
+         \x20 fi\n\
+         fi\n"
+    )
+}
+
 /// Escaped `preauthkeys create` flags after `--user <id>`.
 fn key_args(k: &AuthKeySpec) -> String {
     let mut a = format!("--expiration {}", shell_escape(&k.expiration));
@@ -902,7 +1024,10 @@ impl Module for HeadscaleModule {
     }
 
     fn declaration(&self) -> Declaration {
+        // Each pre-auth key is an item (#51): one the config drops stays on
+        // record until it is expired, also when it was the last.
         let mut decl = Declaration::new("headscale")
+            .itemized()
             .command(self.policy_cleanup())
             .command(self.migration_gate())
             .command(self.install_command())
@@ -930,11 +1055,16 @@ impl Module for HeadscaleModule {
         }
         decl = decl.command(self.service_active_command());
         for k in &self.cfg.auth_keys {
-            decl = decl.command(ManagedCommand::new(
-                format!("pre-auth key {} is current", k.name),
-                key_fresh(k),
-                ": # (re)created by the reload below, once headscale is up",
-            ));
+            decl = decl.item(
+                format!("authkey:{}", k.name),
+                Declaration::new("headscale")
+                    .command(ManagedCommand::new(
+                        format!("pre-auth key {} is current", k.name),
+                        key_fresh(k),
+                        ": # (re)created by the reload below, once headscale is up",
+                    ))
+                    .rollback_first(expire_key(&k.name)),
+            );
         }
         decl = decl.file(ManagedFile::new(
             CONFIG_PATH,
@@ -1403,6 +1533,387 @@ mod tests {
         // The distro id is a printf *argument*, never inside the format.
         assert!(apply.contains("download.docker.com/linux/%s %s stable"));
         assert!(apply.contains("\"$ID\" \"$VERSION_CODENAME\""));
+    }
+
+    /// Runs the rollback of key `ci` against stub `runuser`/`headscale`
+    /// commands, with its files under a temp directory. `stub` is the body
+    /// of the fake `headscale` (it sees its arguments), or `None` when
+    /// headscale is not installed; `key` the stored key, if any. Returns
+    /// the exit status, stdout, the calls made and whether the key file is
+    /// still there.
+    fn run_expire(
+        tag: &str,
+        stub: Option<&str>,
+        key: Option<&str>,
+    ) -> Option<(bool, String, String, bool)> {
+        let dir =
+            std::env::temp_dir().join(format!("anvil-hs-expire-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state")).ok()?;
+        std::fs::create_dir_all(dir.join("bin")).ok()?;
+        let d = dir.to_string_lossy().into_owned();
+        let write = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("bin").join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write("runuser", "#!/bin/sh\nshift 3\nexec \"$@\"\n");
+        if let Some(stub) = stub {
+            write(
+                "headscale",
+                &format!("#!/bin/bash\necho \"$*\" >> '{d}/calls'\n{stub}\n"),
+            );
+        }
+        let key_file = dir.join("state/preauth-ci.key");
+        if let Some(k) = key {
+            std::fs::write(&key_file, format!("{k}\n")).unwrap();
+            std::fs::write(dir.join("state/preauth-ci.spec"), "--expiration '1h'\n").unwrap();
+        }
+        let mut script = expire_key("ci").replace("/var/lib/headscale", &format!("{d}/state"));
+        if stub.is_none() {
+            // "Not installed", also on a machine that has a real headscale
+            // next to the base tools.
+            script = format!(
+                "command() {{ if [ \"${{2:-}}\" = headscale ]; then return 1; fi; builtin command \"$@\"; }}\n{script}"
+            );
+        }
+        // Only the stubs and the base tools.
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &format!("set -euo pipefail\nPATH='{d}/bin':/usr/bin:/bin\n{script}"),
+            ])
+            .output()
+            .ok()?;
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        let kept = key_file.exists();
+        let spec_gone = !dir.join("state/preauth-ci.spec").exists();
+        if key.is_some() {
+            assert_eq!(kept, !spec_gone, "key and spec go together");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Some((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            calls,
+            kept,
+        ))
+    }
+
+    #[test]
+    fn a_dropped_pre_auth_key_is_expired_then_its_files_removed() {
+        // headscale 0.28 on: `expire --id`, the id found in `list -o json`
+        // by the key's masked prefix. Its JSON is tab-indented, one field a
+        // line; the user object above the key has an id of its own.
+        let list = "[\n\t{\n\t\t\"user\": {\n\t\t\t\"id\": 9,\n\t\t\t\"name\": \"ci\"\n\t\t},\n\t\t\"id\": 3,\n\t\t\"key\": \"hskey-auth-other-***\"\n\t},\n\t{\n\t\t\"user\": {\n\t\t\t\"id\": 9\n\t\t},\n\t\t\"id\": 42,\n\t\t\"key\": \"hskey-auth-abc123-***\",\n\t\t\"reusable\": true\n\t}\n]";
+        let modern = |list: &str, expire: &str| {
+            format!(
+                "case \"$*\" in\n'users list') ;;\n'preauthkeys expire --help') echo '  -i, --id uint   Authkey ID' ;;\n\
+                 'preauthkeys list -o json') cat <<'JSON'\n{list}\nJSON\n;;\n'preauthkeys expire --id '*) {expire} ;;\n*) exit 9 ;;\nesac"
+            )
+        };
+        let key = "hskey-auth-abc123-s3cr3tpart";
+        let Some((ok, out, calls, kept)) =
+            run_expire("new", Some(&modern(list, "exit 0")), Some(key))
+        else {
+            return; // no bash on this machine
+        };
+        assert!(ok && !kept, "{out}\n{calls}");
+        assert!(calls.ends_with("preauthkeys expire --id 42\n"), "{calls}");
+        assert_eq!(
+            out,
+            "CHANGED: headscale pre-auth key ci expired and its files removed\n"
+        );
+        // A key from before the prefixes is listed whole.
+        let legacy = list.replace("hskey-auth-abc123-***", "0123456789abcdef");
+        let (ok, _, calls, kept) = run_expire(
+            "legacy",
+            Some(&modern(&legacy, "exit 0")),
+            Some("0123456789abcdef"),
+        )
+        .unwrap();
+        assert!(
+            ok && !kept && calls.ends_with("expire --id 42\n"),
+            "{calls}"
+        );
+        // A long list is read to its end: the match is the first object.
+        let filler: String = (100..2500)
+            .map(|i| {
+                format!(
+                    "\t{{\n\t\t\"id\": {i},\n\t\t\"key\": \"hskey-auth-filler{i}-***\"\n\t}},\n"
+                )
+            })
+            .collect();
+        let long = format!(
+            "[\n\t{{\n\t\t\"id\": 42,\n\t\t\"key\": \"hskey-auth-abc123-***\"\n\t}},\n{filler}\t{{\n\t\t\"id\": 7,\n\t\t\"key\": \"x\"\n\t}}\n]"
+        );
+        assert!(long.len() > 100_000);
+        let (ok, _, calls, kept) =
+            run_expire("long", Some(&modern(&long, "exit 0")), Some(key)).unwrap();
+        assert!(
+            ok && !kept && calls.ends_with("expire --id 42\n"),
+            "{calls}"
+        );
+        // The expiry fails: FAILED, and the key file stays for the retry.
+        let (ok, out, _, kept) =
+            run_expire("new-fail", Some(&modern(list, "exit 1")), Some(key)).unwrap();
+        assert!(!ok && kept, "{out}");
+        assert_eq!(
+            out,
+            "FAILED: headscale pre-auth key ci: could not expire it (id 42)\n"
+        );
+        // headscale no longer has the key: nothing to expire, files go.
+        for (tag, list) in [
+            ("new-gone", "[]"),
+            ("new-null", "null"),
+            ("new-others", &list.replace("abc123", "zzz")),
+        ] {
+            let (ok, out, calls, kept) =
+                run_expire(tag, Some(&modern(list, "exit 1")), Some(key)).unwrap();
+            assert!(
+                ok && !kept && !calls.contains("expire --id"),
+                "{tag}: {out}\n{calls}"
+            );
+            assert_eq!(
+                out,
+                "CHANGED: headscale pre-auth key ci: headscale no longer has it; its files removed\n"
+            );
+        }
+        // A list it cannot read is no empty list: fail closed. Not an array,
+        // an array in another layout, an object without a key, an id it
+        // cannot read.
+        for (tag, list) in [
+            ("new-junk", "Error: boom".to_string()),
+            ("new-empty", String::new()),
+            (
+                "new-compact",
+                r#"[{"id":42,"key":"hskey-auth-abc123-***"}]"#.to_string(),
+            ),
+            ("new-spaces", list.replace('\t', "  ")),
+            (
+                "new-nokey",
+                "[\n\t{\n\t\t\"id\": 42,\n\t\t\"prefix\": \"abc123\"\n\t}\n]".to_string(),
+            ),
+            ("new-noid", list.replace("\"id\": 42", "\"ID\": 42")),
+            // One object in the known layout, the matching one in another:
+            // the list as a whole is unread, whatever the first says.
+            (
+                "new-mixed",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t},\n{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n]".to_string(),
+            ),
+            (
+                "new-mixed-tab",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t},\n\t{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n]".to_string(),
+            ),
+            ("new-open", "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n".to_string()),
+            // A complete object that does not match, and then no closing bracket.
+            ("new-unclosed", "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t}".to_string()),
+            // The matching object on one line, indented like a field.
+            (
+                "new-mixed-field",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"\n\t},\n\t\t{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n]".to_string(),
+            ),
+            (
+                "new-mixed-inside",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\",\n\t\t{\"id\": 2, \"key\": \"hskey-auth-abc123-***\"}\n\t}\n]".to_string(),
+            ),
+            // A field line that carries the boundary to the next object.
+            (
+                "new-boundary",
+                "[\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"another-key\"}, {\"id\": 2, \"key\": \"hskey-auth-abc123-***\"\n\t}\n]".to_string(),
+            ),
+            ("new-nested-open", "[\n\t{\n\t{\n\t\t\"id\": 1,\n\t\t\"key\": \"k\"\n\t}\n]".to_string()),
+            ("new-after-close", format!("{list}\n\t{{\n\t\t\"id\": 5,\n\t\t\"key\": \"k\"\n\t}}")),
+            ("new-trailer", format!("{list}\nwarning: something")),
+        ] {
+            let (ok, out, calls, kept) =
+                run_expire(tag, Some(&modern(&list, "exit 0")), Some(key)).unwrap();
+            assert!(
+                !ok && kept && !calls.contains("expire --id"),
+                "{tag}: {out}\n{calls}"
+            );
+            assert_eq!(
+                out,
+                "FAILED: headscale pre-auth key ci: cannot read the key list of headscale, so the key was not expired\n",
+                "{tag}"
+            );
+        }
+
+        // Before 0.28: by the key itself, for its user's id, else its name.
+        let old = |users: &str, by_id: &str, by_name: &str, list: &str| {
+            format!(
+                "case \"$*\" in\n'users list') ;;\n'preauthkeys expire --help') echo 'Usage: headscale preauthkeys expire KEY'; echo '  -u, --user' ;;\n\
+                 'users list --name ci -o json-line') {users} ;;\n'preauthkeys expire --user 7 '*) {by_id} ;;\n'preauthkeys expire --user ci '*) {by_name} ;;\n\
+                 'preauthkeys list --user '*' -o json') {list} ;;\n*) exit 9 ;;\nesac"
+            )
+        };
+        let uid = r#"echo '[{"id":7,"name":"ci"}]'"#;
+        let (ok, out, calls, kept) = run_expire(
+            "old-id",
+            Some(&old(uid, "exit 0", "exit 1", "exit 1")),
+            Some("oldkey"),
+        )
+        .unwrap();
+        assert!(ok && !kept, "{out}\n{calls}");
+        assert!(
+            calls.ends_with("preauthkeys expire --user 7 oldkey\n"),
+            "{calls}"
+        );
+        let (ok, _, calls, kept) = run_expire(
+            "old-name",
+            Some(&old("true", "exit 1", "exit 0", "exit 1")),
+            Some("oldkey"),
+        )
+        .unwrap();
+        assert!(
+            ok && !kept && calls.ends_with("preauthkeys expire --user ci oldkey\n"),
+            "{calls}"
+        );
+        // It could not be expired. Its user's list still holds it, or cannot
+        // be read: FAILED. The list lacks it (a restored database): gone.
+        let has =
+            "printf '[\\n\\t{\\n\\t\\t\"id\": \"3\",\\n\\t\\t\"key\": \"oldkey\"\\n\\t}\\n]\\n'";
+        let lacks =
+            "printf '[\\n\\t{\\n\\t\\t\"id\": \"3\",\\n\\t\\t\"key\": \"another\"\\n\\t}\\n]\\n'";
+        for (tag, list) in [
+            ("old-fail", has),
+            ("old-nolist", "exit 1"),
+            ("old-junk", "echo boom"),
+        ] {
+            let (ok, out, calls, kept) = run_expire(
+                tag,
+                Some(&old(uid, "exit 1", "exit 1", list)),
+                Some("oldkey"),
+            )
+            .unwrap();
+            assert!(!ok && kept, "{tag}: {out}");
+            assert_eq!(
+                out, "FAILED: headscale pre-auth key ci: could not expire it\n",
+                "{tag}"
+            );
+            assert!(
+                calls.contains("preauthkeys list --user 7 -o json"),
+                "{calls}"
+            );
+        }
+        for (tag, users, list, user) in [
+            ("old-gone", uid, lacks, "7"),
+            ("old-gone-empty", "true", "echo '[]'", "ci"),
+        ] {
+            let (ok, out, calls, kept) = run_expire(
+                tag,
+                Some(&old(users, "exit 1", "exit 1", list)),
+                Some("oldkey"),
+            )
+            .unwrap();
+            assert!(ok && !kept, "{tag}: {out}");
+            assert!(out.contains("headscale no longer has it"), "{out}");
+            assert!(
+                calls.ends_with(&format!("preauthkeys list --user {user} -o json\n")),
+                "{calls}"
+            );
+        }
+
+        // headscale does not answer, or is not installed: the key cannot be
+        // expired, so nothing goes.
+        let (ok, out, calls, kept) = run_expire("down", Some("exit 1"), Some(key)).unwrap();
+        assert!(!ok && kept && calls == "users list\n", "{out}\n{calls}");
+        assert!(
+            out.contains("is not installed or does not answer, so the key cannot be expired"),
+            "{out}"
+        );
+        let (ok, out, _, kept) = run_expire("absent", None, Some(key)).unwrap();
+        assert!(!ok && kept, "{out}");
+        assert!(
+            out.starts_with("FAILED: headscale pre-auth key ci: headscale is not installed"),
+            "{out}"
+        );
+        // A key file that is there but cannot be read is no missing key.
+        {
+            let dir = std::env::temp_dir().join(format!("anvil-hs-unread-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("preauth-ci.key")).unwrap();
+            let script = expire_key("ci").replace("/var/lib/headscale", &dir.to_string_lossy());
+            let out = std::process::Command::new("bash")
+                .args(["-c", &format!("set -euo pipefail\n{script}")])
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "FAILED: headscale pre-auth key ci: its key file cannot be read, so the key was not expired\n"
+            );
+            assert!(dir.join("preauth-ci.key").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // No key file: nothing to expire, and headscale is not asked.
+        let (ok, out, calls, _) = run_expire("nokey", Some("exit 1"), None).unwrap();
+        assert!(ok && calls.is_empty(), "{out}\n{calls}");
+        assert_eq!(
+            out,
+            "OK: headscale pre-auth key ci: no key file, nothing to expire\n"
+        );
+    }
+
+    #[test]
+    fn each_pre_auth_key_is_an_item() {
+        let key = |name: &str| AuthKeySpec {
+            name: name.into(),
+            expiration: "24h".into(),
+            reusable: false,
+            ephemeral: false,
+            tags: Vec::new(),
+        };
+        let d = module(|c| c.auth_keys = vec![key("ci"), key("o'ps")]).declaration();
+        assert!(d.itemized && d.overlaps().is_empty(), "{:?}", d.overlaps());
+        let keys: Vec<&str> = d.items().iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["authkey:ci", "authkey:o'ps"]);
+        // One key's rollback names that key alone, and nothing of the server.
+        let ci = d.render_item_rollback("authkey:ci").unwrap();
+        assert!(
+            ci.contains("'/var/lib/headscale/preauth-ci.key'")
+                && ci.contains("'/var/lib/headscale/preauth-ci.spec'")
+                && ci.contains("preauthkeys expire --id \"${__found#id:}\"")
+                && ci.contains("preauthkeys expire --user 'ci' \"$__k\""),
+            "{ci}"
+        );
+        assert!(
+            !ci.contains("preauth-o") && !ci.contains(CONFIG_PATH),
+            "{ci}"
+        );
+        let quoted = d.render_item_rollback("authkey:o'ps").unwrap();
+        assert!(
+            quoted.contains("preauthkeys expire --user 'o'\\''ps' \"$__k\""),
+            "{quoted}"
+        );
+        // The key never travels as a process argument of awk.
+        assert!(
+            ci.contains("__k=\"$__k\" awk 'BEGIN { k = ENVIRON[\"__k\"] }")
+                && !ci.contains("-v k="),
+            "{ci}"
+        );
+        // The module's own rollback expires nothing; the whole one does,
+        // before any file is undone: the daemon still serves the managed
+        // config then, and a failed expiry stops it before anything is gone.
+        assert!(!d.render_shared_rollback().contains("preauthkeys expire"));
+        let whole = d.render_rollback();
+        assert_eq!(whole.matches("preauthkeys expire --id").count(), 2);
+        assert!(
+            whole.rfind("preauthkeys expire --id").unwrap()
+                < whole
+                    .find("# rollback: /etc/headscale/config.yaml")
+                    .unwrap(),
+            "{whole}"
+        );
+        // The probe still watches each key, and creates none.
+        let probe = d.render_probe();
+        assert!(
+            probe.contains("pre-auth key ci is current") && !probe.contains("preauthkeys create")
+        );
+        // No key: still itemized, so the last dropped one is reported.
+        let none = module(|_| {}).declaration();
+        assert!(none.itemized && none.items().is_empty());
     }
 
     #[test]

@@ -437,6 +437,29 @@ Step 3 as built, users:
   listed account has the same file, or the account has no passwd entry
   while a key file anvil wrote is still there without an owner.
 
+Step 3 as built, headscale:
+
+- `authkey:<name>` per pre-auth key. Its rollback expires the key in
+  headscale's database and then deletes its files; the key file goes last,
+  so a failed run is retried with the key still at hand.
+- The expire syntax is found on the host, not at render time, because a
+  stored rollback may run against a later headscale: from 0.28 `preauthkeys
+  expire --id`, with the id taken from `preauthkeys list -o json` by the
+  key's masked prefix; before, `expire --user <id or name> <key>`.
+- It fails closed: headscale missing or not answering, a key list it
+  cannot read, or an expiry that fails keeps the files and the record. The
+  list counts as read only when it is complete and in the layout headscale
+  prints; one line it does not expect, a missing bracket or an object it
+  cannot read makes it unread. Only a list read that way and lacking the
+  key means there is nothing to expire, in both syntaxes. Deleting the key
+  file by hand is the way to give up on expiring one.
+- The key is handed to the list parser through the environment, not as an
+  argument, which other users on the host could read.
+- The expiry runs before any file is undone. In a rollback of the whole
+  module (which did not touch keys before) the daemon then still serves
+  the managed config, and a key that cannot be expired stops the rollback
+  before anything is removed.
+
 ## Decisions
 
 Taken by the owner on 2026-12-03, as recommended.
