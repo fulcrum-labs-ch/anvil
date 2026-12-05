@@ -618,6 +618,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reload_puts_the_container_back_on_the_restored_files() {
+        // E.g. the dashboards import fails after `max_restarts` recreated it.
+        for (m, restart) in [
+            (
+                module(|_| {}),
+                "systemctl reload-or-restart 'anvil-compose-greptimedb.service' >/dev/null 2>&1 || true",
+            ),
+            (
+                module(|_| {}).engine(Engine::Podman),
+                "systemctl restart 'anvil-greptimedb.service' >/dev/null 2>&1 || true",
+            ),
+        ] {
+            let apply = m.declaration().render_apply();
+            let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}\n{apply}"));
+            assert!(at("validation or reload failed, reverting") < at(restart));
+            assert!(apply[at(restart)..].starts_with(&format!("{restart}; fi\n  exit 1\n")));
+        }
+    }
+
+    #[test]
     fn apply_starts_a_container_that_gave_up() {
         // Docker: the oneshot unit stays active when the container stopped
         // for good, so the container itself is probed.

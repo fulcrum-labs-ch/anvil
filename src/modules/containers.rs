@@ -272,6 +272,7 @@ impl Module for ContainersModule {
 
         let mut validate = Vec::new();
         let mut reload = vec!["systemctl daemon-reload".to_string()];
+        let mut put_back = vec!["systemctl daemon-reload >/dev/null 2>&1 || true".to_string()];
         for (i, (name, p)) in self.cfg.compose.iter().enumerate() {
             let dir = shell_escape(&project_dir(name));
             let compose = shell_escape(&compose_path(name));
@@ -340,6 +341,13 @@ impl Module for ContainersModule {
                  if [ \"${{{flag}:-0}}\" = 1 ] || {changed}; then systemctl reload-or-restart {unit}; fi; fi",
                 changed = changed_test(name),
             ));
+            // The reload above may have recreated the containers from files a
+            // failed guard then takes back: start them from the restored ones.
+            put_back.push(format!(
+                "if [ -f {compose} ] && [ -f {unit_file} ] && {changed}; then \
+                 systemctl reload-or-restart {unit} >/dev/null 2>&1 || true; fi",
+                changed = changed_test(name),
+            ));
             // CR17: a project rollback is about to delete is stopped while its
             // unit and compose file still exist, so ExecStop's `down` works.
             part = part.rollback_first(format!(
@@ -399,13 +407,13 @@ impl Module for ContainersModule {
                 )
             })
             .collect();
-        super::prune_superseded(decl, "compose", "docker", &refs.join("; ")).guarded_reload(
-            ReloadGuard {
+        super::prune_superseded(decl, "compose", "docker", &refs.join("; "))
+            .guarded_reload(ReloadGuard {
                 describe: "compose projects".into(),
                 validate: validate.join(" && "),
                 reload: reload.join("\n"),
-            },
-        )
+            })
+            .after_revert(put_back.join("\n"))
     }
 }
 
@@ -455,6 +463,7 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
     decl = decl.command(ensure_engine(Engine::Podman, false));
     let mut validate = Vec::new();
     let mut reload = vec!["systemctl daemon-reload".to_string()];
+    let mut put_back = vec!["systemctl daemon-reload >/dev/null 2>&1 || true".to_string()];
     for (i, name) in cfg.quadlet.keys().enumerate() {
         let file = shell_escape(&quadlet_path(name));
         let unit = shell_escape(&quadlet_unit(name));
@@ -476,6 +485,11 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
         reload.push(format!(
             "if [ -f {file} ] && {{ [ \"${{{flag}:-0}}\" = 1 ] || [[ \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *{file}* ]]; }}; then \
              systemctl restart {unit}; fi"
+        ));
+        // As for compose: back on the unit a failed guard restored.
+        put_back.push(format!(
+            "if [ -f {file} ] && [[ \" ${{__reverts[*]-}} \" == *{file}* ]]; then \
+             systemctl restart {unit} >/dev/null 2>&1 || true; fi"
         ));
         // Stop while the file exists (the generated unit's ExecStop removes
         // the container); images and volumes are never touched.
@@ -515,11 +529,13 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
         .map(|n| shell_escape(&quadlet_path(n)))
         .collect();
     let refs = format!("sed -n 's/^Image=//p' {} 2>/dev/null", files.join(" "));
-    super::prune_superseded(decl, "quadlet", "podman", &refs).guarded_reload(ReloadGuard {
-        describe: "quadlet units".into(),
-        validate: validate.join(" && "),
-        reload: reload.join("\n"),
-    })
+    super::prune_superseded(decl, "quadlet", "podman", &refs)
+        .guarded_reload(ReloadGuard {
+            describe: "quadlet units".into(),
+            validate: validate.join(" && "),
+            reload: reload.join("\n"),
+        })
+        .after_revert(put_back.join("\n"))
 }
 
 #[cfg(test)]

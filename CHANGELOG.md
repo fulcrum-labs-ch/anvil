@@ -397,6 +397,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[containers]`, `[greptimedb]`: when a reload fails after the containers
+  were already recreated (for example a GreptimeDB dashboard import), anvil
+  restored the old compose file or Quadlet but left the containers on the
+  new one. It now restarts them from the restored files.
 - `[headscale]` follow-ups to the 0.29.8 upgrade (#40): the package's install
   script no longer restarts headscale on the old `config.yaml` during an
   upgrade (the guarded reload restarts it on the new one); the reload

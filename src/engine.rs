@@ -187,6 +187,10 @@ pub struct Declaration {
     /// succeeded (never in rollback), e.g. images a restart just released.
     /// Must not fail the apply.
     pub after_apply: Option<String>,
+    /// Run in apply after a failed guarded reload restored the files, just
+    /// before the exit: puts a service the reload already changed (a
+    /// recreated container) back on the restored files. Must not fail.
+    pub after_revert: Option<String>,
     /// When true, this declaration's scripts run on the **operator's** machine
     /// (plain local `bash -s`, no ssh, no sudo) — e.g. the hetzner module
     /// driving the `hcloud` CLI with a local HCLOUD_TOKEN. Default: false
@@ -300,6 +304,12 @@ impl Declaration {
 
     pub fn guarded_reload(mut self, r: ReloadGuard) -> Self {
         self.reload = Some(r);
+        self
+    }
+
+    /// See [`Declaration::after_revert`].
+    pub fn after_revert(mut self, script: impl Into<String>) -> Self {
+        self.after_revert = Some(script.into());
         self
     }
 
@@ -460,6 +470,7 @@ impl Declaration {
             if p.reload.is_some()
                 || p.apply_only_reload.is_some()
                 || p.after_apply.is_some()
+                || p.after_revert.is_some()
                 || p.runs_locally
                 || !p.items.is_empty()
             {
@@ -862,6 +873,7 @@ impl Declaration {
             s.push_str(&render_reload_guard(
                 guard,
                 self.apply_only_reload.as_deref(),
+                self.after_revert.as_deref(),
             ));
         }
         if let Some(after) = &self.after_apply {
@@ -1174,8 +1186,13 @@ fn render_command_apply(c: &ManagedCommand) -> String {
 /// *modified* are restored from their `.anvil.bak` backups (paths registered
 /// by module commands without a backup are removed likewise). It then reports
 /// FAILED and exits 1 **without** a successful reload.
-fn render_reload_guard(g: &ReloadGuard, apply_only: Option<&str>) -> String {
+fn render_reload_guard(
+    g: &ReloadGuard,
+    apply_only: Option<&str>,
+    after_revert: Option<&str>,
+) -> String {
     let desc = shell_escape(&g.describe);
+    let after = after_revert.map(|x| format!("{x}\n")).unwrap_or_default();
     let more = apply_only
         .map(|x| format!("\n}} && {{ {x}"))
         .unwrap_or_default();
@@ -1197,6 +1214,7 @@ fn render_reload_guard(g: &ReloadGuard, apply_only: Option<&str>) -> String {
          \x20\x20 if [ -f \"$__rundir/${{__r//\\//%}}\" ]; then cp -a \"$__rundir/${{__r//\\//%}}\" \"$__r\";\n\
          \x20\x20 elif [ -f \"$__r{bak}\" ]; then mv -f \"$__r{bak}\" \"$__r\"; else rm -f \"$__r\"; fi\n\
          \x20 done\n\
+         {after}\
          \x20 exit 1\n\
          fi\n",
         comment = comment_text(&g.describe),
@@ -1591,6 +1609,29 @@ mod tests {
         assert!(bak < write, "must back up before writing");
         assert!(s.contains(BACKUP_SUFFIX));
         assert!(s.contains(MANIFEST_DIR));
+    }
+
+    #[test]
+    fn after_revert_runs_once_the_files_are_restored_and_before_the_exit() {
+        let guard = |d: Declaration| {
+            d.guarded_reload(ReloadGuard {
+                describe: "demo".into(),
+                validate: "true".into(),
+                reload: "false".into(),
+            })
+        };
+        let d = guard(sample()).after_revert("echo put-back");
+        let apply = d.render_apply();
+        let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
+        assert!(at("mv -f \"$__r") < at("echo put-back\n"));
+        assert!(apply[at("echo put-back\n")..].starts_with("echo put-back\n  exit 1\n"));
+        assert!(
+            !d.render_rollback().contains("put-back") && !d.render_probe().contains("put-back")
+        );
+        assert!(!guard(sample()).render_apply().contains("put-back"));
+        // Only the whole module has a guard, so an item cannot carry one.
+        let item = sample().item("a", Declaration::new("demo").after_revert("true"));
+        assert_eq!(item.overlaps().len(), 1);
     }
 
     #[test]
