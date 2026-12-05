@@ -1249,6 +1249,15 @@ impl Module for CodingAgentsModule {
             ] {
                 decl = decl.file(ManagedFile::new(path, content, mode, "root:root"));
             }
+            // Drift when someone disabled or stopped it; the reload below turns it on.
+            decl = decl.command(ManagedCommand::new(
+                "build cache timer enabled and running",
+                format!(
+                    "systemctl is-enabled --quiet {SWEEP_TIMER_UNIT} 2>/dev/null && \
+                     systemctl is-active --quiet {SWEEP_TIMER_UNIT} 2>/dev/null"
+                ),
+                "true",
+            ));
             reload.push(format!(
                 "{{ [ ! -e {SWEEP_TIMER} ] || systemctl enable --now {SWEEP_TIMER_UNIT} >/dev/null 2>&1; }}"
             ));
@@ -1561,6 +1570,11 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         assert!(
             at("systemctl daemon-reload") < at("systemctl enable --now anvil-build-cache.timer")
         );
+        // A disabled or stopped timer is drift, so apply turns it back on.
+        assert!(d.render_probe().contains(
+            "systemctl is-enabled --quiet anvil-build-cache.timer 2>/dev/null && \
+             systemctl is-active --quiet anvil-build-cache.timer 2>/dev/null"
+        ));
 
         let rb = d.render_rollback();
         let stop = rb

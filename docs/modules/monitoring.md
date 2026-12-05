@@ -42,9 +42,11 @@ working. The journal's size is then the cap: journald's `SystemMaxUse`
 ## Log floods
 
 `[vector] log_rate_limit = <n>` ships at most `n` journal lines per systemd
-unit per minute and drops the rest before GreptimeDB; the journal on the
-host keeps every line. `0` (the default) is no limit. Pick a value above your
-busiest unit's normal rate:
+unit per minute and drops the rest before GreptimeDB. The journal on the
+host is not touched by this limit (journald has a rate limit of its own).
+`0` (the default) is no limit. Pick a value above your busiest unit's normal
+rate, measured while the limit is `0`: with a limit set, `vector_logs` only
+holds the lines that passed it.
 
 ```sql
 SELECT "_SYSTEMD_UNIT", date_trunc('minute', greptime_timestamp) AS m, count(*) AS n
