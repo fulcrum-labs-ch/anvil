@@ -674,12 +674,15 @@ impl CodingAgentsModule {
              # Managed by anvil — do not edit by hand\n\
              # Brings each Cargo project's build directory down to build_cache_max:\n\
              # cargo-sweep removes the oldest build artifacts first (a soft cap).\n\
+             # It never removes the incremental cache, so that goes first: anvil\n\
+             # sets CARGO_INCREMENTAL=0 for this user, nothing should be using it.\n\
              export PATH=\"$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin\"\n\
              command -v cargo-sweep >/dev/null 2>&1 || {{ echo 'cargo-sweep is not installed yet (anvil apply installs it)'; exit 0; }}\n\
              rc=0\n\
              for d in {dirs}; do\n\
              \x20 [ -f \"$d/Cargo.toml\" ] || continue\n\
-             \x20 cargo-sweep sweep --maxsize {max}B \"$d\" || rc=1\n\
+             \x20 rm -rf -- \"$d\"/target/*/incremental \"$d\"/target/*/*/incremental\n\
+             \x20 (cd -- \"$d\" && cargo-sweep sweep --maxsize {max}B .) || rc=1\n\
              done\n\
              exit \"$rc\"\n",
             dirs = dirs.join(" "),
@@ -687,9 +690,11 @@ impl CodingAgentsModule {
     }
 
     /// Low priority, but never an idle class: a busy build must not starve
-    /// the one job that keeps the disk from filling.
+    /// the one job that keeps the disk from filling. Prints the unit: it runs
+    /// a binary the agent owns, so it sits in the agent's capped slice, and
+    /// the uid in that slice's name is only known on the host.
     fn sweep_service(&self) -> String {
-        format!(
+        let head = format!(
             "# Managed by anvil — do not edit by hand\n\
              [Unit]\n\
              Description=Cap {u}'s Cargo build directories (anvil)\n\
@@ -701,8 +706,13 @@ impl CodingAgentsModule {
              Nice=19\n\
              IOSchedulingClass=best-effort\n\
              IOSchedulingPriority=7\n\
-             NoNewPrivileges=yes\n",
+             NoNewPrivileges=yes",
             u = self.cfg.user,
+        );
+        format!(
+            "printf '%s\\n' {} \"Slice=user-$(id -u {} 2>/dev/null || true).slice\"",
+            shell_escape(&head),
+            self.user()
         )
     }
 
@@ -737,7 +747,8 @@ impl CodingAgentsModule {
     }
 
     /// `profile.d` runs for login shells (ssh, Orca terminals): a home
-    /// `TMPDIR` when /tmp is noexec, `DOCKER_HOST` for the rootless engine.
+    /// `TMPDIR` when /tmp is noexec, `DOCKER_HOST` for the rootless engine,
+    /// `CARGO_INCREMENTAL=0` with a build cache cap (see `sweep_script`).
     fn profile(&self) -> String {
         let mut lines = String::new();
         if self.tmp_noexec {
@@ -749,6 +760,9 @@ impl CodingAgentsModule {
             lines.push_str(&format!(
                 "  export DOCKER_HOST=\"unix:///run/user/$(id -u)/{sock}\"\n"
             ));
+        }
+        if self.sweep_max().is_some() {
+            lines.push_str("  export CARGO_INCREMENTAL=0\n");
         }
         format!(
             "# Managed by anvil — {u}'s TMPDIR and DOCKER_HOST\n\
@@ -1019,6 +1033,9 @@ impl CodingAgentsModule {
         if let Some(sock) = self.docker_socket() {
             lines.push(format!("Environment=DOCKER_HOST=unix://%t/{sock}"));
         }
+        if self.sweep_max().is_some() {
+            lines.push("Environment=CARGO_INCREMENTAL=0".into());
+        }
         let words: Vec<String> = lines.iter().map(|l| shell_escape(l)).collect();
         let tail = [
             "Restart=on-failure",
@@ -1244,11 +1261,16 @@ impl Module for CodingAgentsModule {
             decl = decl.command(self.sweep_install());
             for (path, content, mode) in [
                 (SWEEP_SCRIPT, self.sweep_script(max), "0755"),
-                (SWEEP_SERVICE, self.sweep_service(), "0644"),
                 (SWEEP_TIMER, self.sweep_timer(), "0644"),
             ] {
                 decl = decl.file(ManagedFile::new(path, content, mode, "root:root"));
             }
+            decl = decl.file(ManagedFile::computed(
+                SWEEP_SERVICE,
+                self.sweep_service(),
+                "0644",
+                "root:root",
+            ));
             // Drift when someone disabled or stopped it; the reload below turns it on.
             decl = decl.command(ManagedCommand::new(
                 "build cache timer enabled and running",
@@ -1273,7 +1295,7 @@ impl Module for CodingAgentsModule {
         if !rollback_first.is_empty() {
             decl = decl.rollback_first(rollback_first.concat());
         }
-        if self.tmp_noexec || self.rootless().is_some() {
+        if self.tmp_noexec || self.rootless().is_some() || sweep.is_some() {
             decl = decl.file(ManagedFile::new(
                 PROFILE_PATH,
                 self.profile(),
@@ -1540,8 +1562,18 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             "{script}"
         );
         // 100G in bytes: cargo-sweep reads neither `100G` nor systemd's units.
-        assert!(script.contains("cargo-sweep sweep --maxsize 107374182400B \"$d\" || rc=1\n"));
-        let service = content(SWEEP_SERVICE);
+        assert!(script
+            .contains("(cd -- \"$d\" && cargo-sweep sweep --maxsize 107374182400B .) || rc=1\n"));
+        // Computed: the agent's capped slice is named by its uid.
+        let service = module(SWEEP).sweep_service();
+        assert!(d
+            .files
+            .iter()
+            .any(|f| f.path == SWEEP_SERVICE && f.owner == "root:root"));
+        assert!(
+            service.ends_with(" \"Slice=user-$(id -u 'agent' 2>/dev/null || true).slice\""),
+            "{service}"
+        );
         for want in [
             "Type=oneshot\n",
             "User=agent\n",
@@ -1552,7 +1584,36 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             assert!(service.contains(want), "{want}:\n{service}");
         }
         assert!(!service.contains("idle"), "must not starve under a build");
+        // The generator prints a whole unit (root always exists: uid 0).
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &module(&format!("user = \"root\"\n{SWEEP}")).sweep_service(),
+            ])
+            .output()
+            .unwrap();
+        let unit = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            unit.contains("[Service]\nType=oneshot\nUser=root\n"),
+            "{unit}"
+        );
+        assert!(
+            unit.ends_with("NoNewPrivileges=yes\nSlice=user-0.slice\n"),
+            "{unit}"
+        );
         assert!(content(SWEEP_TIMER).contains("[Timer]\nOnCalendar=*:0/15\n"));
+        // Incremental off wherever the agent builds: login shells and Orca.
+        assert!(content(PROFILE_PATH).contains("  export CARGO_INCREMENTAL=0\n"));
+        assert!(!module("")
+            .tmp_noexec(true)
+            .profile()
+            .contains("CARGO_INCREMENTAL"));
+        let orca = |extra: &str| {
+            let m = module(&format!("{extra}{ORCA}"));
+            m.orca_unit(m.cfg.orca_server.as_ref().expect("ORCA has orca_server"))
+        };
+        assert!(orca(SWEEP).contains("Environment=CARGO_INCREMENTAL=0"));
+        assert!(!orca("").contains("CARGO_INCREMENTAL"));
 
         let apply = d.render_apply();
         let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
@@ -1618,7 +1679,7 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         let stub = bin.join("cargo-sweep");
         std::fs::write(
             &stub,
-            "#!/bin/sh\necho \"$*\" >> \"$HOME/calls\"\ncase $4 in */bad) exit 1 ;; esac\n",
+            "#!/bin/sh\necho \"$* in $PWD\" >> \"$HOME/calls\"\ncase $PWD in */bad) exit 1 ;; esac\n",
         )
         .unwrap();
         std::process::Command::new("chmod")
@@ -1626,7 +1687,21 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             .arg(&stub)
             .status()
             .unwrap();
+        let ok = home.join("src/ok/target");
+        for p in [
+            "debug/incremental/a",
+            "some-triple/release/incremental/b",
+            "debug/deps",
+        ] {
+            std::fs::create_dir_all(ok.join(p)).unwrap();
+        }
         let out = run();
+        let left = |p: &str| ok.join(p).exists();
+        let kept = (
+            left("debug/incremental"),
+            left("some-triple/release/incremental"),
+            left("debug/deps"),
+        );
         let calls = std::fs::read_to_string(home.join("calls")).unwrap();
         let h = home.display();
         std::fs::remove_dir_all(&home).ok();
@@ -1634,10 +1709,15 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         assert_eq!(
             calls,
             format!(
-                "sweep --maxsize 1073741824B {h}/src/ok\n\
-                 sweep --maxsize 1073741824B {h}/src/bad\n\
-                 sweep --maxsize 1073741824B {h}/abs it's\n"
+                "sweep --maxsize 1073741824B . in {h}/src/ok\n\
+                 sweep --maxsize 1073741824B . in {h}/src/bad\n\
+                 sweep --maxsize 1073741824B . in {h}/abs it's\n"
             )
+        );
+        assert_eq!(
+            kept,
+            (false, false, true),
+            "only the incremental cache goes"
         );
     }
 

@@ -513,16 +513,22 @@ systemctl is-enabled --quiet anvil-build-cache.timer && systemctl is-active --qu
   && echo "ok: timer enabled and active" || { echo "FAIL: anvil-build-cache.timer"; rc=1; }
 systemctl show anvil-build-cache.service -p User -p Nice | sort | tr '\n' ' ' | grep -q 'Nice=19 User=agent' \
   && echo "ok: service runs as agent, nice 19" || { echo "FAIL: service User/Nice"; rc=1; }
+[ "$(systemctl show anvil-build-cache.service -p Slice --value)" = "user-$(id -u agent).slice" ] \
+  && echo "ok: service in the agent's capped slice" || { echo "FAIL: service Slice"; rc=1; }
+grep -qx '  export CARGO_INCREMENTAL=0' /etc/profile.d/anvil-coding-agents.sh \
+  && echo "ok: profile turns incremental off" || { echo "FAIL: CARGO_INCREMENTAL not in the profile"; rc=1; }
 # Two projects; `over` gets 12 old 100M (sparse) artifacts, 12 days to 1 day old.
-as bash -c 'set -e; mkdir -p ~/anvil-accept; cd ~/anvil-accept
+as bash -c 'set -e; export CARGO_INCREMENTAL=0; mkdir -p ~/anvil-accept; cd ~/anvil-accept
 for p in over under; do [ -d $p ] || cargo new -q --vcs none $p; (cd $p && cargo build -q); done
 t=over/target/debug
 for i in $(seq 1 12); do x=$(printf "%016x" $i); mkdir -p $t/.fingerprint/junk$i-$x; : > $t/.fingerprint/junk$i-$x/x
-  touch -a -d "$i days ago" $t/.fingerprint/junk$i-$x/x; truncate -s 100M $t/deps/libjunk$i-$x.rlib; done'
+  touch -a -d "$i days ago" $t/.fingerprint/junk$i-$x/x; truncate -s 100M $t/deps/libjunk$i-$x.rlib; done
+mkdir -p $t/incremental/left-over; truncate -s 100M $t/incremental/left-over/x'
 sz() { du -sb --apparent-size "$h/anvil-accept/$1/target" | cut -f1; }
 b=$(sz over) ub=$(sz under)
 systemctl start anvil-build-cache.service || { echo "FAIL: the service run failed"; rc=1; }
 a=$(sz over) ua=$(sz under)
+[ ! -e "$h/anvil-accept/over/target/debug/incremental" ] && echo "ok: incremental cache removed" || { echo "FAIL: incremental cache still there"; rc=1; }
 echo "over: $b -> $a bytes (cap $cap); under: $ub -> $ua"
 [ "$ua" = "$ub" ] && echo "ok: project under the cap untouched" || { echo "FAIL: under-cap project changed"; rc=1; }
 # cargo-sweep 0.8.0 removes whole artifacts, oldest first, and stops before

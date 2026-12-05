@@ -16,7 +16,7 @@ mode, or the old mode's units and files stay.
 | caddy | dns build lives in `$__rundir` | Caddyfile, snippets, dns files if `tls = "dns"` now | certs, package, ufw rules, `caddy-anvil` | world 80/443 rules (→tailnet) |
 | greptimedb | `data_dir`, bounded by `retention` (TTL); old images removed once unused; a crash loop ends after `max_restarts` | compose project | `data_dir` | — |
 | beszel | hub database (beszel's own retention) | binaries, units, agent state | hub database | the dropped hub/agent keeps running |
-| coding_agents | `~/.cache/tmp`: files 7 days after their last use (daily, tmpfiles.d); each `build_cache_dirs` project near `build_cache_max` (every 15 min, soft: not `incremental/` or final binaries); the rest of the home and rootless images unbounded | agents and cargo-sweep it installed, units, build cache timer, caps, `TMPDIR` script, tmpfiles.d rule, marker, setup checkout | the home and everything in it, nodejs, orca-ide | — |
+| coding_agents | `~/.cache/tmp`: files 7 days after their last use (daily, tmpfiles.d); each `build_cache_dirs` project near `build_cache_max` (every 15 min, soft: not the final binaries; `incremental/` is removed outright); the rest of the home and rootless images unbounded | agents and cargo-sweep it installed, units, build cache timer, caps, `TMPDIR` script, tmpfiles.d rule, marker, setup checkout | the home and everything in it, nodejs, orca-ide | — |
 | updates / apt | apt autoclean every 7 days with `[updates]` | files | packages | — |
 
 Other: journald and auditd use distro limits.

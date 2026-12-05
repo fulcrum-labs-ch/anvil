@@ -70,11 +70,16 @@ directory can fill the root filesystem. With `build_cache_max` set (whole
   `~/.cargo/bin`). anvil does not install Rust: without `cargo` for `agent`
   the apply reports `coding_agents` failed and says so; install Rust as
   `agent` (rustup) and apply again.
-- runs `cargo-sweep sweep --maxsize <cap>` on each project in
-  `build_cache_dirs` every 15 minutes, as `agent`, at nice 19
-  (`anvil-build-cache.timer`; the interval is fixed). A path is a Cargo
-  project root, under `~/` (the agent's home) or absolute; one that does not
-  exist yet is skipped. The cap is per project.
+- runs `cargo-sweep sweep --maxsize <cap>` in each project in
+  `build_cache_dirs` every 15 minutes, as `agent`, at nice 19, inside the
+  agent's capped slice (`anvil-build-cache.timer`; the interval is fixed). A
+  path is a Cargo project root, under `~/` (the agent's home) or absolute;
+  one that does not exist yet is skipped. The cap is per project.
+- turns incremental compilation off for `agent` (`CARGO_INCREMENTAL=0` in
+  the login profile and the Orca server unit) and removes
+  `target/*/incremental` on every run. cargo-sweep never removes that cache,
+  and it can outgrow the cap on its own. The cost: after an edit, that crate
+  is compiled whole instead of in part; dependencies are still reused.
 
 It is a **soft** cap. Leave headroom on the disk for all of these:
 
@@ -82,7 +87,9 @@ It is a **soft** cap. Leave headroom on the disk for all of these:
 |---|---|
 | Between runs | a build can grow past the cap for up to 15 minutes |
 | Lands above the cap | cargo-sweep removes whole artifacts, oldest first by access time, and stops before the one that would take it below the cap: a run ends less than one artifact above it. It can skip a large old artifact and remove smaller newer ones instead |
-| Not removed | `target/*/incremental` and the final binaries in `target/<profile>/` count toward the size but are never removed. If they alone exceed the cap, every run removes all dependency artifacts and the next build starts from scratch: set the cap well above them |
+| Not removed | the final binaries in `target/<profile>/` count toward the size but are never removed: set the cap well above them |
+| Incremental left on | a build started with `CARGO_INCREMENTAL=1`, or from a process that has neither the profile nor the Orca unit's environment, writes the cache again and the next run removes it |
+| Own `target-dir` | cargo-sweep follows the project's `.cargo/config.toml`; the incremental cache is only removed from `<project>/target` |
 | `noatime` mounts | "oldest" is then the oldest built, not the least recently used |
 
 `systemctl list-timers anvil-build-cache.timer` shows the runs,
