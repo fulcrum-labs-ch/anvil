@@ -623,17 +623,20 @@ mod tests {
         for (m, restart) in [
             (
                 module(|_| {}),
-                "systemctl reload-or-restart 'anvil-compose-greptimedb.service' >/dev/null 2>&1 || true",
+                "systemctl reload-or-restart 'anvil-compose-greptimedb.service' >/dev/null 2>&1 || printf 'FAILED: ",
             ),
             (
                 module(|_| {}).engine(Engine::Podman),
-                "systemctl restart 'anvil-greptimedb.service' >/dev/null 2>&1 || true",
+                "systemctl restart 'anvil-greptimedb.service' >/dev/null 2>&1 || printf 'FAILED: ",
             ),
         ] {
             let apply = m.declaration().render_apply();
             let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}\n{apply}"));
             assert!(at("validation or reload failed, reverting") < at(restart));
-            assert!(apply[at(restart)..].starts_with(&format!("{restart}; fi\n  exit 1\n")));
+            // The last put-back line, then the exit.
+            let rest = &apply[at(restart)..];
+            let line = &rest[..rest.find('\n').unwrap()];
+            assert!(line.ends_with(">&2; fi") && rest[line.len()..].starts_with("\n  exit 1\n"));
         }
     }
 

@@ -245,6 +245,15 @@ fn tried_test(unit: &str) -> String {
     format!("[[ \" ${{__ct_tried[*]-}} \" == *\" \"{unit}\" \"* ]]")
 }
 
+/// Tail of a put-back restart: says so when it failed, since the apply's
+/// own FAILED line is about the reload, not about what still runs.
+fn put_back_failed(unit: &str) -> String {
+    format!(
+        "|| printf 'FAILED: %s is still on the configuration that failed: \
+         could not restart it from the restored files\\n' {unit} >&2; fi"
+    )
+}
+
 impl Module for ContainersModule {
     fn id(&self) -> &'static str {
         "containers"
@@ -352,8 +361,9 @@ impl Module for ContainersModule {
             // Only where it was attempted: a failed validation touches nothing.
             put_back.push(format!(
                 "if [ -f {compose} ] && [ -f {unit_file} ] && {tried}; then \
-                 systemctl reload-or-restart {unit} >/dev/null 2>&1 || true; fi",
+                 systemctl reload-or-restart {unit} >/dev/null 2>&1 {failed}",
                 tried = tried_test(&unit),
+                failed = put_back_failed(&unit),
             ));
             // CR17: a project rollback is about to delete is stopped while its
             // unit and compose file still exist, so ExecStop's `down` works.
@@ -496,8 +506,9 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
         // As for compose: back on the unit a failed guard restored.
         put_back.push(format!(
             "if [ -f {file} ] && {tried}; then \
-             systemctl restart {unit} >/dev/null 2>&1 || true; fi",
+             systemctl restart {unit} >/dev/null 2>&1 {failed}",
             tried = tried_test(&unit),
+            failed = put_back_failed(&unit),
         ));
         // Stop while the file exists (the generated unit's ExecStop removes
         // the container); images and volumes are never touched.
@@ -840,6 +851,21 @@ mod tests {
         // A longer name that contains this one is another unit.
         assert_eq!(run(&format!("__ct_tried+=(x{unit})")), "n\n");
 
+        // A restart that fails says which unit, and does not abort the revert.
+        let out = std::process::Command::new("bash")
+            .args([
+                "-euc",
+                &format!("if true; then false {}", put_back_failed(&unit)),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "FAILED: anvil-compose-web.service is still on the configuration that failed: \
+             could not restart it from the restored files\n"
+        );
+
         let p = ComposeProject {
             content: YAML.into(),
             env: Default::default(),
@@ -851,8 +877,9 @@ mod tests {
         let back = d.after_revert.expect("after_revert");
         assert!(
             back.contains(&format!(
-                "&& {}; then systemctl reload-or-restart {unit} >/dev/null 2>&1 || true; fi",
-                tried_test(&unit)
+                "&& {}; then systemctl reload-or-restart {unit} >/dev/null 2>&1 {}",
+                tried_test(&unit),
+                put_back_failed(&unit)
             )),
             "{back}"
         );
