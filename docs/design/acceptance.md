@@ -74,6 +74,7 @@ the environment.
 | `coding-agents.toml` | `--coding-agents` only: `[users]` account `agent` (your key, no sudo) and `[coding_agents]` with two skills (one OpenCode-only), one official Claude plugin, ponytail, context-mode MCP, caps 200% / 4G / 512 tasks |
 | `coding-agents-edit.toml` | the same without `opencode_plugins`: the list hash changes |
 | `coding-agents-docker.toml` | `coding-agents.toml` plus `docker = "rootless"`: the host's engine as `agent` |
+| `coding-agents-cache.toml` | `coding-agents-docker.toml` plus `build_cache_max = "1G"` on two throwaway Cargo projects in `~agent/anvil-accept` |
 
 `restrict_ssh = false` everywhere keeps one plain `ufw allow 22/tcp`. The CIS
 profile alone would switch it to `limit`, and anvil never deletes ufw rules,
@@ -495,8 +496,8 @@ ssh -S $WORK/lifeline.sock -O exit <host>        # at exit, when all gates passe
 
 `scripts/acceptance.sh --coding-agents <sudo-user>@<host>` runs only the
 coding agents checks (docs/design/coding-agents.md §9: 1, 2, 3, 7 without
-`setup`, 8, 9, 10, plus 11, run before 10) as the given user, port `ANVIL_ACCEPT_PORT` (default 22).
-It applies nothing but the three fixtures above, so a box that already runs
+`setup`, 8, 9, 10, plus 11, 12 and 13, run before 10) as the given user, port `ANVIL_ACCEPT_PORT` (default 22).
+It applies nothing but the four fixtures above, so a box that already runs
 other modules keeps its config.
 
 | Step | Pass when |
@@ -508,16 +509,19 @@ other modules keeps its config.
 | 8 | as `agent`: `sudo -n true` fails; can't read the App key, runner credentials, Docker/Podman sockets; can't list `/root`, other homes, runner trees (`/etc/anvil` is 0755 by design; the App key in it is checked); `journalctl --system` empty |
 | 9 | `user-<uid>.slice` shows 2 s CPU/s, 4 GiB, 512 tasks; 700 `sleep`s in a unit in that slice stop at 512 (`pids.events` max rises); a fresh login works |
 | 11 | apply `coding-agents-docker.toml`; in a login shell as `agent`: `DOCKER_HOST` is under `/run/user/<uid>/`, `docker info` reports rootless, `docker run --rm busybox` works, a container with `/etc` mounted can't read `shadow` |
-| 10 | `rollback --only coding_agents` (with the docker fixture): linger, caps drop-in, marker, `anvil-docker-rootless.service` gone, the agent's `/etc/subuid` range gone if anvil added it (kept if `useradd` gave one); `~/.local/bin/claude`, `~/.local/share/claude`, `~/.opencode/bin`, `~/.local/bin/opencode` gone unless they were there before; NodeSource key, source and pin gone; `~/.agents/skills`, `~/.claude` and `/usr/bin/node` kept |
+| 12 | `/etc/tmpfiles.d/anvil-coding-agents.conf` holds the 7d rule for `~agent/.cache/tmp`; `systemd-tmpfiles --clean` on it succeeds and keeps a new file; the same line pointed at a scratch directory with the age cut to 2s removes a 4 s old file and keeps a new one. The 7 days themselves are not exercised (a file's ctime cannot be backdated) |
+| 13 | Without cargo for `agent`: applying `coding-agents-cache.toml` reports `coding_agents` failed with `build_cache_max needs cargo` (skipped if it has cargo). Then rustup (minimal) as `agent`; apply ok, re-apply all ok, `check` 0, `diff` empty; `cargo-sweep 0.8.0` in `~/.cargo/bin`; `anvil-build-cache.timer` enabled and active, its service `User=agent`, `Nice=19`, in `user-<uid>.slice`; the profile sets `CARGO_INCREMENTAL=0`. One start of the service: project `over` (12 sparse 100M artifacts, 12 to 1 days old, 1.2G) ends below 1G + 100M with its `incremental/` and the oldest artifact gone and the newest kept; project `under` is byte-for-byte the same size. cargo-sweep stops less than one artifact **above** the cap, so "under the cap" is not asserted |
+| 10 | `rollback --only coding_agents` (with the cache fixture): the tmpfiles rule, `anvil-build-cache.{timer,service}` and its script gone, the timer inactive, `~/.cargo/bin/cargo-sweep` gone unless it was there before; linger, caps drop-in, marker, `anvil-docker-rootless.service` gone, the agent's `/etc/subuid` range gone if anvil added it (kept if `useradd` gave one); `~/.local/bin/claude`, `~/.local/share/claude`, `~/.opencode/bin`, `~/.local/bin/opencode` gone unless they were there before; NodeSource key, source and pin gone; `~/.agents/skills`, `~/.claude` and `/usr/bin/node` kept |
 
 **Host:** adds the user `agent`, the NodeSource apt source and its Node 24
 (replacing a distro `nodejs`/`npm`), build tools; `agent` installs Claude Code
-and OpenCode in its home. Step 11 installs the host's engine if absent
+and OpenCode in its home. Step 13 installs Rust (rustup, minimal profile) in
+`agent`'s home if it has no cargo, and builds cargo-sweep there. Step 11 installs the host's engine if absent
 (docker-ce + `docker-ce-rootless-extras`, or Podman) and pulls `busybox` as
 `agent`. **Reverted?** Step 10 removes both installs, linger,
 the caps, the rootless unit and id range, and the NodeSource source (the engine
-packages and the agent's images stay); the account, its config/data, `nodejs` and
-the distro packages stay.
+packages and the agent's images stay); the account, its config/data, its
+`~/.rustup` and `~/.cargo`, `nodejs` and the distro packages stay.
 **Lockout risk:** none (no sshd or firewall change).
 
 ## `--hygiene` (alone, on a box in use)
@@ -575,6 +579,7 @@ and dockerd are not touched: the container uses `--log-driver=journald`.
 | 3 | A `systemd-run` unit's line is in `vector_logs` with its `_SYSTEMD_UNIT` (polls up to 10 min: Vector ships the retained journal first) |
 | 4 | A busybox container's line is in `vector_logs` with `CONTAINER_NAME` |
 | 5 | `host_cgroup_cpu_usage_seconds_total` has rows for the container's `system.slice/docker-<id>.scope` and for `ci.slice` (needs `[ci_resources]`); a `logger -p user.err` line matches the errors dashboard's `PRIORITY` filter |
+| 7 (before 6) | apply `--only vector` with `log_rate_limit = 20`: `vector` changed; `vector.toml` has `[transforms.logs_throttle]` between the filter and the remap with `threshold = 20`; `vector validate` passes. A `systemd-run` unit prints 200 lines at once: the journal has all 200, `vector_logs` has between 1 and 20 |
 | 6 | rollback: no `greptimedb` container, compose project, Vector config/unit or dashboard files; `vector` inactive and disabled |
 
 **Host:** pulls busybox 1.37 and GreptimeDB; Vector's package and apt

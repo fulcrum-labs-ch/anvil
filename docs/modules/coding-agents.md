@@ -35,6 +35,8 @@ opencode_mcp = { example-mcp = ["npx", "-y", "example-mcp@latest", "server", "--
 cpu_quota = "400%"
 memory_max = "12G"
 tasks_max = 4096
+build_cache_max = "100G"                   # optional: size cap per Cargo project (below)
+build_cache_dirs = ["~/src/myproject"]
 docker = "rootless"                        # optional: Docker/Podman as agent (below)
 ```
 
@@ -50,11 +52,50 @@ After `anvil apply`:
 | Linger | `agent`'s user manager runs without a login |
 | Caps | everything `agent` runs shares 4 cores, 12 GB, 4096 tasks |
 | `TMPDIR=~/.cache/tmp` | only with `[filesystem] tmp_noexec` |
+| `/etc/tmpfiles.d/anvil-coding-agents.conf` | files in `~agent/.cache/tmp` are removed 7 days after their last use (read, write or change), by the daily `systemd-tmpfiles-clean.timer`. Per file: a long session keeps what it still uses |
 | Rootless Docker or Podman, `DOCKER_HOST` | only with `docker = "rootless"` (below) |
 
 Both agents update themselves (`claude update` works); anvil only checks
 that they run, so an update is never drift. Lists only add; `anvil apply --no-check` refreshes them. A private `setup` repo waits
 until `agent` has a GitHub login (below), then the next apply runs it.
+
+## Build directory cap (`build_cache_max`)
+
+The caps above cover CPU, memory and tasks, not disk: one Rust `target/`
+directory can fill the root filesystem. With `build_cache_max` set (whole
+`G` or `T`; unset = off), anvil
+
+- builds [cargo-sweep](https://github.com/holmgr/cargo-sweep) 0.8.0 as
+  `agent` with its own cargo (`cargo install --locked`, into
+  `~/.cargo/bin`). anvil does not install Rust: without `cargo` for `agent`
+  the apply reports `coding_agents` failed and says so; install Rust as
+  `agent` (rustup) and apply again.
+- runs `cargo-sweep sweep --maxsize <cap>` in each project in
+  `build_cache_dirs` every 15 minutes, as `agent`, at nice 19, inside the
+  agent's capped slice (`anvil-build-cache.timer`; the interval is fixed). A
+  path is a Cargo project root, under `~/` (the agent's home) or absolute;
+  one that does not exist yet is skipped. The cap is per project.
+- turns incremental compilation off for `agent` (`CARGO_INCREMENTAL=0` in
+  the login profile and the Orca server unit) and removes
+  `target/*/incremental` on every run. cargo-sweep never removes that cache,
+  and it can outgrow the cap on its own. The cost: after an edit, that crate
+  is compiled whole instead of in part; dependencies are still reused.
+
+It is a **soft** cap. Leave headroom on the disk for all of these:
+
+| | |
+|---|---|
+| Between runs | a build can grow past the cap for up to 15 minutes |
+| Lands above the cap | cargo-sweep removes whole artifacts, oldest first by access time, and stops before the one that would take it below the cap: a run ends less than one artifact above it. It can skip a large old artifact and remove smaller newer ones instead |
+| Not removed | the final binaries in `target/<profile>/` count toward the size but are never removed: set the cap well above them |
+| Incremental left on | a build started with `CARGO_INCREMENTAL=1`, or from a process that has neither the profile nor the Orca unit's environment, writes the cache again and a later run removes it. A project with a build running (Cargo's build lock is held) keeps its incremental cache for that run; cargo-sweep still runs on it |
+| Own `target-dir` | cargo-sweep follows the project's `.cargo/config.toml`; the incremental cache is only removed from `<project>/target` |
+| `noatime` mounts | "oldest" is then the oldest built, not the least recently used |
+
+`systemctl list-timers anvil-build-cache.timer` shows the runs,
+`journalctl -u anvil-build-cache` what each removed. Unsetting the field
+does not stop a timer that is already installed: roll back first, or
+`systemctl disable --now anvil-build-cache.timer`.
 
 ## Containers (`docker = "rootless"`)
 
@@ -201,7 +242,8 @@ in the Orca app. The phone must be on the tailnet.
 
 `anvil rollback --only coding_agents` removes, if anvil installed them,
 `~/.local/bin/claude`, `~/.local/share/claude` `~/.opencode/bin` and `~/.local/bin/opencode`, plus
-linger, the caps drop-in, the `TMPDIR` script, the marker and the `setup`
+linger, the caps drop-in, the `TMPDIR` script, the `tmpfiles.d` rule, the
+build cache timer with cargo-sweep, the marker and the `setup`
 checkout. With `orca_server`, it stops the server, removes its unit and ufw
 rule, and keeps `orca-ide` installed (`apt purge orca-ide`); roll back
 before removing the table.

@@ -258,7 +258,7 @@ elif [[ $DRY == 0 && $YES == 0 && $HYGIENE == 1 ]]; then
   [[ $answer == "$HOST" ]] || die "not confirmed"
 elif [[ $DRY == 0 && $YES == 0 && $CODING_AGENTS == 1 ]]; then
   echo
-  echo "This adds the user 'agent', Claude Code and OpenCode to $HOST, then rolls coding_agents back."
+  echo "This adds the user 'agent', Claude Code, OpenCode and (for the agent) Rust to $HOST, then rolls coding_agents back."
   read -r -p "Type the host ($HOST) to continue: " answer
   [[ $answer == "$HOST" ]] || die "not confirmed"
 elif [[ $DRY == 0 && $YES == 0 ]]; then
@@ -280,16 +280,17 @@ if [[ $CODING_AGENTS == 1 ]]; then
   CA_PORT=${ANVIL_ACCEPT_PORT:-22}
   host "$LOGIN" "$CA_PORT"
   ca_root() { rsudo "$LOGIN" "$CA_PORT" "$1"; }  # as root; agent-side checks use runuser
-  ca_validate() { local f; for f in coding-agents coding-agents-edit coding-agents-docker; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
+  ca_validate() { local f; for f in coding-agents coding-agents-edit coding-agents-docker coding-agents-cache; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
   step "validate coding-agents fixtures (local)" ca_validate
   gate "doctor ($LOGIN@$CA_PORT)" ff doctor -c "$WORK/coding-agents.toml" --timeout 60
   # What was here before, so rollback is judged against it.
-  CA_HAD_CLAUDE=0 CA_HAD_OPENCODE=0 CA_HAD_SUBIDS=0
+  CA_HAD_CLAUDE=0 CA_HAD_OPENCODE=0 CA_HAD_SUBIDS=0 CA_HAD_SWEEP=0
   ca_has() { ca_root "h=\$(getent passwd agent | cut -d: -f6); [ -n \"\$h\" ] && test -e \"\$h/$1\""; }
   ca_pre() {
     if ca_has .local/bin/claude; then [[ $DRY == 1 ]] || CA_HAD_CLAUDE=1; fi
     if ca_has .opencode/bin/opencode; then [[ $DRY == 1 ]] || CA_HAD_OPENCODE=1; fi
-    note "before: agent's claude=$CA_HAD_CLAUDE, opencode=$CA_HAD_OPENCODE"
+    if ca_has .cargo/bin/cargo-sweep; then [[ $DRY == 1 ]] || CA_HAD_SWEEP=1; fi
+    note "before: agent's claude=$CA_HAD_CLAUDE, opencode=$CA_HAD_OPENCODE, cargo-sweep=$CA_HAD_SWEEP"
   }
   step "record the agent's pre-existing claude/opencode" ca_pre
 
@@ -455,15 +456,109 @@ CAEOF
   }
   step "11. docker = rootless: DOCKER_HOST, docker run as the agent, container root is not host root" ca_docker
 
+  # 12. The temp directory's age rule (#83). ctime cannot be backdated, so
+  # the 7 days themselves are not exercised: the shipped rule must parse and
+  # keep a new file, and the same line on a scratch directory with the age
+  # cut to 2s must remove an old file and keep a new one.
+  CA_TMPFILES=$(cat <<'CAEOF'
+h=$(getent passwd agent | cut -d: -f6) rc=0 f=/etc/tmpfiles.d/anvil-coding-agents.conf
+grep -qxF "e \"$h/.cache/tmp\" - - - 7d" "$f" && echo "ok: rule for $h/.cache/tmp, 7d" || { echo "FAIL: $f:"; cat "$f"; rc=1; }
+runuser -u agent -- mkdir -p "$h/.cache/tmp"
+runuser -u agent -- touch "$h/.cache/tmp/anvil-accept-new"
+systemd-tmpfiles --clean "$f" || { echo "FAIL: systemd-tmpfiles --clean $f"; rc=1; }
+[ -e "$h/.cache/tmp/anvil-accept-new" ] && echo "ok: shipped rule keeps a new file" || { echo "FAIL: new file removed"; rc=1; }
+rm -f "$h/.cache/tmp/anvil-accept-new"
+s=$(mktemp -d) t=$(mktemp --suffix=.conf)
+sed -e "s|\"$h/.cache/tmp\"|\"$s\"|" -e 's/ 7d$/ 2s/' "$f" > "$t"
+touch "$s/old"; sleep 4; touch "$s/new"
+systemd-tmpfiles --clean "$t"
+[ ! -e "$s/old" ] && echo "ok: same rule at 2s removes the old file" || { echo "FAIL: old file kept"; rc=1; }
+[ -e "$s/new" ] && echo "ok: ... and keeps the new one" || { echo "FAIL: new file removed"; rc=1; }
+rm -rf "$s" "$t"
+exit $rc
+CAEOF
+)
+  step "12. tmpfiles.d rule for ~agent/.cache/tmp: parses, keeps new files, removes old ones (age cut to 2s on a scratch dir)" ca_root "$CA_TMPFILES"
+
+  # 13. build_cache_max (#83): without cargo the apply says so; with it,
+  # cargo-sweep 0.8.0 is installed and one run of the timer's service brings
+  # an over-cap project down and leaves an under-cap one alone.
+  ca_has_cargo() { ca_root 'h=$(getent passwd agent | cut -d: -f6); runuser -u agent -- env -i HOME="$h" PATH="$h/.cargo/bin:/usr/bin:/bin" cargo --version >/dev/null 2>&1'; }
+  ca_cache_no_cargo() {
+    if [[ $DRY == 0 ]] && ca_has_cargo; then note "agent already has cargo: not checked"; return 0; fi
+    ff apply -c "$WORK/coding-agents-cache.toml" --output json --timeout "$TIMEOUT" > "$WORK/ca-nocargo.json" || true
+    show_modules "$WORK/ca-nocargo.json"
+    assert_status "$WORK/ca-nocargo.json" coding_agents failed || return 1
+    [[ $DRY == 1 ]] || grep -q 'build_cache_max needs cargo' "$WORK/ca-nocargo.json" || { note "no 'needs cargo' message"; return 1; }
+  }
+  step "13. build_cache_max without cargo: coding_agents fails and says so" ca_cache_no_cargo
+  CA_RUSTUP=$(cat <<'CAEOF'
+h=$(getent passwd agent | cut -d: -f6)
+as() { runuser -u agent -- env -i HOME="$h" PATH="$h/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@" </dev/null; }
+as cargo --version 2>/dev/null && exit 0
+# TMPDIR: rustup-init runs what it downloads, and /tmp may be noexec.
+as bash -c 'set -o pipefail; mkdir -p "$HOME/.cache/tmp"; export TMPDIR="$HOME/.cache/tmp"
+curl --proto =https --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path' >/dev/null
+as cargo --version
+CAEOF
+)
+  step "13. Rust for the agent (rustup, minimal profile) unless it has cargo" ca_root "$CA_RUSTUP"
+  step "13. apply coding-agents-cache (build_cache_max = 1G, two projects)" apply_ok coding-agents-cache.toml ca-cache
+  step "13. idempotent: re-apply ok, check 0, diff empty" converged coding-agents-cache.toml ca-cache
+  CA_CACHE=$(cat <<'CAEOF'
+h=$(getent passwd agent | cut -d: -f6) rc=0 cap=$((1 << 30)) art=$((100 << 20))
+as() { runuser -u agent -- env -i HOME="$h" PATH="$h/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@" </dev/null; }
+[ "$(as cargo-sweep --version)" = "cargo-sweep 0.8.0" ] && echo "ok: cargo-sweep 0.8.0 in ~/.cargo/bin" || { echo "FAIL: cargo-sweep version"; rc=1; }
+systemctl is-enabled --quiet anvil-build-cache.timer && systemctl is-active --quiet anvil-build-cache.timer \
+  && echo "ok: timer enabled and active" || { echo "FAIL: anvil-build-cache.timer"; rc=1; }
+systemctl show anvil-build-cache.service -p User -p Nice | sort | tr '\n' ' ' | grep -q 'Nice=19 User=agent' \
+  && echo "ok: service runs as agent, nice 19" || { echo "FAIL: service User/Nice"; rc=1; }
+[ "$(systemctl show anvil-build-cache.service -p Slice --value)" = "user-$(id -u agent).slice" ] \
+  && echo "ok: service in the agent's capped slice" || { echo "FAIL: service Slice"; rc=1; }
+grep -qx '  export CARGO_INCREMENTAL=0' /etc/profile.d/anvil-coding-agents.sh \
+  && echo "ok: profile turns incremental off" || { echo "FAIL: CARGO_INCREMENTAL not in the profile"; rc=1; }
+# Two projects; `over` gets 12 old 100M (sparse) artifacts, 12 days to 1 day old.
+as bash -c 'set -e; export CARGO_INCREMENTAL=0; mkdir -p ~/anvil-accept; cd ~/anvil-accept
+for p in over under; do [ -d $p ] || cargo new -q --vcs none $p; (cd $p && cargo build -q); done
+t=over/target/debug
+for i in $(seq 1 12); do x=$(printf "%016x" $i); mkdir -p $t/.fingerprint/junk$i-$x; : > $t/.fingerprint/junk$i-$x/x
+  touch -a -d "$i days ago" $t/.fingerprint/junk$i-$x/x; truncate -s 100M $t/deps/libjunk$i-$x.rlib; done
+mkdir -p $t/incremental/left-over; truncate -s 100M $t/incremental/left-over/x'
+sz() { du -sb --apparent-size "$h/anvil-accept/$1/target" | cut -f1; }
+# Cargo creates an empty incremental/ even with incremental off; the service removes it.
+as rm -rf "$h/anvil-accept/under/target/debug/incremental"
+b=$(sz over) ub=$(sz under)
+systemctl start anvil-build-cache.service || { echo "FAIL: the service run failed"; rc=1; }
+a=$(sz over) ua=$(sz under)
+[ ! -e "$h/anvil-accept/over/target/debug/incremental" ] && echo "ok: incremental cache removed" || { echo "FAIL: incremental cache still there"; rc=1; }
+echo "over: $b -> $a bytes (cap $cap); under: $ub -> $ua"
+[ "$ua" = "$ub" ] && echo "ok: project under the cap untouched" || { echo "FAIL: under-cap project changed"; rc=1; }
+# cargo-sweep 0.8.0 removes whole artifacts, oldest first, and stops before
+# the one that would take it below the cap: it ends less than one artifact above.
+[ "$a" -lt "$b" ] && [ "$a" -le $((cap + art)) ] && echo "ok: over-cap project within one artifact of the cap" || { echo "FAIL: over-cap project not swept to the cap"; rc=1; }
+d="$h/anvil-accept/over/target/debug/deps"
+[ ! -e "$d/libjunk12-$(printf '%016x' 12).rlib" ] && [ -e "$d/libjunk1-$(printf '%016x' 1).rlib" ] \
+  && echo "ok: oldest artifact gone, newest kept" || { echo "FAIL: not oldest-first"; rc=1; }
+exit $rc
+CAEOF
+)
+  step "13. cargo-sweep 0.8.0, timer, one run: over-cap project swept to the cap oldest-first, under-cap one untouched" ca_root "$CA_CACHE"
+
   # 10. Rollback: installs gone, home kept.
   ca_rollback() {
-    rollback_only coding-agents-docker.toml ca-rollback coding_agents || return 1
-    ca_root "had_claude=$CA_HAD_CLAUDE had_opencode=$CA_HAD_OPENCODE had_subids=$CA_HAD_SUBIDS
+    rollback_only coding-agents-cache.toml ca-rollback coding_agents || return 1
+    ca_root "had_claude=$CA_HAD_CLAUDE had_opencode=$CA_HAD_OPENCODE had_subids=$CA_HAD_SUBIDS had_sweep=$CA_HAD_SWEEP
 $(cat <<'CAEOF'
 U=$(id -u agent) h=$(getent passwd agent | cut -d: -f6) rc=0
 gone() { if [ -e "$1" ]; then echo "FAIL: $1 still there"; rc=1; else echo "ok: $1 gone"; fi; }
 gone /var/lib/systemd/linger/agent; gone "/etc/systemd/system/user-$U.slice.d/99-anvil-coding-agents.conf"
 gone /etc/systemd/user/anvil-docker-rootless.service
+gone /etc/tmpfiles.d/anvil-coding-agents.conf
+gone /etc/systemd/system/anvil-build-cache.timer; gone /etc/systemd/system/anvil-build-cache.service
+gone /usr/local/libexec/anvil/coding-agents-build-cache.sh
+if systemctl is-active --quiet anvil-build-cache.timer; then echo "FAIL: build cache timer still active"; rc=1; else echo "ok: build cache timer stopped"; fi
+[ "$had_sweep" = 1 ] || gone "$h/.cargo/bin/cargo-sweep"
+runuser -u agent -- rm -rf "$h/anvil-accept"
 if grep -q '^agent:' /etc/subuid; then
   if [ "$had_subids" = 1 ]; then echo "ok: agent's own subordinate ids kept"; else echo "FAIL: agent's subordinate ids kept"; rc=1; fi
 elif [ "$had_subids" = 1 ]; then echo "FAIL: agent's pre-existing subordinate ids removed"; rc=1
@@ -478,7 +573,7 @@ exit $rc
 CAEOF
 )"
   }
-  step "10. rollback: agent binaries, linger, drop-in, rootless engine, NodeSource source gone; config, data, nodejs kept" ca_rollback
+  step "10. rollback: agent binaries, cargo-sweep, linger, drop-in, tmpfiles rule, build cache timer, rootless engine, NodeSource source gone; config, data, nodejs kept" ca_rollback
   CLEAN_EXIT=1
   exit 0
 fi
@@ -744,8 +839,31 @@ docker run -d --name $MO_CTR --log-driver=journald $MO_IMG sh -c 'echo anvil-mon
   step "5. ... matches the errors dashboard's filter" mo_poll "err line" \
     "SELECT count(*) FROM vector_logs WHERE message = 'anvil-monitoring-err-$MO_TAG' AND \"PRIORITY\" IN ('0', '1', '2', '3')"
 
+  # 7. log_rate_limit (#83), applied only now: Vector has caught up with the
+  # retained journal, which the limit would otherwise cut too.
+  MO_LIMIT=20
+  { cat "$WORK/monitoring.toml"; printf 'log_rate_limit = %s\n' "$MO_LIMIT"; } > "$WORK/monitoring-limit.toml"
+  chmod 0600 "$WORK/monitoring-limit.toml"
+  mo_limit() {
+    ff apply -c "$WORK/monitoring-limit.toml" --only vector --output json --timeout "$TIMEOUT" > "$WORK/mo-limit.json" || true
+    show_modules "$WORK/mo-limit.json"; assert_status "$WORK/mo-limit.json" vector changed || return 1
+    mo_root "set +o pipefail; c=/etc/vector/vector.toml
+q=\$(grep -n '^\[transforms.journald_quiet\]' \$c | cut -d: -f1) t=\$(grep -n '^\[transforms.logs_throttle\]' \$c | cut -d: -f1) r=\$(grep -n '^\[transforms.logs_time\]' \$c | cut -d: -f1)
+[ -n \"\$t\" ] && [ \"\$q\" -lt \"\$t\" ] && [ \"\$t\" -lt \"\$r\" ] || { echo 'FAIL: no throttle between filter and remap'; exit 1; }
+grep -qx 'threshold = $MO_LIMIT' \$c || { echo 'FAIL: threshold'; exit 1; }
+vector validate --no-environment \$c >/dev/null && echo 'ok: throttle between filter and remap, vector validate passes'"
+  }
+  step "7. log_rate_limit = $MO_LIMIT: vector changed, throttle in vector.toml, validates" mo_limit
+  step "7. a unit logs 200 lines at once" mo_root "systemd-run --quiet --wait --unit=anvil-monitoring-flood-$MO_TAG bash -c 'for i in \$(seq 200); do echo anvil-monitoring-flood-$MO_TAG; done'"
+  step "7. ... some arrive" mo_poll "flood lines" "SELECT count(*) FROM vector_logs WHERE message = 'anvil-monitoring-flood-$MO_TAG'"
+  step "7. ... and no more than $MO_LIMIT, while the journal has all 200" mo_root "set +o pipefail
+sleep 30
+n=\$(curl -fsS -X POST $MO_SQL --data-urlencode $(quote "sql=SELECT count(*) FROM vector_logs WHERE message = 'anvil-monitoring-flood-$MO_TAG'") | grep -o '\"rows\":\[\[[0-9]*' | grep -o '[0-9]*\$')
+j=\$(journalctl -q -u anvil-monitoring-flood-$MO_TAG.service -o cat | grep -cx anvil-monitoring-flood-$MO_TAG)
+echo \"shipped \$n of \$j journal lines (limit $MO_LIMIT)\"; [ \"\$n\" -gt 0 ] && [ \"\$n\" -le $MO_LIMIT ] && [ \"\$j\" = 200 ]"
+
   mo_rollback() {
-    rollback_only monitoring.toml mo-rollback greptimedb,vector || return 1
+    rollback_only monitoring-limit.toml mo-rollback greptimedb,vector || return 1
     mo_root "rc=0
 ! docker container inspect greptimedb >/dev/null 2>&1 || { echo 'FAIL: greptimedb container still there'; rc=1; }
 for f in /etc/anvil/compose/greptimedb /etc/systemd/system/anvil-compose-greptimedb.service /etc/vector/vector.toml /etc/systemd/system/vector.service /etc/anvil/greptimedb-dashboards; do

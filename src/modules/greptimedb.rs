@@ -4,8 +4,14 @@
 //! `listen_address` and a data directory that is not world-writable.
 //!
 //! The compose unit is `Wants=docker.service` (not `Requires=`), so a dockerd
-//! restart no longer restarts GreptimeDB; `restart: always` replaces the old
-//! unit's `Restart=always`. The container keeps its old name (`greptimedb`).
+//! restart no longer restarts GreptimeDB; the compose restart policy replaces
+//! the old unit's `Restart=always`. The container keeps its old name
+//! (`greptimedb`).
+//!
+//! `max_restarts` ends a crash loop (#83). Docker: `on-failure:<n>`, whose
+//! count only a manual start resets (never a long run), so the container is
+//! probed and apply ups it again. Podman: systemd's start limit over a day,
+//! reset by apply.
 //!
 //! `data_dir` reaches the shell only via [`shell_escape`] (R55) and the
 //! compose file as a single-quoted YAML scalar with `$` doubled. Ports, image
@@ -122,7 +128,7 @@ impl GreptimedbModule {
              \x20   image: \"greptime/greptimedb:{version}\"\n\
              \x20   container_name: {NAME}\n\
              {cgroup}\
-             \x20   restart: always\n\
+             \x20   restart: {restart}\n\
              \x20   userns_mode: host\n\
              \x20   ports:\n\
              \x20     - \"{bind}:{http}:4000\"\n\
@@ -134,6 +140,10 @@ impl GreptimedbModule {
              \x20   command: [standalone, start, --http-addr, \"0.0.0.0:4000\", --rpc-addr, \"0.0.0.0:4001\", \
              --mysql-addr, \"0.0.0.0:4002\", --postgres-addr, \"0.0.0.0:4003\", --data-home, /greptimedb_data]\n\
              {mem}",
+            restart = match c.max_restarts {
+                0 => "always".to_string(),
+                n => format!("\"on-failure:{n}\""),
+            },
             mem = c
                 .memory_max
                 .as_ref()
@@ -163,6 +173,7 @@ impl GreptimedbModule {
             "# Managed by anvil — do not edit by hand\n\
              [Unit]\n\
              Description=GreptimeDB (anvil-managed)\n\
+             {limit}\
              \n\
              [Container]\n\
              Image=docker.io/greptime/greptimedb:{version}\n\
@@ -182,6 +193,15 @@ impl GreptimedbModule {
              \n\
              [Install]\n\
              WantedBy=multi-user.target\n",
+            // Burst counts starts, the first included. A day: a database that
+            // runs for minutes before each kill must still add up.
+            limit = match c.max_restarts {
+                0 => String::new(),
+                n => format!(
+                    "StartLimitIntervalSec=1d\nStartLimitBurst={}\n",
+                    u32::from(n) + 1
+                ),
+            },
             // Quadlet runs the container in the unit's cgroup (split), so the
             // unit's cap is the container's on every Podman >= 4.4.
             mem = c
@@ -321,6 +341,19 @@ done
     }
 }
 
+/// The compose unit is a oneshot that stays active when Docker gave up on
+/// the container (`max_restarts`), so drift is read from the container; the
+/// reload's `up -d` starts it and resets Docker's count.
+fn container_running() -> ManagedCommand {
+    ManagedCommand::new(
+        "greptimedb container running",
+        format!(
+            "[ \"$(docker container inspect -f '{{{{.State.Running}}}}' {NAME} 2>/dev/null)\" = true ]"
+        ),
+        format!("{}=1", containers::compose_up_flag(0)),
+    )
+}
+
 /// Probe-visible drift while the pre-CR9 unit exists; the guard migrates it.
 fn legacy_unit_absent() -> ManagedCommand {
     ManagedCommand::new(
@@ -395,6 +428,12 @@ impl Module for GreptimedbModule {
             decl.module_id = NAME.into();
             if let Some(g) = decl.reload.as_mut() {
                 g.describe = "greptimedb quadlet".into();
+                // A unit that hit its start limit refuses a start until reset.
+                g.reload = format!(
+                    "systemctl reset-failed {} >/dev/null 2>&1 || true\n{}",
+                    shell_escape(&containers::quadlet_unit(NAME)),
+                    g.reload
+                );
             }
             if let Some(g) = self.upgrade_guard("podman") {
                 decl.commands.insert(0, g);
@@ -417,6 +456,7 @@ impl Module for GreptimedbModule {
             .in_apps_slice(self.in_apps_slice)
             .single()
             .command(self.ensure_data_dir())
+            .command(container_running())
             .command(legacy_unit_absent())
             .command_file(UNIT_PATH)
             .rollback_script(restart_legacy());
@@ -447,6 +487,7 @@ mod tests {
             version: "v0.9.5".into(),
             retention: None,
             memory_max: None,
+            max_restarts: 5,
             order_override: Default::default(),
         };
         mutate(&mut cfg);
@@ -508,7 +549,7 @@ mod tests {
         assert!(y.contains("image: \"greptime/greptimedb:v1.2.3\"\n"));
         assert!(y.contains("container_name: greptimedb\n"));
         assert!(
-            y.contains("restart: always\n"),
+            y.contains("restart: \"on-failure:5\"\n"),
             "the oneshot unit does not supervise"
         );
         assert!(y.contains("userns_mode: host\n"));
@@ -542,7 +583,7 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
-            r#"[["standalone", "start", "--http-addr", "0.0.0.0:4000", "--rpc-addr", "0.0.0.0:4001", "--mysql-addr", "0.0.0.0:4002", "--postgres-addr", "0.0.0.0:4003", "--data-home", "/greptimedb_data"], ["127.0.0.1:4000:4000", "127.0.0.1:4001:4001", "127.0.0.1:4002:4002", "127.0.0.1:4003:4003"], ["/srv/it's$$x:/greptimedb_data"], "always"]"#
+            r#"[["standalone", "start", "--http-addr", "0.0.0.0:4000", "--rpc-addr", "0.0.0.0:4001", "--mysql-addr", "0.0.0.0:4002", "--postgres-addr", "0.0.0.0:4003", "--data-home", "/greptimedb_data"], ["127.0.0.1:4000:4000", "127.0.0.1:4001:4001", "127.0.0.1:4002:4002", "127.0.0.1:4003:4003"], ["/srv/it's$$x:/greptimedb_data"], "on-failure:5"]"#
         );
     }
 
@@ -556,6 +597,75 @@ mod tests {
         assert!(m
             .quadlet_content()
             .contains("[Service]\nRestart=always\nMemoryMax=2G\n\n[Install]"));
+    }
+
+    #[test]
+    fn max_restarts_stops_a_crash_loop_on_both_engines() {
+        // Docker counts restarts since the last manual start, however long
+        // each run was; systemd counts starts (the first one included).
+        let m = module(|c| c.max_restarts = 3);
+        assert!(m
+            .compose_content()
+            .contains("\x20   restart: \"on-failure:3\"\n"));
+        assert!(m.quadlet_content().contains(
+            "[Unit]\nDescription=GreptimeDB (anvil-managed)\nStartLimitIntervalSec=1d\nStartLimitBurst=4\n\n[Container]"
+        ));
+        let off = module(|c| c.max_restarts = 0);
+        assert!(off.compose_content().contains("\x20   restart: always\n"));
+        assert!(!off.quadlet_content().contains("StartLimit"));
+        let max = module(|c| c.max_restarts = u16::MAX).quadlet_content();
+        assert!(max.contains("StartLimitBurst=65536\n"), "{max}");
+    }
+
+    #[test]
+    fn a_failed_reload_puts_the_container_back_on_the_restored_files() {
+        // E.g. the dashboards import fails after `max_restarts` recreated it.
+        for (m, restart) in [
+            (
+                module(|_| {}),
+                "systemctl reload-or-restart 'anvil-compose-greptimedb.service' >/dev/null 2>&1 || printf 'FAILED: ",
+            ),
+            (
+                module(|_| {}).engine(Engine::Podman),
+                "systemctl restart 'anvil-greptimedb.service' >/dev/null 2>&1 || printf 'FAILED: ",
+            ),
+        ] {
+            let apply = m.declaration().render_apply();
+            let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}\n{apply}"));
+            assert!(at("validation or reload failed, reverting") < at(restart));
+            // The last put-back line, then the exit.
+            let rest = &apply[at(restart)..];
+            let line = &rest[..rest.find('\n').unwrap()];
+            assert!(line.ends_with(">&2; fi") && rest[line.len()..].starts_with("\n  exit 1\n"));
+        }
+    }
+
+    #[test]
+    fn apply_starts_a_container_that_gave_up() {
+        // Docker: the oneshot unit stays active when the container stopped
+        // for good, so the container itself is probed.
+        let d = module(|_| {}).declaration();
+        let running =
+            "[ \"$(docker container inspect -f '{{.State.Running}}' greptimedb 2>/dev/null)\" = true ]";
+        assert!(d.render_probe().contains(running));
+        let apply = d.render_apply();
+        let flag = apply.find("__compose_up_0=1").expect("flag");
+        let up = apply
+            .find("if [ \"${__compose_up_0:-0}\" = 1 ]")
+            .expect("reload gate");
+        assert!(flag < up, "{apply}");
+        // Podman: a unit that hit its start limit refuses a start until reset.
+        let apply = module(|_| {})
+            .engine(Engine::Podman)
+            .declaration()
+            .render_apply();
+        let reset = apply
+            .find("systemctl reset-failed 'anvil-greptimedb.service' >/dev/null 2>&1 || true")
+            .expect("reset-failed");
+        let restart = apply
+            .find("systemctl restart 'anvil-greptimedb.service'")
+            .expect("restart");
+        assert!(reset < restart, "{apply}");
     }
 
     #[test]

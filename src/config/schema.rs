@@ -1105,6 +1105,10 @@ pub struct GreptimedbSection {
     /// Container memory limit, e.g. `"2G"` (K/M/G/T). Unset: none.
     #[serde(default)]
     pub memory_max: Option<String>,
+    /// Failed restarts after which the container stays stopped until the
+    /// next apply or reboot. `0`: no limit.
+    #[serde(default = "GreptimedbSection::d_max_restarts")]
+    pub max_restarts: u16,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -1130,6 +1134,9 @@ impl GreptimedbSection {
     }
     fn d_version() -> String {
         "v1.3.0".into()
+    }
+    fn d_max_restarts() -> u16 {
+        5
     }
 }
 
@@ -1157,6 +1164,10 @@ pub struct VectorSection {
     /// user slices. `[]`: every cgroup.
     #[serde(default = "VectorSection::d_cgroups_include")]
     pub cgroups_include: Vec<String>,
+    /// Journal lines shipped per systemd unit per minute; the rest are
+    /// dropped before GreptimeDB (the journal keeps them). `0`: no limit.
+    #[serde(default)]
+    pub log_rate_limit: u32,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -1890,6 +1901,13 @@ pub struct CodingAgentsSection {
     pub memory_max: Option<String>,
     #[serde(default)]
     pub tasks_max: Option<u32>,
+    /// Size cap per Cargo project in `build_cache_dirs`, e.g. `"100G"`
+    /// (whole G or T), kept by a cargo-sweep timer. Unset: off.
+    #[serde(default)]
+    pub build_cache_max: Option<String>,
+    /// Cargo project roots: `~/…` (the agent's home) or absolute.
+    #[serde(default)]
+    pub build_cache_dirs: Vec<String>,
     /// `"none"` or `"rootless"`: the host's engine, rootless as the user.
     #[serde(default = "CodingAgentsSection::d_docker")]
     pub docker: String,
@@ -2150,6 +2168,7 @@ jwt_secret = "j"
         let v: VectorSection = empty();
         assert_eq!(v.greptimedb_host, "127.0.0.1");
         assert_eq!(v.db_name, "public");
+        assert_eq!(v.log_rate_limit, 0, "off until a default is measured");
     }
 
     // The default *values* below are the hardening contract shipped to every
@@ -2252,6 +2271,7 @@ jwt_secret = "j"
     #[test]
     fn greptimedb_and_vector_defaults_are_pinned() {
         let g: GreptimedbSection = empty();
+        assert_eq!(g.max_restarts, 5);
         assert_eq!(g.http_port, 4000);
         assert_eq!(g.grpc_port, 4001);
         assert_eq!(g.mysql_port, 4002);

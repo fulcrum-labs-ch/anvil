@@ -14,8 +14,9 @@ mode, or the old mode's units and files stay.
 | containers | old images removed after a tag change once unused; Podman logs 10m | units, files; `down` without `-v` | volumes, images | compose units (docker→podman) |
 | forgejo | old image removed after a version bump once unused; logs capped | service, config, binary it installed | `/var/lib/forgejo`, image | compose files and image (→native); binary (→compose) |
 | caddy | dns build lives in `$__rundir` | Caddyfile, snippets, dns files if `tls = "dns"` now | certs, package, ufw rules, `caddy-anvil` | world 80/443 rules (→tailnet) |
-| greptimedb | `data_dir`, bounded by `retention` (TTL); old images removed once unused | compose project | `data_dir` | — |
+| greptimedb | `data_dir`, bounded by `retention` (TTL); old images removed once unused; a crash loop ends after `max_restarts` | compose project | `data_dir` | — |
 | beszel | hub database (beszel's own retention) | binaries, units, agent state | hub database | the dropped hub/agent keeps running |
+| coding_agents | `~/.cache/tmp`: files 7 days after their last use (daily, tmpfiles.d); each `build_cache_dirs` project near `build_cache_max` (every 15 min, soft: not the final binaries; `incremental/` is removed outright); the rest of the home and rootless images unbounded | agents and cargo-sweep it installed, units, build cache timer, caps, `TMPDIR` script, tmpfiles.d rule, marker, setup checkout | the home and everything in it, nodejs, orca-ide | — |
 | updates / apt | apt autoclean every 7 days with `[updates]` | files | packages | — |
 
 Other: journald and auditd use distro limits.

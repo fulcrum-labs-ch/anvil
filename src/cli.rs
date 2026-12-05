@@ -4064,10 +4064,15 @@ login_server = "https://headscale.example.com"
 
 [greptimedb]
 # retention = "30d"                        # TTL on every database at apply; needs version >= "v0.12.0"
+# memory_max: leave headroom. After a large ingest the database can need more
+# memory to start than it uses in steady state; below that it is killed on
+# every start. Unset = no limit.
 memory_max = "2G"                          # container memory limit
+max_restarts = 5                           # failed restarts until it stays stopped (next apply or reboot starts it); 0 = no limit
 
 [vector]
 greptimedb_host = "127.0.0.1"
+log_rate_limit = 0                         # lines shipped per systemd unit per minute; 0 = no limit (the journal keeps every line)
 cgroups_include = ["system.slice/docker-*.scope", "ci.slice/**", "apps.slice/**", "user.slice/user-*.slice", "system.slice/*.service"]  # CPU/memory per container, CI, apps, user, service; [] = all
 
 # [tls] above already binds 80/443; with it gone, drop the ports and ca.
@@ -4202,6 +4207,8 @@ opencode_mcp = { example-mcp = ["npx", "-y", "example-mcp@latest", "server", "--
 cpu_quota = "400%"                         # caps on everything the agent runs
 memory_max = "12G"
 tasks_max = 4096
+build_cache_max = "100G"                   # soft cap per Cargo project below (cargo-sweep 0.8.0, every 15 min); the agent needs cargo. Unset = off
+build_cache_dirs = ["~/src/myproject"]     # Cargo project roots; ~/ = the agent's home
 docker = "rootless"                        # the host's engine as the agent (DOCKER_HOST set); or "none"
 # Remote Orca Server as the agent: phone and laptop pair over the tailnet
 # (needs [tailscale] + [firewall]); pairing steps in docs/modules/coding-agents.md.

@@ -223,6 +223,11 @@ pub(super) fn env_escape(v: &str) -> String {
         .replace('$', "\\$")
 }
 
+/// Set to 1 by a command to make the reload (re)start the `i`th project.
+pub(super) fn compose_up_flag(i: usize) -> String {
+    format!("__compose_up_{i}")
+}
+
 /// True (exit 0) when any file under `name`'s directory or its unit was
 /// created or modified this run. No `grep -q` in a pipe (§ bash gate).
 fn changed_test(name: &str) -> String {
@@ -231,6 +236,21 @@ fn changed_test(name: &str) -> String {
          \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *{unit}* ]]",
         dir = shell_escape(&project_dir(name)),
         unit = shell_escape(&unit_path(name)),
+    )
+}
+
+/// True when this run's reload got as far as (re)starting `unit` (an
+/// escaped unit name); the reload records it in `__ct_tried` just before.
+fn tried_test(unit: &str) -> String {
+    format!("[[ \" ${{__ct_tried[*]-}} \" == *\" \"{unit}\" \"* ]]")
+}
+
+/// Tail of a put-back restart: says so when it failed, since the apply's
+/// own FAILED line is about the reload, not about what still runs.
+fn put_back_failed(unit: &str) -> String {
+    format!(
+        "|| printf 'FAILED: %s is still on the configuration that failed: \
+         could not restart it from the restored files\\n' {unit} >&2; fi"
     )
 }
 
@@ -267,6 +287,7 @@ impl Module for ContainersModule {
 
         let mut validate = Vec::new();
         let mut reload = vec!["systemctl daemon-reload".to_string()];
+        let mut put_back = vec!["systemctl daemon-reload >/dev/null 2>&1 || true".to_string()];
         for (i, (name, p)) in self.cfg.compose.iter().enumerate() {
             let dir = shell_escape(&project_dir(name));
             let compose = shell_escape(&compose_path(name));
@@ -277,7 +298,7 @@ impl Module for ContainersModule {
             let project = shell_escape(name);
             // "start/reload this project"; by index, as `-` is not valid in a
             // variable name and `a-b`/`a_b` must not share a flag.
-            let flag = format!("__compose_up_{i}");
+            let flag = compose_up_flag(i);
 
             let mut part = Declaration::new("containers")
                 .command(ManagedCommand::new(
@@ -332,8 +353,17 @@ impl Module for ContainersModule {
             validate.extend(checks.iter().cloned());
             reload.push(format!(
                 "if [ -f {unit_file} ]; then systemctl enable {unit} >/dev/null 2>&1 || true; \
-                 if [ \"${{{flag}:-0}}\" = 1 ] || {changed}; then systemctl reload-or-restart {unit}; fi; fi",
+                 if [ \"${{{flag}:-0}}\" = 1 ] || {changed}; then __ct_tried+=({unit}); systemctl reload-or-restart {unit}; fi; fi",
                 changed = changed_test(name),
+            ));
+            // The reload above may have recreated the containers from files a
+            // failed guard then takes back: start them from the restored ones.
+            // Only where it was attempted: a failed validation touches nothing.
+            put_back.push(format!(
+                "if [ -f {compose} ] && [ -f {unit_file} ] && {tried}; then \
+                 systemctl reload-or-restart {unit} >/dev/null 2>&1 {failed}",
+                tried = tried_test(&unit),
+                failed = put_back_failed(&unit),
             ));
             // CR17: a project rollback is about to delete is stopped while its
             // unit and compose file still exist, so ExecStop's `down` works.
@@ -394,13 +424,13 @@ impl Module for ContainersModule {
                 )
             })
             .collect();
-        super::prune_superseded(decl, "compose", "docker", &refs.join("; ")).guarded_reload(
-            ReloadGuard {
+        super::prune_superseded(decl, "compose", "docker", &refs.join("; "))
+            .guarded_reload(ReloadGuard {
                 describe: "compose projects".into(),
                 validate: validate.join(" && "),
                 reload: reload.join("\n"),
-            },
-        )
+            })
+            .after_revert(put_back.join("\n"))
     }
 }
 
@@ -450,6 +480,7 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
     decl = decl.command(ensure_engine(Engine::Podman, false));
     let mut validate = Vec::new();
     let mut reload = vec!["systemctl daemon-reload".to_string()];
+    let mut put_back = vec!["systemctl daemon-reload >/dev/null 2>&1 || true".to_string()];
     for (i, name) in cfg.quadlet.keys().enumerate() {
         let file = shell_escape(&quadlet_path(name));
         let unit = shell_escape(&quadlet_unit(name));
@@ -470,7 +501,14 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
         validate.push(converts.clone());
         reload.push(format!(
             "if [ -f {file} ] && {{ [ \"${{{flag}:-0}}\" = 1 ] || [[ \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *{file}* ]]; }}; then \
-             systemctl restart {unit}; fi"
+             __ct_tried+=({unit}); systemctl restart {unit}; fi"
+        ));
+        // As for compose: back on the unit a failed guard restored.
+        put_back.push(format!(
+            "if [ -f {file} ] && {tried}; then \
+             systemctl restart {unit} >/dev/null 2>&1 {failed}",
+            tried = tried_test(&unit),
+            failed = put_back_failed(&unit),
         ));
         // Stop while the file exists (the generated unit's ExecStop removes
         // the container); images and volumes are never touched.
@@ -510,11 +548,13 @@ fn podman_declaration(cfg: &ContainersSection, podman_owns_conf: bool) -> Declar
         .map(|n| shell_escape(&quadlet_path(n)))
         .collect();
     let refs = format!("sed -n 's/^Image=//p' {} 2>/dev/null", files.join(" "));
-    super::prune_superseded(decl, "quadlet", "podman", &refs).guarded_reload(ReloadGuard {
-        describe: "quadlet units".into(),
-        validate: validate.join(" && "),
-        reload: reload.join("\n"),
-    })
+    super::prune_superseded(decl, "quadlet", "podman", &refs)
+        .guarded_reload(ReloadGuard {
+            describe: "quadlet units".into(),
+            validate: validate.join(" && "),
+            reload: reload.join("\n"),
+        })
+        .after_revert(put_back.join("\n"))
 }
 
 #[cfg(test)]
@@ -788,6 +828,61 @@ mod tests {
         assert!(g.reload.contains("__compose_up_1"));
         assert!(g.reload.contains("*'/etc/anvil/compose/b-1'/*"));
         assert!(!g.reload.contains("systemctl restart"));
+    }
+
+    #[test]
+    fn a_failed_guard_restarts_only_what_its_reload_touched() {
+        let unit = shell_escape(&unit_name("web"));
+        let run = |tried: &str| {
+            let script = format!(
+                "set -u; {tried}\nif {}; then echo y; else echo n; fi",
+                tried_test(&unit)
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // Validation failed before any reload: nothing is restarted.
+        assert_eq!(run(""), "n\n");
+        assert_eq!(run(&format!("__ct_tried+=({unit})")), "y\n");
+        assert_eq!(run("__ct_tried+=(other)"), "n\n");
+        // A longer name that contains this one is another unit.
+        assert_eq!(run(&format!("__ct_tried+=(x{unit})")), "n\n");
+
+        // A restart that fails says which unit, and does not abort the revert.
+        let out = std::process::Command::new("bash")
+            .args([
+                "-euc",
+                &format!("if true; then false {}", put_back_failed(&unit)),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "FAILED: anvil-compose-web.service is still on the configuration that failed: \
+             could not restart it from the restored files\n"
+        );
+
+        let p = ComposeProject {
+            content: YAML.into(),
+            env: Default::default(),
+        };
+        let d = module(&[("web", p)]).declaration();
+        assert!(d.render_apply().contains(&format!(
+            "__ct_tried+=({unit}); systemctl reload-or-restart {unit}; fi; fi"
+        )));
+        let back = d.after_revert.expect("after_revert");
+        assert!(
+            back.contains(&format!(
+                "&& {}; then systemctl reload-or-restart {unit} >/dev/null 2>&1 {}",
+                tried_test(&unit),
+                put_back_failed(&unit)
+            )),
+            "{back}"
+        );
     }
 
     #[test]

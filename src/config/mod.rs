@@ -1367,6 +1367,26 @@ impl Config {
             }
             crate::modules::coding_agents::validate_pins(o)?;
         }
+        if let Some(m) = &c.build_cache_max {
+            if crate::config::schema::size_bytes(m).is_none() {
+                return err(format!(
+                    "build_cache_max = {m:?} must be a whole number of G or T, e.g. \"100G\""
+                ));
+            }
+            if c.build_cache_dirs.is_empty() {
+                return err(
+                    "build_cache_max needs build_cache_dirs (the Cargo projects to cap)".into(),
+                );
+            }
+        }
+        for d in &c.build_cache_dirs {
+            let rooted = d.strip_prefix("~/").or_else(|| d.strip_prefix('/'));
+            if rooted.is_none_or(str::is_empty) || d.chars().any(char::is_control) {
+                return err(format!(
+                    "build_cache_dirs: {d:?} must be a path under ~/ or an absolute path"
+                ));
+            }
+        }
         validate_enum("coding_agents.docker", &c.docker, &["none", "rootless"])?;
         validate_enum(
             "coding_agents.claude_code",

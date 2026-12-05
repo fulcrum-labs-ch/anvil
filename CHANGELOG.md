@@ -91,6 +91,18 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[coding_agents] build_cache_max` + `build_cache_dirs` (#83): a soft size
+  cap per Cargo project for the agent user. anvil builds cargo-sweep 0.8.0
+  as that user (`cargo install --locked`; it needs its own `cargo`) and runs
+  `cargo-sweep sweep --maxsize` on each project every 15 minutes at low
+  priority (`anvil-build-cache.timer`). It also turns incremental compilation
+  off for that user (`CARGO_INCREMENTAL=0`) and removes the incremental
+  cache, which cargo-sweep never does. Unset = off. Rollback removes the
+  timer, its service and script, and the cargo-sweep it installed.
+- `[vector] log_rate_limit` (#83): at most this many journal lines per
+  systemd unit per minute are shipped to GreptimeDB (a Vector `throttle`
+  transform); the local journal keeps every line. `0`, the default, is no
+  limit.
 - `[sudo]` module (#13, CIS 5.3): `Defaults use_pty`, `logfile=`
   (`/var/log/sudo.log`, with a logrotate rule) and `timestamp_timeout=` (15
   minutes) in `/etc/sudoers.d/99-anvil-defaults`. The drop-in is checked with
@@ -307,6 +319,20 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Changed
 
+- `[greptimedb] max_restarts` (#83, default 5): after this many failed
+  restarts the container stays stopped instead of crash-looping; the next
+  `apply` or a reboot starts it. Docker: compose `restart: "on-failure:5"`
+  (was `always`); Podman: a start limit on the Quadlet unit. **Behaviour
+  change:** the next `apply` recreates the container once (a short restart
+  of GreptimeDB), and on Docker a dockerd restart no longer brings back a
+  container that exited cleanly. `max_restarts = 0` keeps the old behaviour.
+  `apply` now also reports a stopped `greptimedb` container as drift and
+  starts it.
+- `[coding_agents]` cleans the agent's temp directory (#83): a new
+  `/etc/tmpfiles.d/anvil-coding-agents.conf` removes files in the agent
+  user's `~/.cache/tmp` 7 days after their last use. **Behaviour change:** a
+  host with `[coding_agents]` gets it on the next `apply`, and stale temp
+  files there are then deleted daily. Rollback removes the rule.
 - `[kernel]` also sets kernel self-protection sysctls (#13), each group with
   its own switch, all on by default: `restrict_ptrace`
   (`kernel.yama.ptrace_scope = 1`), `restrict_unprivileged_bpf`
@@ -371,6 +397,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[containers]`, `[greptimedb]`: when a reload fails after the containers
+  were already recreated (for example a GreptimeDB dashboard import), anvil
+  restored the old compose file or Quadlet but left the containers on the
+  new one. It now restarts them from the restored files.
 - `[headscale]` follow-ups to the 0.29.8 upgrade (#40): the package's install
   script no longer restarts headscale on the old `config.yaml` during an
   upgrade (the guarded reload restarts it on the new one); the reload

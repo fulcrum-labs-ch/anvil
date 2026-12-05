@@ -8,7 +8,8 @@ journal.
 ```toml
 [greptimedb]
 retention = "30d"            # TTL on every database
-memory_max = "2G"            # container memory limit
+memory_max = "2G"            # container memory limit (unset by default)
+max_restarts = 5             # default: stop after 5 failed restarts
 
 [vector]                     # defaults: GreptimeDB on 127.0.0.1, journald + host metrics
 
@@ -37,6 +38,51 @@ Forgejo compose, Headplane, each v2 runner sandbox per job); recreate
 others with `docker compose up -d --force-recreate`. `docker logs` keeps
 working. The journal's size is then the cap: journald's `SystemMaxUse`
 (default 10 % of the filesystem, at most 4G).
+
+## Log floods
+
+`[vector] log_rate_limit = <n>` ships at most `n` journal lines per systemd
+unit per minute and drops the rest before GreptimeDB. The journal on the
+host is not touched by this limit (journald has a rate limit of its own).
+`0` (the default) is no limit. Pick a value above your busiest unit's normal
+rate, measured while the limit is `0`: with a limit set, `vector_logs` only
+holds the lines that passed it.
+
+```sql
+SELECT "_SYSTEMD_UNIT", date_trunc('minute', greptime_timestamp) AS m, count(*) AS n
+FROM vector_logs WHERE greptime_timestamp > now() - INTERVAL '1 day'
+GROUP BY "_SYSTEMD_UNIT", m ORDER BY n DESC LIMIT 10;
+```
+
+Containers that log through the journald driver all carry
+`_SYSTEMD_UNIT = docker.service`, so they share one budget. Lines without a
+unit (kernel, firewall log) and `extra_log_files` are not limited. The limit
+counts lines as Vector reads them, not by their own time: a backlog (first
+start with a retained journal, or after Vector was down) is cut to the same
+rate.
+
+## Memory limit and crash loops
+
+`memory_max` is unset by default. When you set it, leave headroom: after a
+large ingest the database can need more memory to **start** than it uses in
+steady state. A limit below that gets it OOM-killed on every start, and on a
+host without swap each attempt slows the whole machine. Watch
+`host_cgroup_memory_current_bytes` for the container across a restart
+before lowering the limit.
+
+`max_restarts` (default 5) ends such a loop: after that many failed restarts
+the container stays stopped. The next `anvil apply` (it reports the stopped
+container as drift) or a reboot starts it again; fix the cause first (raise
+`memory_max`, free the disk). `0` restarts without limit.
+
+| Engine | How | Counted |
+|---|---|---|
+| Docker | compose `restart: "on-failure:<n>"` | restarts since the container was last started by apply or boot. A long healthy run does not reset the count: five failures months apart also stop it |
+| Podman | `StartLimitBurst=<n+1>`, `StartLimitIntervalSec=1d` on the Quadlet unit | starts within one day |
+
+With a limit, Docker does not start the container again after a dockerd
+restart that it left with exit code 0 (a package upgrade without `[docker]
+live_restore`); the next apply or reboot does.
 
 ## Open the dashboards
 
