@@ -88,7 +88,7 @@ It is a **soft** cap. Leave headroom on the disk for all of these:
 | Between runs | a build can grow past the cap for up to 15 minutes |
 | Lands above the cap | cargo-sweep removes whole artifacts, oldest first by access time, and stops before the one that would take it below the cap: a run ends less than one artifact above it. It can skip a large old artifact and remove smaller newer ones instead |
 | Not removed | the final binaries in `target/<profile>/` count toward the size but are never removed: set the cap well above them |
-| Incremental left on | a build started with `CARGO_INCREMENTAL=1`, or from a process that has neither the profile nor the Orca unit's environment, writes the cache again and the next run removes it |
+| Incremental left on | a build started with `CARGO_INCREMENTAL=1`, or from a process that has neither the profile nor the Orca unit's environment, writes the cache again and a later run removes it. A project with a build running (Cargo's build lock is held) keeps its cache for that run |
 | Own `target-dir` | cargo-sweep follows the project's `.cargo/config.toml`; the incremental cache is only removed from `<project>/target` |
 | `noatime` mounts | "oldest" is then the oldest built, not the least recently used |
 

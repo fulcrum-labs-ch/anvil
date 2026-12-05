@@ -676,12 +676,15 @@ impl CodingAgentsModule {
              # cargo-sweep removes the oldest build artifacts first (a soft cap).\n\
              # It never removes the incremental cache, so that goes first: anvil\n\
              # sets CARGO_INCREMENTAL=0 for this user, nothing should be using it.\n\
+             # A build that still has it on holds Cargo's lock: skipped this run.\n\
              export PATH=\"$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin\"\n\
              command -v cargo-sweep >/dev/null 2>&1 || {{ echo 'cargo-sweep is not installed yet (anvil apply installs it)'; exit 0; }}\n\
              rc=0\n\
              for d in {dirs}; do\n\
              \x20 [ -f \"$d/Cargo.toml\" ] || continue\n\
-             \x20 rm -rf -- \"$d\"/target/*/incremental \"$d\"/target/*/*/incremental\n\
+             \x20 for i in \"$d\"/target/*/incremental \"$d\"/target/*/*/incremental; do\n\
+             \x20\x20 [ ! -d \"$i\" ] || flock -n \"${{i%/*}}/.cargo-lock\" rm -rf -- \"$i\" || :\n\
+             \x20 done\n\
              \x20 (cd -- \"$d\" && cargo-sweep sweep --maxsize {max}B .) || rc=1\n\
              done\n\
              exit \"$rc\"\n",
@@ -1692,15 +1695,24 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             "debug/incremental/a",
             "some-triple/release/incremental/b",
             "debug/deps",
+            "busy/incremental",
         ] {
             std::fs::create_dir_all(ok.join(p)).unwrap();
         }
-        let out = run();
+        // A running build holds Cargo's lock on its profile directory.
+        let out = std::process::Command::new("bash")
+            .args(["-c", "exec 9>\"$1\"; flock 9; bash -c \"$2\"", "bash"])
+            .arg(ok.join("busy/.cargo-lock"))
+            .arg(&script)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
         let left = |p: &str| ok.join(p).exists();
         let kept = (
             left("debug/incremental"),
             left("some-triple/release/incremental"),
             left("debug/deps"),
+            left("busy/incremental"),
         );
         let calls = std::fs::read_to_string(home.join("calls")).unwrap();
         let h = home.display();
@@ -1716,8 +1728,8 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         );
         assert_eq!(
             kept,
-            (false, false, true),
-            "only the incremental cache goes"
+            (false, false, true, true),
+            "only an idle incremental cache goes"
         );
     }
 

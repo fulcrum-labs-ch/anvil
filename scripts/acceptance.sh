@@ -525,6 +525,8 @@ for i in $(seq 1 12); do x=$(printf "%016x" $i); mkdir -p $t/.fingerprint/junk$i
   touch -a -d "$i days ago" $t/.fingerprint/junk$i-$x/x; truncate -s 100M $t/deps/libjunk$i-$x.rlib; done
 mkdir -p $t/incremental/left-over; truncate -s 100M $t/incremental/left-over/x'
 sz() { du -sb --apparent-size "$h/anvil-accept/$1/target" | cut -f1; }
+# Cargo creates an empty incremental/ even with incremental off; the service removes it.
+as rm -rf "$h/anvil-accept/under/target/debug/incremental"
 b=$(sz over) ub=$(sz under)
 systemctl start anvil-build-cache.service || { echo "FAIL: the service run failed"; rc=1; }
 a=$(sz over) ua=$(sz under)
