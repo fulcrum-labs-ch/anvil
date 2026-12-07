@@ -19,10 +19,35 @@ the server. Modules can install the packages they need. Preview managed files
 with `diff`, inspect the exact scripts with `--dry-run`, and restore managed
 files and settings with `rollback`.
 
+<p align="center"><a href="examples/fresh-vps.toml"><img src="docs/config.svg" alt="fresh-vps.toml: a host, an admin user with sudo and an SSH key, then the sshd, firewall and updates sections" width="720"></a></p>
+
 <p align="center"><img src="docs/terminal.svg" alt="anvil apply changes four modules; anvil check then reports them aligned" width="720"></p>
 
 **Status:** 0.1, well tested, young in the field. Start with a disposable host
 or a provider snapshot, and read `diff` first.
+
+## What it does
+
+40 opt-in modules: SSH, firewall, PAM, kernel, auditing and updates through a
+**CIS Level 1 profile**, plus Docker or Podman, self-hosted **CI runners with
+optional throwaway sandboxes**, Forgejo, **coding agents** (Claude Code, OpenCode, Orca),
+monitoring and backups. [Full list →](docs/04_modules.md)
+
+The CIS profile, Lynis score and coverage report measure different things;
+none by itself establishes CIS certification or full benchmark compliance.
+
+## Why anvil
+
+- **Compared with Ansible, Salt or Puppet:** one binary and one TOML file
+  instead of a runtime, a playbook language and an inventory, focused on
+  hardening rather than general configuration management. `diff`, `check`
+  (drift) and `rollback` are built in, not written per playbook.
+- **Compared with a hardening script or cloud-init:** safe to re-run, reports
+  drift later, and can restore the files and settings it changed.
+- **Use something else if** your servers are not Debian or Ubuntu, you need
+  general configuration management or app deployment, one config must give
+  different hosts different modules (today: one config per role), or you need
+  certified CIS compliance.
 
 ## Requirements
 
@@ -89,16 +114,6 @@ when you are ready.
   [Exactly what rollback covers →](docs/02_concepts.md#what-rollback-does-not-do)
 - **Opt-in modules.** An absent section is not managed. Existing servers are
   supported; take a snapshot before the first run.
-
-## What it does
-
-40 opt-in modules: SSH, firewall, PAM, kernel, auditing and updates through a
-**CIS Level 1 profile**, plus Docker or Podman, self-hosted **CI runners with
-optional throwaway sandboxes**, Forgejo, **coding agents** (Claude Code, OpenCode, Orca),
-monitoring and backups. [Full list →](docs/04_modules.md)
-
-The CIS profile, Lynis score and coverage report measure different things;
-none by itself establishes CIS certification or full benchmark compliance.
 
 ## Next tasks
 

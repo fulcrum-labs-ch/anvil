@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="352" viewBox="0 0 720 352" role="img" aria-labelledby="t d">
+  <title id="t">fresh-vps.toml</title>
+  <desc id="d">A 13-line anvil config: the host to reach, an admin user with sudo and an SSH key, then the sshd, firewall and updates sections. Excerpt of examples/fresh-vps.toml.</desc>
+  <rect x="0" y="0" width="720" height="352" rx="10" fill="#0D1117"/>
+  <rect x="0" y="0" width="720" height="36" rx="10" fill="#161B22"/>
+  <rect x="0" y="26" width="720" height="10" fill="#161B22"/>
+  <circle cx="22" cy="18" r="6" fill="#FF5F56"/>
+  <circle cx="42" cy="18" r="6" fill="#FFBD2E"/>
+  <circle cx="62" cy="18" r="6" fill="#27C93F"/>
+  <text x="360" y="23" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#8B949E">fresh-vps.toml</text>
+  <line x1="44" y1="36" x2="44" y2="352" stroke="#21262D"/>
+  <g font-family="ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" fill="#E6EDF3">
+    <text x="34" y="66" text-anchor="end" fill="#6E7681">1</text>
+    <text x="52" y="66"><tspan fill="#7EE787">[host]</tspan></text>
+    <text x="34" y="88" text-anchor="end" fill="#6E7681">2</text>
+    <text x="52" y="88"><tspan fill="#79C0FF">address</tspan><tspan fill="#E6EDF3">&#160;=&#160;</tspan><tspan fill="#A5D6FF">"203.0.113.10"</tspan></text>
+    <text x="34" y="110" text-anchor="end" fill="#6E7681">3</text>
+    <text x="52" y="110"><tspan fill="#79C0FF">user</tspan><tspan fill="#E6EDF3">&#160;=&#160;</tspan><tspan fill="#A5D6FF">"root"</tspan><tspan fill="#8B949E">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;#&#160;first&#160;run&#160;only;&#160;then&#160;your&#160;admin</tspan></text>
+    <text x="34" y="132" text-anchor="end" fill="#6E7681">4</text>
+    <text x="52" y="132"><tspan fill="#79C0FF">identity_file</tspan><tspan fill="#E6EDF3">&#160;=&#160;</tspan><tspan fill="#A5D6FF">"~/.ssh/id_ed25519"</tspan></text>
+    <text x="34" y="154" text-anchor="end" fill="#6E7681">5</text>
+    <text x="34" y="176" text-anchor="end" fill="#6E7681">6</text>
+    <text x="52" y="176"><tspan fill="#7EE787">[[users.create]]</tspan><tspan fill="#8B949E">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;#&#160;created&#160;before&#160;root&#160;login&#160;is&#160;off</tspan></text>
+    <text x="34" y="198" text-anchor="end" fill="#6E7681">7</text>
+    <text x="52" y="198"><tspan fill="#79C0FF">name</tspan><tspan fill="#E6EDF3">&#160;=&#160;</tspan><tspan fill="#A5D6FF">"admin"</tspan></text>
+    <text x="34" y="220" text-anchor="end" fill="#6E7681">8</text>
+    <text x="52" y="220"><tspan fill="#79C0FF">sudo</tspan><tspan fill="#E6EDF3">&#160;=&#160;</tspan><tspan fill="#79C0FF">true</tspan></text>
+    <text x="34" y="242" text-anchor="end" fill="#6E7681">9</text>
+    <text x="52" y="242"><tspan fill="#79C0FF">ssh_authorized_keys</tspan><tspan fill="#E6EDF3">&#160;=&#160;</tspan><tspan fill="#FF7B72">[</tspan><tspan fill="#A5D6FF">"ssh-ed25519&#160;AAAA…&#160;admin@laptop"</tspan><tspan fill="#FF7B72">]</tspan></text>
+    <text x="34" y="264" text-anchor="end" fill="#6E7681">10</text>
+    <text x="34" y="286" text-anchor="end" fill="#6E7681">11</text>
+    <text x="52" y="286"><tspan fill="#7EE787">[sshd]</tspan><tspan fill="#8B949E">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;#&#160;no&#160;root&#160;login,&#160;no&#160;passwords</tspan></text>
+    <text x="34" y="308" text-anchor="end" fill="#6E7681">12</text>
+    <text x="52" y="308"><tspan fill="#7EE787">[firewall]</tspan><tspan fill="#8B949E">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;#&#160;deny&#160;in,&#160;SSH&#160;allowed&#160;before&#160;enable</tspan></text>
+    <text x="34" y="330" text-anchor="end" fill="#6E7681">13</text>
+    <text x="52" y="330"><tspan fill="#7EE787">[updates]</tspan><tspan fill="#8B949E">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;#&#160;unattended&#160;security&#160;upgrades</tspan></text>
+  </g>
+</svg>
