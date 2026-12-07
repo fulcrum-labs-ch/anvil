@@ -1,4 +1,9 @@
-<p align="center"><img src="docs/banner.svg" alt="Fulcrum Anvil: harden Debian and Ubuntu servers from one TOML file" width="720"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/logo-dark.png">
+    <img src="docs/logo/logo-light.png" alt="Fulcrum Anvil" width="200">
+  </picture>
+</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2021-DEA584?logo=rust&logoColor=black" alt="Rust 2021">
@@ -6,8 +11,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/SSH%20only-no%20agent-2EA44F" alt="SSH only, no agent">
 </p>
-
-# Fulcrum Anvil
 
 **A fresh VPS to a hardened server in one command, from one TOML file.**
 
