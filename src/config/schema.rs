@@ -1282,9 +1282,10 @@ pub struct CaddyClientAuth {
     /// Paths reachable without a certificate (Caddy path patterns).
     #[serde(default)]
     pub open_paths: Vec<String>,
-    /// `sha256:<hex>` of the only certificates accepted; empty = any the CA signed.
+    /// `sha256:<hex>` of the only certificates accepted. Omitted = any the
+    /// CA signed; `[]` = none (revoking the last device fails closed).
     #[serde(default)]
-    pub allowed_fingerprints: Vec<String>,
+    pub allowed_fingerprints: Option<Vec<String>>,
 }
 
 impl CaddySite {

@@ -101,7 +101,9 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   signed by `ca`. Requests without one get 403, except on `open_paths`
   (e.g. OIDC discovery and JWKS); without `open_paths` the TLS handshake
   itself requires a certificate. `allowed_fingerprints` narrows access to
-  listed certificates, so deleting a line revokes a device (#86).
+  listed certificates, so deleting a line revokes a device; an empty list
+  admits none. With a tailnet site beside a public one, the public ports
+  open only after Caddy loaded the tailnet fence (#86).
 
 - `[coding_agents] build_cache_max` + `build_cache_dirs` (#83): a soft size
   cap per Cargo project for the agent user. anvil builds cargo-sweep 0.8.0
