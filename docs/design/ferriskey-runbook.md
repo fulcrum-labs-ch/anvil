@@ -93,15 +93,21 @@ new device and break-glass.
 ```bash
 bao auth enable userpass
 bao write auth/userpass/users/alice password=- policies=device-sign
+# The userpass mount accessor, used below: bao auth list
+# TOTP secrets belong to an identity entity, which a new user does not have
+# until a first login: create it and link it to the userpass login.
+bao write -field=id identity/entity name=alice            # prints the entity id
+bao write identity/entity-alias name=alice \
+  canonical_id=<entity id> mount_accessor=<userpass accessor>
 bao write identity/mfa/method/totp issuer=OpenBao method_name=totp
-# method_id from the output; the userpass mount accessor from: bao auth list
+# method_id from the output
 bao write identity/mfa/login-enforcement/userpass-totp \
   mfa_method_ids=<method_id> auth_method_accessors=<userpass accessor>
 ```
 
-Each user enrolls once: an admin calls
-`identity/mfa/method/totp/admin-generate` with the method id and the
-user's entity id, and the user scans the returned `otpauth://` URL. OpenBao's
+Each user enrolls once, while you still hold the root token: run
+`bao write identity/mfa/method/totp/admin-generate method_id=<method_id> entity_id=<entity id>`
+and the user scans the returned `otpauth://` URL. OpenBao's
 TOTP has no brute-force protection of its own: OpenBao is reachable only on
 the tailnet, which is part of why that is acceptable.
 
@@ -124,7 +130,7 @@ bao write auth/oidc/role/device user_claim=sub policies=device-sign ttl=1h \
 OpenBao fetches discovery and JWKS from FerrisKey's open paths, so the gate
 does not block it. If FerrisKey is down, login 1 still works: no loop.
 
-Then revoke the root token: `bao token revoke <root token>`. Make a new one
+Once every user has enrolled TOTP, revoke the root token: `bao token revoke <root token>`. Make a new one
 with `bao operator generate-root` and the unseal keys when needed.
 
 ## 5. Enroll a device
@@ -135,6 +141,7 @@ TPM, YubiKey PIV; plain files shown here):
 ```bash
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -keyout laptop.key -out laptop.csr -subj "/CN=alice-laptop"
+export BAO_ADDR=https://bao.tail1234.ts.net   # the OpenBao site, over the tailnet
 bao login -method=userpass username=alice     # or -method=oidc to renew
 bao write -field=certificate pki_int/sign/device csr=@laptop.csr ttl=2160h > laptop.pem
 openssl x509 -in laptop.pem -noout -fingerprint -sha256
