@@ -48,6 +48,7 @@ pub fn default_order(id: &str) -> i64 {
         // After forgejo (58): a runner on the same host connects to it.
         "forgejo_runner" => 59,
         "headscale" => 60,
+        "openbao" => 60,
         "tailscale" => 61,
         "greptimedb" => 62,
         "itsaplan" => 62,
@@ -420,6 +421,7 @@ mod tests {
             "github_runner",
             "forgejo_runner",
             "headscale",
+            "openbao",
             "tailscale",
             "greptimedb",
             "itsaplan",
@@ -464,6 +466,7 @@ mod tests {
             "itsaplan",
             "greptimedb",
             "tailscale",
+            "openbao",
             "headscale",
             "forgejo_runner",
             "github_runner",

@@ -91,6 +91,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[openbao]`: OpenBao from its pinned, SHA-256-verified release `.deb`, with
+  Raft storage and a loopback listener meant for a `[caddy]` tailnet site.
+  It starts only after its config validates and restarts (sealing it) only
+  when the config or package changed or it is down. Init, unseal and PKI
+  setup stay manual (#86).
+
 - `[caddy]`: `site[].listen` puts one site on the tailnet and another in
   public on the same host. `[caddy] listen` stays the default. While any
   site is public, ufw opens the public ports and Caddy refuses a tailnet

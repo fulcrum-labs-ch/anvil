@@ -1079,6 +1079,39 @@ pub struct TailscaleSection {
     pub order_override: OrderOverride,
 }
 
+// --- [openbao] (#86) ---------------------------------------------------------
+
+/// OpenBao, one node with Raft storage, on loopback only: reach it through a
+/// `[[caddy.site]]` (`upstream = "127.0.0.1:8200"`). Init, unseal and PKI
+/// setup stay manual.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenbaoSection {
+    #[serde(default = "OpenbaoSection::d_version")]
+    pub version: String,
+    /// `.deb` checksums; built in for the default version, required otherwise.
+    #[serde(default)]
+    pub sha256_amd64: Option<String>,
+    #[serde(default)]
+    pub sha256_arm64: Option<String>,
+    /// The address clients use: the Caddy site in front, `https://<host>[:port]`.
+    pub api_addr: String,
+    /// OpenBao's web UI.
+    #[serde(default = "OpenbaoSection::d_ui")]
+    pub ui: bool,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
+impl OpenbaoSection {
+    fn d_version() -> String {
+        crate::modules::openbao::DEFAULT_VERSION.into()
+    }
+    fn d_ui() -> bool {
+        true
+    }
+}
+
 // --- [greptimedb] (R45) -----------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

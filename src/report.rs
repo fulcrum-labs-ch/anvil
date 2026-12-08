@@ -29,6 +29,7 @@ const CIS_CATEGORIES: &[(&str, &str)] = &[
     ("tls", "2 Services"),
     ("caddy", "2 Services"),
     ("headscale", "2 Services"),
+    ("openbao", "2 Services"),
     ("tailscale", "2 Services"),
     ("greptimedb", "2 Services"),
     ("itsaplan", "2 Services"),

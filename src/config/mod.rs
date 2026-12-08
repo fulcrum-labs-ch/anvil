@@ -91,6 +91,8 @@ pub struct Config {
     #[serde(default)]
     pub headscale: Option<HeadscaleSection>,
     #[serde(default)]
+    pub openbao: Option<OpenbaoSection>,
+    #[serde(default)]
     pub tailscale: Option<TailscaleSection>,
     #[serde(default)]
     pub greptimedb: Option<GreptimedbSection>,
@@ -160,6 +162,7 @@ pub const MODULE_IDS: &[&str] = &[
     "forgejo_runner",
     "restic",
     "coding_agents",
+    "openbao",
 ];
 
 /// Top-level keys a plugin may never bind as its section: every
@@ -248,6 +251,7 @@ impl Config {
         push!(self.hetzner, "hetzner");
         push!(self.netcup, "netcup");
         push!(self.headscale, "headscale");
+        push!(self.openbao, "openbao");
         push!(self.tailscale, "tailscale");
         push!(self.greptimedb, "greptimedb");
         push!(self.itsaplan, "itsaplan");
@@ -1072,6 +1076,9 @@ impl Config {
                      so use \"ci.slice/**\" instead",
                 ));
             }
+        }
+        if let Some(o) = &self.openbao {
+            crate::modules::openbao::validate(o)?;
         }
         if let Some(g) = &self.greptimedb {
             validate_greptimedb_data_dir(&g.data_dir)?;
@@ -4423,6 +4430,15 @@ mod tests {
             "{ts}[caddy]\nlisten = \"tailnet\"\n{public}listen = \"public\"\n"
         ))
         .unwrap();
+    }
+
+    #[test]
+    fn openbao_is_checked_by_validate() {
+        validate_body("[openbao]\napi_addr = \"https://bao.example.com\"\n").unwrap();
+        let err = validate_body("[openbao]\napi_addr = \"http://bao.example.com\"\n")
+            .expect_err("plain http")
+            .to_string();
+        assert!(err.contains("openbao.api_addr"), "{err}");
     }
 
     #[test]

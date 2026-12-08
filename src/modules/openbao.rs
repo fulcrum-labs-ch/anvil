@@ -1,0 +1,447 @@
+//! The `openbao` module: OpenBao as a single-node secrets store and PKI,
+//! reached only through `[caddy]` on the tailnet (#86, step 4; design in
+//! `docs/design/ferriskey-idp.md`).
+//!
+//! - Installs the pinned release `.deb` from GitHub after checking its
+//!   SHA-256 (built in for [`DEFAULT_VERSION`], from the release's
+//!   GPG-signed `checksums.txt`). The package creates the `openbao` user and
+//!   never starts the service.
+//! - Writes [`CONFIG_PATH`]: Raft storage, a loopback listener without TLS
+//!   (Caddy terminates it), `api_addr`. The package's own config listens on
+//!   every interface, so OpenBao is only ever started by the guarded reload,
+//!   after ours is written and `bao operator validate-config` passed; a revert,
+//!   a rollback or the section's removal leaves it stopped and disabled.
+//! - A restart seals OpenBao: it happens only when the config or package
+//!   changed this run, or the service is not running, and says so.
+//! - `bao operator init`, unsealing and PKI setup stay manual (runbook).
+
+use crate::config::schema::OpenbaoSection;
+use crate::engine::{Declaration, ManagedCommand, ManagedFile, ReloadGuard, MARK_FAILED};
+use crate::error::{AnvilError, Result};
+use crate::escape::shell_escape;
+
+use super::Module;
+
+/// Pinned release and its `.deb` checksums (from the GPG-signed checksums.txt).
+pub const DEFAULT_VERSION: &str = "2.7.3";
+const DEFAULT_SHA256_AMD64: &str =
+    "0800c71469c1d7a5d5c9fb37ce0e441cad97d9fe122dab70391c8371e290b935";
+const DEFAULT_SHA256_ARM64: &str =
+    "5b9f980245e083a6eaf88e7fce1e7d77a75bb1befd2b824e550fe6edd3e28d27";
+
+pub const CONFIG_PATH: &str = "/etc/openbao/openbao.hcl";
+pub const DATA_DIR: &str = "/opt/openbao/data";
+pub const LISTEN: &str = "127.0.0.1:8200";
+/// First line of our config; a restored file without it is the package's.
+const MARKER: &str = "# Managed by anvil — do not edit by hand";
+const STOP: &str = "systemctl disable --now openbao >/dev/null 2>&1 || true";
+
+/// Load-time check: pins are 64 hex, a non-default `version` needs both,
+/// `version` is X.Y.Z and `api_addr` an https URL of a plain host.
+pub fn validate(c: &OpenbaoSection) -> Result<()> {
+    let bad = |m: String| Err(AnvilError::Validation(m));
+    let parts: Vec<&str> = c.version.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return bad(format!("openbao.version = {:?} must be X.Y.Z", c.version));
+    }
+    for (f, v) in [
+        ("sha256_amd64", &c.sha256_amd64),
+        ("sha256_arm64", &c.sha256_arm64),
+    ] {
+        match v {
+            Some(v) if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                return bad(format!("openbao.{f} = {v:?} must be 64 hex characters"))
+            }
+            None if c.version != DEFAULT_VERSION => {
+                return bad(format!(
+                    "openbao.version = {:?} needs openbao.{f} (from the release's \
+                     checksums.txt); only {DEFAULT_VERSION} is built in",
+                    c.version
+                ))
+            }
+            _ => {}
+        }
+    }
+    // It lands in the HCL between quotes.
+    let ok = c.api_addr.strip_prefix("https://").is_some_and(|rest| {
+        let (host, port) = rest.split_once(':').unwrap_or((rest, "443"));
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
+    });
+    if !ok {
+        return bad(format!(
+            "openbao.api_addr = {:?} must be https://<host>[:port], the address clients \
+             use (the [[caddy.site]] in front of it)",
+            c.api_addr
+        ));
+    }
+    Ok(())
+}
+
+pub struct OpenbaoModule {
+    cfg: OpenbaoSection,
+}
+
+impl OpenbaoModule {
+    pub fn new(cfg: OpenbaoSection) -> Self {
+        Self { cfg }
+    }
+
+    pub fn config_content(&self) -> String {
+        format!(
+            "{MARKER}\n\
+             ui = {ui}\n\
+             api_addr = \"{api}\"\n\
+             cluster_addr = \"https://127.0.0.1:8201\"\n\
+             \n\
+             storage \"raft\" {{\n\
+             \x20 path    = \"{DATA_DIR}\"\n\
+             \x20 node_id = \"anvil\"\n\
+             }}\n\
+             \n\
+             # Loopback only, no TLS: [caddy] serves it on the tailnet. Client\n\
+             # addresses come from Caddy's X-Forwarded-For; local CLI calls send none.\n\
+             listener \"tcp\" {{\n\
+             \x20 address     = \"{LISTEN}\"\n\
+             \x20 tls_disable = true\n\
+             \x20 x_forwarded_for_authorized_addrs   = \"127.0.0.1/32\"\n\
+             \x20 x_forwarded_for_reject_not_present = false\n\
+             }}\n",
+            ui = self.cfg.ui,
+            api = self.cfg.api_addr,
+        )
+    }
+
+    fn checksums(&self) -> (String, String) {
+        let pick = |o: &Option<String>, d: &str| o.clone().unwrap_or_else(|| d.into());
+        (
+            pick(&self.cfg.sha256_amd64, DEFAULT_SHA256_AMD64),
+            pick(&self.cfg.sha256_arm64, DEFAULT_SHA256_ARM64),
+        )
+    }
+
+    /// Download, verify, `dpkg -i`. `--force-confold` and no stdin: our
+    /// config replaces a conffile, and an upgrade must not stop to ask.
+    fn install_command(&self) -> ManagedCommand {
+        let ver = shell_escape(&self.cfg.version);
+        let (amd64, arm64) = self.checksums();
+        let (amd64, arm64) = (shell_escape(&amd64), shell_escape(&arm64));
+        ManagedCommand::new(
+            format!("install openbao {}", self.cfg.version),
+            format!("[ \"$(dpkg-query -W -f='${{Version}}' openbao 2>/dev/null)\" = {ver} ]"),
+            format!(
+                "__bao_ver={ver}\n\
+                 __bao_arch=$(dpkg --print-architecture)\n\
+                 case \"$__bao_arch\" in\n\
+                 \x20 amd64) __bao_sha={amd64} ;;\n\
+                 \x20 arm64) __bao_sha={arm64} ;;\n\
+                 \x20 *) printf '{MARK_FAILED} openbao: unsupported architecture %s (release .debs exist for amd64 and arm64 only)\\n' \"$__bao_arch\"; exit 1 ;;\n\
+                 esac\n\
+                 __bao_tmp=\"$(mktemp -p \"$__rundir\")\"\n\
+                 curl -fsSL -o \"$__bao_tmp\" \
+                 \"https://github.com/openbao/openbao/releases/download/v${{__bao_ver}}/\
+                 openbao_${{__bao_ver}}_linux_${{__bao_arch}}.deb\"\n\
+                 if ! printf '%s  %s\\n' \"$__bao_sha\" \"$__bao_tmp\" | sha256sum -c --status -; then\n\
+                 \x20 rm -f \"$__bao_tmp\"\n\
+                 \x20 printf '{MARK_FAILED} openbao %s: SHA-256 mismatch, not installed\\n' \"$__bao_ver\"\n\
+                 \x20 exit 1\n\
+                 fi\n\
+                 __bao_rc=0\n\
+                 DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold \"$__bao_tmp\" </dev/null \
+                 || DEBIAN_FRONTEND=noninteractive apt-get -f install -y </dev/null || __bao_rc=$?\n\
+                 rm -f \"$__bao_tmp\"\n\
+                 [ \"$__bao_rc\" = 0 ] || exit \"$__bao_rc\"\n\
+                 __bao_pkg=1"
+            ),
+        )
+    }
+
+    /// Validate, then (apply only) enable and restart when there is a
+    /// reason. Rollback re-runs it after restoring files: it never starts
+    /// OpenBao there (`rollback_first` stopped it).
+    fn reload_guard(&self) -> ReloadGuard {
+        let cfg = shell_escape(CONFIG_PATH);
+        ReloadGuard {
+            describe: "openbao configuration".into(),
+            // Offline: parses the file, opens no storage.
+            validate: format!("bao operator validate-config -config={cfg} >/dev/null"),
+            reload: format!(
+                "if ! declare -p __creates >/dev/null 2>&1; then :; \
+                 else systemctl enable openbao >/dev/null 2>&1 && \
+                 if [[ \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *\" {CONFIG_PATH} \"* ]] \
+                 || [ \"${{__bao_pkg:-0}}\" = 1 ] || ! systemctl is-active --quiet openbao; then \
+                 systemctl restart openbao && \
+                 printf 'CHANGED: openbao started; it is sealed until unsealed (bao operator unseal)\\n'; \
+                 fi; fi"
+            ),
+        }
+    }
+}
+
+impl Module for OpenbaoModule {
+    fn id(&self) -> &'static str {
+        "openbao"
+    }
+
+    fn declaration(&self) -> Declaration {
+        Declaration::new("openbao")
+            .command(self.install_command())
+            // Probe-visible; started by the guarded reload, never earlier.
+            .command(ManagedCommand::new(
+                "openbao service is enabled and running",
+                "systemctl is-enabled --quiet openbao && systemctl is-active --quiet openbao",
+                ": # started by the guarded reload below",
+            ))
+            .file(ManagedFile::new(
+                CONFIG_PATH,
+                self.config_content(),
+                "0640",
+                "root:openbao",
+            ))
+            .guarded_reload(self.reload_guard())
+            // A revert that put the package's config back: never run on it.
+            .after_revert(format!(
+                "  if [ \"$(head -n1 {} 2>/dev/null)\" != {} ]; then {STOP}; fi",
+                shell_escape(CONFIG_PATH),
+                shell_escape(MARKER)
+            ))
+            // Rollback and removal restore the package's config: stop first.
+            .rollback_first(format!("{STOP}\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section() -> OpenbaoSection {
+        OpenbaoSection {
+            version: DEFAULT_VERSION.into(),
+            sha256_amd64: None,
+            sha256_arm64: None,
+            api_addr: "https://bao.tail1234.ts.net".into(),
+            ui: true,
+            order_override: Default::default(),
+        }
+    }
+
+    fn module(f: impl FnOnce(&mut OpenbaoSection)) -> OpenbaoModule {
+        let mut c = section();
+        f(&mut c);
+        OpenbaoModule::new(c)
+    }
+
+    #[test]
+    fn section_defaults_to_the_pinned_version_with_the_ui() {
+        let s: OpenbaoSection = toml::from_str("api_addr = \"https://bao.example.com\"\n").unwrap();
+        assert_eq!(s.version, DEFAULT_VERSION);
+        assert!(s.ui);
+        assert!(s.sha256_amd64.is_none() && s.sha256_arm64.is_none());
+    }
+
+    #[test]
+    fn config_is_raft_on_loopback_behind_caddy() {
+        let h = module(|_| {}).config_content();
+        assert!(h.starts_with(&format!("{MARKER}\n")));
+        for want in [
+            "ui = true\n",
+            "api_addr = \"https://bao.tail1234.ts.net\"\n",
+            "cluster_addr = \"https://127.0.0.1:8201\"\n",
+            "storage \"raft\" {\n  path    = \"/opt/openbao/data\"\n  node_id = \"anvil\"\n}\n",
+            "  address     = \"127.0.0.1:8200\"\n  tls_disable = true\n",
+            "  x_forwarded_for_authorized_addrs   = \"127.0.0.1/32\"\n",
+            "  x_forwarded_for_reject_not_present = false\n",
+        ] {
+            assert!(h.contains(want), "{want}\n---\n{h}");
+        }
+        assert!(!h.contains("0.0.0.0") && !h.contains("pebbledb"));
+        assert!(module(|c| c.ui = false)
+            .config_content()
+            .contains("ui = false\n"));
+    }
+
+    #[test]
+    fn install_verifies_the_pinned_deb_and_never_prompts() {
+        let d = module(|_| {}).declaration();
+        let apply = d.render_apply();
+        let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
+        assert!(apply.contains(&format!("amd64) __bao_sha='{DEFAULT_SHA256_AMD64}'")));
+        assert!(apply.contains(&format!("arm64) __bao_sha='{DEFAULT_SHA256_ARM64}'")));
+        assert!(at("sha256sum -c --status -") < at("dpkg -i --force-confold"));
+        assert!(apply.contains("dpkg -i --force-confold \"$__bao_tmp\" </dev/null"));
+        assert!(apply.contains(
+            "releases/download/v${__bao_ver}/openbao_${__bao_ver}_linux_${__bao_arch}.deb"
+        ));
+        // Exactly the pinned version, so an apply never reinstalls (and reseals).
+        assert_eq!(
+            d.commands[0].detect,
+            "[ \"$(dpkg-query -W -f='${Version}' openbao 2>/dev/null)\" = '2.7.3' ]"
+        );
+        let other = module(|c| {
+            c.version = "2.8.0".into();
+            c.sha256_amd64 = Some("a".repeat(64));
+            c.sha256_arm64 = Some("b".repeat(64));
+        });
+        let apply = other.declaration().render_apply();
+        assert!(apply.contains(&format!("amd64) __bao_sha='{}'", "a".repeat(64))));
+        assert!(apply.contains(&format!("arm64) __bao_sha='{}'", "b".repeat(64))));
+        assert!(apply.contains("__bao_ver='2.8.0'"));
+    }
+
+    #[test]
+    fn openbao_starts_only_in_the_guarded_reload_after_its_config() {
+        let apply = module(|_| {}).declaration().render_apply();
+        let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
+        let write = at("/etc/openbao/openbao.hcl");
+        let validate = at("bao operator validate-config -config='/etc/openbao/openbao.hcl'");
+        let restart = at("systemctl restart openbao");
+        assert!(write < validate && validate < restart);
+        assert_eq!(apply.matches("systemctl enable openbao").count(), 1);
+        assert_eq!(apply.matches("systemctl restart openbao").count(), 1);
+        assert!(at("systemctl enable openbao") > validate);
+    }
+
+    #[test]
+    fn a_revert_to_the_package_config_leaves_openbao_stopped() {
+        let apply = module(|_| {}).declaration().render_apply();
+        let failed = apply
+            .rfind("validation or reload failed")
+            .expect("failure branch");
+        let tail = &apply[failed..];
+        let stop = tail.find(STOP).expect("stop on revert");
+        assert!(stop < tail.find("exit 1").expect("exit"));
+        // Only when the restored file is not ours: a rejected change to a
+        // working config keeps the running (unsealed) OpenBao.
+        let d = module(|_| {}).declaration();
+        let check = d.after_revert.expect("after_revert");
+        let run = |first: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "anvil-bao-{}-{}",
+                std::process::id(),
+                first.len()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("openbao.hcl");
+            std::fs::write(&f, format!("{first}\nui = true\n")).unwrap();
+            let script = format!(
+                "exec 3>&1\nsystemctl() {{ echo \"systemctl $*\" >&3; }}\n{}\n",
+                check.replace(CONFIG_PATH, &f.to_string_lossy())
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(run(MARKER), "");
+        assert_eq!(
+            run("# Full configuration options can be found at"),
+            "systemctl disable --now openbao\n"
+        );
+    }
+
+    #[test]
+    fn rollback_stops_openbao_before_restoring_and_never_starts_it() {
+        let rb = module(|_| {}).declaration().render_rollback();
+        let stop = rb.find(STOP).expect("stop");
+        assert!(stop < rb.find("/etc/openbao/openbao.hcl").expect("restore"));
+        // With no change arrays (rollback) the reload does nothing.
+        let g = module(|_| {}).reload_guard();
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &format!(
+                    "exec 3>&1\nsystemctl() {{ echo \"systemctl $*\" >&3; }}\n{}\necho done",
+                    g.reload
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    }
+
+    #[test]
+    fn reload_restarts_only_with_a_reason() {
+        let g = module(|_| {}).reload_guard();
+        let run = |pre: &str, active: bool| {
+            let script = format!(
+                "exec 3>&1\nsystemctl() {{ case \"$1\" in is-active) {} ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n\
+                 {pre}\n{}\n",
+                if active { "return 0" } else { "return 3" },
+                g.reload
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let none = "__creates=(); __reverts=()";
+        assert_eq!(run(none, true), "systemctl enable openbao\n");
+        for (pre, active) in [
+            ("__creates=(/etc/openbao/openbao.hcl); __reverts=()", true),
+            ("__creates=(); __reverts=(/etc/openbao/openbao.hcl)", true),
+            ("__creates=(); __reverts=(); __bao_pkg=1", true),
+            (none, false),
+        ] {
+            let out = run(pre, active);
+            assert_eq!(
+                out,
+                "systemctl enable openbao\nsystemctl restart openbao\n\
+                 CHANGED: openbao started; it is sealed until unsealed (bao operator unseal)\n",
+                "{pre} {active}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_rejects_bad_versions_pins_and_addresses() {
+        validate(&section()).unwrap();
+        let err = |f: &dyn Fn(&mut OpenbaoSection)| {
+            let mut c = section();
+            f(&mut c);
+            validate(&c).expect_err("invalid").to_string()
+        };
+        for v in ["2.7", "v2.7.3", "2.7.3-rc1", "2..3", "a.b.c", "2.7.3.1"] {
+            assert!(
+                err(&|c| c.version = v.into()).contains("must be X.Y.Z"),
+                "{v}"
+            );
+        }
+        assert!(err(&|c| c.version = "2.8.0".into()).contains("needs openbao.sha256_amd64"));
+        assert!(err(&|c| c.sha256_arm64 = Some("abc".into())).contains("openbao.sha256_arm64"));
+        assert!(err(&|c| c.sha256_amd64 = Some("g".repeat(64))).contains("openbao.sha256_amd64"));
+        for a in [
+            "http://bao.example.com",
+            "https://",
+            "https://bao.example.com/",
+            "https://bao\".example.com",
+            "https://bao.example.com:0",
+            "https://bao.example.com:99999",
+            "https://:8200",
+            "bao.example.com",
+        ] {
+            assert!(
+                err(&|c| c.api_addr = a.into()).contains("openbao.api_addr"),
+                "{a}"
+            );
+        }
+        for ok in ["https://bao.example.com:8443", "https://bao-1.example.com"] {
+            let mut c = section();
+            c.api_addr = ok.into();
+            validate(&c).unwrap();
+        }
+        let mut c = section();
+        c.version = "2.8.0".into();
+        c.sha256_amd64 = Some("a".repeat(64));
+        c.sha256_arm64 = Some("B".repeat(64));
+        validate(&c).unwrap();
+    }
+}

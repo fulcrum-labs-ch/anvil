@@ -759,6 +759,29 @@ is `db_path`; other databases keep theirs), pin `version` (and its `sha256` pins
 that release, and apply; the gate then takes the running daemon as its
 baseline. Step up again one minor at a time.
 
+### `[openbao]`
+
+OpenBao, one node with Raft storage in `/opt/openbao/data`, listening on
+`127.0.0.1:8200` only, without TLS. Serve it on the tailnet with a
+`[[caddy.site]]` (`upstream = "127.0.0.1:8200"`, `listen = "tailnet"`), which
+terminates TLS and passes the client address in `X-Forwarded-For`.
+
+| Field | Default |
+|---|---|
+| `version` | `"2.7.3"`. The `.deb` from OpenBao's GitHub release is SHA-256-verified before install (the built-in pins come from the release's GPG-signed `checksums.txt`); another version needs `sha256_amd64` and `sha256_arm64` |
+| `api_addr` | **required** — `https://<host>[:port]`, the address clients use: the Caddy site in front |
+| `ui` | `true` — OpenBao's web UI |
+
+anvil writes `/etc/openbao/openbao.hcl`, checks it with `bao operator
+validate-config` and only then enables and starts `openbao.service`; the
+package's own config (every interface, self-signed TLS) never runs.
+**Every restart seals OpenBao**: apply restarts it only when the config or the
+package changed, or it is not running, and then reports that it is sealed.
+Unseal by hand (`bao operator unseal`). `bao operator init`, the unseal and
+recovery keys, auth methods and PKI setup stay manual and are never in the
+config. `rollback` and removing the section stop and disable OpenBao and keep
+its data.
+
 ### `[tailscale]`
 
 | Field | Default |

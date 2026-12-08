@@ -1,8 +1,8 @@
 # Design: FerrisKey as an identity provider, behind an mTLS gate
 
 Status: **proposed 2026-12-08**. Tracking: #86. Milestone 1 (FerrisKey on the
-tailnet, as an example), step 2 (per-site `listen`) and step 3 (per-site
-`client_auth`) are implemented; the rest is not.
+tailnet, as an example), step 2 (per-site `listen`), step 3 (per-site
+`client_auth`) and step 4 (`[openbao]`) are implemented; the rest is not.
 
 ![FerrisKey behind an mTLS gate; OpenBao issues the device certificates](../diagrams/ferriskey-idp.png)
 
@@ -102,8 +102,9 @@ accepts every certificate the CA signed.
 - Devices generate their key in hardware and send a CSR to `pki/sign/<role>`.
   Never `pki/issue`: it generates the private key inside OpenBao.
 - Device certificates last 90 days.
-- OpenBao runs on its own host, tailnet only, with Raft storage and snapshots
-  kept elsewhere. A sealed or stopped OpenBao blocks new certificates only;
+- OpenBao runs on its own host with Raft storage and snapshots kept
+  elsewhere. It listens on loopback only; a `[caddy]` site on the tailnet
+  terminates TLS in front of it. A sealed or stopped OpenBao blocks new certificates only;
   Caddy keeps accepting the ones already issued.
 - Unseal keys and the root token live outside OpenBao (password manager,
   paper). anvil never runs `bao operator init` and never sees them.
@@ -116,10 +117,12 @@ may do.
 | Login | Depends on FerrisKey | Policy |
 |---|---|---|
 | OIDC via FerrisKey | yes | renew your own certificate |
-| userpass + TOTP, or a recovery client certificate | **no** | enroll a new device, break-glass |
+| userpass + TOTP | **no** | enroll a new device, break-glass |
 
 Without the second login a new device loops: FerrisKey needs a certificate,
-the certificate needs an OpenBao login, the login needs FerrisKey.
+the certificate needs an OpenBao login, the login needs FerrisKey. OpenBao's
+client-certificate login is not an option behind Caddy, which terminates TLS;
+the unseal and recovery keys, kept offline, are the last resort.
 
 ## 5. What anvil does
 
@@ -140,7 +143,9 @@ the certificate needs an OpenBao login, the login needs FerrisKey.
    `verify_if_given`, open paths, allowed fingerprints.
    *(done: `[caddy.site.client_auth]` with `ca`, `open_paths`,
    `allowed_fingerprints`; the CA is embedded in the Caddyfile)*
-4. `[openbao]` module: tailnet only, Raft storage, its own TLS.
+4. `[openbao]` module: Raft storage, loopback only behind a `[caddy]` tailnet site.
+   *(done: `[openbao]` with `version`, `sha256_amd64`, `sha256_arm64`,
+   `api_addr`, `ui`; init, unseal and PKI stay manual)*
 5. Runbook for the manual steps in section 5.
 6. Real-host test: milestone 1, then the gate, then SAML federation with AWS IAM
    Identity Center.

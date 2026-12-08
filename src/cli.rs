@@ -1538,6 +1538,7 @@ fn kept_data(id: &str) -> &'static str {
         "github_runner" => "the account home, sysbox and Docker",
         "forgejo_runner" => "its state directory",
         "coding_agents" => "the agent's home and data",
+        "openbao" => "its Raft storage in /opt/openbao/data (sealed) and the openbao package",
         _ => "its data",
     }
 }
@@ -4038,6 +4039,11 @@ server_name = "my-server"
 firewall_name = "anvil"
 keep_public_ssh = true                     # false: no SSH-from-anywhere rule; needs tailnet_only_ssh
 
+# OpenBao on loopback; serve it on the tailnet with a [[caddy.site]] (upstream
+# 127.0.0.1:8200). Init, unseal and PKI setup stay manual.
+[openbao]
+api_addr = "https://bao.example.com"       # the address clients use (the Caddy site)
+
 # netcup SCP firewall, run locally with NETCUP_SCP_REFRESH_TOKEN exported.
 [netcup]
 server = "v2202501234567890123"           # SCP server id, name or nickname
@@ -4759,6 +4765,10 @@ mod tests {
             ("github_runner", "the account home, sysbox and Docker"),
             ("forgejo_runner", "its state directory"),
             ("coding_agents", "the agent's home and data"),
+            (
+                "openbao",
+                "its Raft storage in /opt/openbao/data (sealed) and the openbao package",
+            ),
         ] {
             assert_eq!(super::kept_data(id), kept, "{id}");
         }
