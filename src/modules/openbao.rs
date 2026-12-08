@@ -39,7 +39,7 @@ const MARKER: &str = "# Managed by anvil — do not edit by hand";
 fn stop() -> String {
     format!(
         "systemctl disable --now openbao >/dev/null 2>&1 || true; \
-         if systemctl is-active --quiet openbao || systemctl is-enabled --quiet openbao; then \
+         if systemctl is-active --quiet openbao || [ \"$(systemctl is-enabled openbao 2>/dev/null)\" = enabled ]; then \
          printf '{MARK_FAILED} openbao is still enabled or running after systemctl disable --now\\n'; \
          exit 1; fi"
     )
@@ -150,7 +150,7 @@ impl OpenbaoModule {
             format!("install openbao {}", self.cfg.version),
             format!("[ \"$(dpkg-query -W -f='${{Version}}' openbao 2>/dev/null)\" = {ver} ]"),
             format!(
-                "{{ command -v curl >/dev/null 2>&1 && [ -f /etc/ssl/certs/ca-certificates.crt ]; }} || {boot}\n\
+                "{{ command -v curl >/dev/null 2>&1 && [ -f /etc/ssl/certs/ca-certificates.crt ]; }} || {{ {boot}; }}\n\
                  __bao_ver={ver}\n\
                  __bao_arch=$(dpkg --print-architecture)\n\
                  case \"$__bao_arch\" in\n\
@@ -418,20 +418,38 @@ mod tests {
 
     #[test]
     fn install_brings_curl_and_ca_certificates_first() {
-        let apply = module(|_| {}).declaration().render_apply();
+        let d = module(|_| {}).declaration();
+        let apply = d.render_apply();
         let boot = crate::modules::apt_install(&["curl", "ca-certificates"]);
         let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
         assert!(at(&boot) < at("curl -fsSL"));
-        assert!(apply.contains(&format!(
-            "{{ command -v curl >/dev/null 2>&1 && [ -f /etc/ssl/certs/ca-certificates.crt ]; }} || {boot}\n"
-        )));
+        // apt runs only when something is missing.
+        let guard = d.commands[0].converge.lines().next().unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("anvil-bao-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.crt");
+        let run = || {
+            let s = format!(
+                "set -euo pipefail\napt-get() {{ echo \"apt-get $*\" | cut -d' ' -f1-4; }}\n{}\n",
+                guard.replace("/etc/ssl/certs/ca-certificates.crt", &ca.to_string_lossy())
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &s])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let _ = std::fs::remove_file(&ca);
+        assert!(run().contains("install"), "missing CA bundle installs");
+        std::fs::write(&ca, "x").unwrap();
+        assert_eq!(run(), "", "curl and CA bundle present: no apt");
     }
 
     /// Run a script with systemctl stubbed (is-* return state, MainPID 42)
     /// and readlink printing exe; returns (exit ok, calls).
     fn stubbed(script: &str, state: u8, exe: &str) -> (bool, String) {
         let s = format!(
-            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo 42 ;; is-*) return {state} ;; \
+            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo 42 ;; is-enabled) [ {state} != 0 ] || echo enabled; return {state} ;; is-*) return {state} ;; \
              *) echo \"systemctl $*\" >&3 ;; esac; }}\nreadlink() {{ printf '%s\\n' '{exe}'; }}\n{script}\n"
         );
         let out = std::process::Command::new("bash")

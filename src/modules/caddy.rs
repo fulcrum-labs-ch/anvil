@@ -1899,7 +1899,11 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         let m = module(mixed);
         let rb = m.declaration().render_rollback();
         let close = rb.find("ufw delete allow 443/tcp").expect("close");
-        assert!(close < rb.find("caddy validate").expect("restored config check"));
+        assert!(
+            close
+                < rb.find("# rollback: /etc/caddy/Caddyfile")
+                    .expect("restore")
+        );
         let public = ["ufw allow 80/tcp", "ufw allow 443/tcp", "ufw allow 443/udp"];
         let run = |m: &CaddyModule| {
             let script = format!(
