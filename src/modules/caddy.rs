@@ -105,7 +105,8 @@ pub fn validate_client_auth(s: &CaddySite) -> Result<()> {
         let ok = p.starts_with('/')
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._~%/*-".contains(c))
-            && p.chars().any(|c| c != '/' && c != '*');
+            // `%*` is Caddy's wildcard for an escaped span.
+            && p.chars().any(|c| !"/*%".contains(c));
         if !ok {
             return err(
                 "open_paths",
@@ -1793,7 +1794,9 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         ] {
             rejects(check(bad, &[], &[]), "client_auth.ca");
         }
-        for bad in ["realms/x", "/*", "*", "/a b", "/a\"b", "/{x}", "/a;b"] {
+        for bad in [
+            "realms/x", "/*", "*", "/%*", "/*/%*/", "/a b", "/a\"b", "/{x}", "/a;b",
+        ] {
             rejects(check(PEM, &[bad], &[]), "client_auth.open_paths");
         }
         let empty_hash = format!("sha256:{NO_CERT_FINGERPRINT}");
