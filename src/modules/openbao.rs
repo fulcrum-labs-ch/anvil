@@ -34,18 +34,19 @@ pub const DATA_DIR: &str = "/opt/openbao/data";
 pub const LISTEN: &str = "127.0.0.1:8200";
 /// First line of our config; a restored file without it is the package's.
 const MARKER: &str = "# Managed by anvil — do not edit by hand";
-/// Disable and stop; unless systemd then reports it inactive and not
-/// enabled (a missing unit is inactive), the run fails: rollback stops
-/// before restoring the package config.
+/// Disable and stop. Unless systemd then confirms it (no such unit, or
+/// inactive and disabled or masked), the run fails: rollback stops before
+/// restoring the package config.
 fn stop() -> String {
     format!(
         "systemctl disable --now openbao >/dev/null 2>&1 || true; \
+         __bao_l=$(systemctl show -p LoadState --value openbao 2>/dev/null || true); \
          __bao_a=$(systemctl is-active openbao 2>/dev/null || true); \
          __bao_e=$(systemctl is-enabled openbao 2>/dev/null || true); \
-         case \"$__bao_a/$__bao_e\" in */enabled*) __bao_up=1 ;; inactive/*|failed/*) __bao_up=0 ;; *) __bao_up=1 ;; esac; \
-         if [ \"$__bao_up\" = 1 ]; then \
-         printf '{MARK_FAILED} openbao is not confirmed stopped and disabled (active: %s, enabled: %s)\\n' \"$__bao_a\" \"$__bao_e\"; \
-         exit 1; fi"
+         case \"$__bao_l/$__bao_a/$__bao_e\" in not-found/*) ;; \
+         loaded/inactive/disabled|loaded/failed/disabled|loaded/inactive/masked*|loaded/failed/masked*) ;; \
+         *) printf '{MARK_FAILED} openbao is not confirmed stopped and disabled (load: %s, active: %s, enabled: %s)\\n' \
+         \"$__bao_l\" \"$__bao_a\" \"$__bao_e\"; exit 1 ;; esac"
     )
 }
 /// The running OpenBao still executes a binary dpkg has since replaced
@@ -190,14 +191,16 @@ impl OpenbaoModule {
             describe: "openbao configuration".into(),
             // Offline: parses the file, opens no storage.
             validate: format!("bao operator validate-config -config={cfg} >/dev/null"),
+            // Enabled only once it runs: a failed restart, reverted to the
+            // package config, must not leave a unit that starts on boot.
             reload: format!(
                 "if ! declare -p __creates >/dev/null 2>&1; then :; \
-                 else systemctl enable openbao >/dev/null 2>&1 && \
+                 else __bao_r=0; \
                  if [[ \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *\" {CONFIG_PATH} \"* ]] \
                  || [ \"${{__bao_pkg:-0}}\" = 1 ] || {RUNS_OLD_BINARY} || ! systemctl is-active --quiet openbao; then \
-                 systemctl restart openbao && \
-                 printf 'CHANGED: openbao started; it is sealed until unsealed (bao operator unseal)\\n'; \
-                 fi; fi"
+                 __bao_r=1; systemctl restart openbao; fi \
+                 && systemctl enable openbao >/dev/null 2>&1 \
+                 && {{ [ \"$__bao_r\" = 0 ] || printf 'CHANGED: openbao started; it is sealed until unsealed (bao operator unseal)\\n'; }}; fi"
             ),
         }
     }
@@ -350,7 +353,7 @@ mod tests {
             let f = dir.join("openbao.hcl");
             std::fs::write(&f, format!("{first}\nui = true\n")).unwrap();
             let script = format!(
-                "exec 3>&1\nsystemctl() {{ case \"$1\" in is-active) echo inactive; return 3 ;; is-enabled) echo disabled; return 1 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n{}\n",
+                "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo loaded ;; is-active) echo inactive; return 3 ;; is-enabled) echo disabled; return 1 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n{}\n",
                 check.replace(CONFIG_PATH, &f.to_string_lossy())
             );
             let out = std::process::Command::new("bash")
@@ -413,7 +416,7 @@ mod tests {
             let out = run(pre, active);
             assert_eq!(
                 out,
-                "systemctl enable openbao\nsystemctl restart openbao\n\
+                "systemctl restart openbao\nsystemctl enable openbao\n\
                  CHANGED: openbao started; it is sealed until unsealed (bao operator unseal)\n",
                 "{pre} {active}"
             );
@@ -453,7 +456,7 @@ mod tests {
     /// and readlink printing exe; returns (exit ok, calls).
     fn stubbed(script: &str, state: u8, exe: &str) -> (bool, String) {
         let s = format!(
-            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo 42 ;; is-active) [ \"$2\" = --quiet ] || {{ [ {state} = 0 ] && echo active || echo inactive; }}; return {state} ;; is-enabled) [ \"$2\" = --quiet ] || {{ [ {state} = 0 ] && echo enabled || echo disabled; }}; return {state} ;; \
+            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) [ \"$3\" = LoadState ] && echo loaded || echo 42 ;; is-active) [ \"$2\" = --quiet ] || {{ [ {state} = 0 ] && echo active || echo inactive; }}; return {state} ;; is-enabled) [ \"$2\" = --quiet ] || {{ [ {state} = 0 ] && echo enabled || echo disabled; }}; return {state} ;; \
              *) echo \"systemctl $*\" >&3 ;; esac; }}\nreadlink() {{ printf '%s\\n' '{exe}'; }}\n{script}\n"
         );
         let out = std::process::Command::new("bash")
@@ -507,10 +510,51 @@ mod tests {
             String::from_utf8_lossy(&o.stdout)
         );
         assert!(!ok, "{out}");
+        // Stopped, but its enablement unknown: no proof.
+        let blank = format!(
+            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo loaded ;; is-active) echo inactive; return 3 ;; is-enabled) return 1 ;; esac; }}\n{script}\n"
+        );
+        let o = std::process::Command::new("bash")
+            .args(["-c", &blank])
+            .output()
+            .unwrap();
+        assert!(
+            !o.status.success(),
+            "{}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+        // No unit at all: nothing can start, so nothing to stop.
+        let gone = format!(
+            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo not-found ;; *) return 1 ;; esac; }}\n{script}\n"
+        );
+        let o = std::process::Command::new("bash")
+            .args(["-c", &gone])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         assert!(
             out.contains("FAILED: openbao is not confirmed stopped and disabled")
                 && !out.contains("continued"),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn a_failed_restart_leaves_openbao_disabled() {
+        let g = module(|_| {}).reload_guard();
+        let s = format!(
+            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo 0 ;; is-active) return 3 ;; restart) echo \"systemctl $*\" >&3; return 1 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n\
+             __creates=(); __reverts=()\n{}\n",
+            g.reload
+        );
+        let o = std::process::Command::new("bash")
+            .args(["-c", &s])
+            .output()
+            .unwrap();
+        assert!(!o.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "systemctl restart openbao\n"
         );
     }
 
