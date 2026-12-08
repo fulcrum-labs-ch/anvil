@@ -34,7 +34,19 @@ pub const DATA_DIR: &str = "/opt/openbao/data";
 pub const LISTEN: &str = "127.0.0.1:8200";
 /// First line of our config; a restored file without it is the package's.
 const MARKER: &str = "# Managed by anvil — do not edit by hand";
-const STOP: &str = "systemctl disable --now openbao >/dev/null 2>&1 || true";
+/// Disable and stop; a unit still enabled or running afterwards fails
+/// the run (rollback then stops before restoring the package config).
+fn stop() -> String {
+    format!(
+        "systemctl disable --now openbao >/dev/null 2>&1 || true; \
+         if systemctl is-active --quiet openbao || systemctl is-enabled --quiet openbao; then \
+         printf '{MARK_FAILED} openbao is still enabled or running after systemctl disable --now\\n'; \
+         exit 1; fi"
+    )
+}
+/// The running OpenBao still executes a binary dpkg has since replaced
+/// (an apply stopped between the install and the guarded restart).
+const RUNS_OLD_BINARY: &str = "[[ \"$(readlink /proc/\"$(systemctl show -p MainPID --value openbao 2>/dev/null)\"/exe 2>/dev/null)\" == *' (deleted)' ]]";
 
 /// Load-time check: pins are 64 hex, a non-default `version` needs both,
 /// `version` is X.Y.Z and `api_addr` an https URL of a plain host.
@@ -133,11 +145,13 @@ impl OpenbaoModule {
         let ver = shell_escape(&self.cfg.version);
         let (amd64, arm64) = self.checksums();
         let (amd64, arm64) = (shell_escape(&amd64), shell_escape(&arm64));
+        let boot = super::apt_install(&["curl", "ca-certificates"]);
         ManagedCommand::new(
             format!("install openbao {}", self.cfg.version),
             format!("[ \"$(dpkg-query -W -f='${{Version}}' openbao 2>/dev/null)\" = {ver} ]"),
             format!(
-                "__bao_ver={ver}\n\
+                "{{ command -v curl >/dev/null 2>&1 && [ -f /etc/ssl/certs/ca-certificates.crt ]; }} || {boot}\n\
+                 __bao_ver={ver}\n\
                  __bao_arch=$(dpkg --print-architecture)\n\
                  case \"$__bao_arch\" in\n\
                  \x20 amd64) __bao_sha={amd64} ;;\n\
@@ -176,7 +190,7 @@ impl OpenbaoModule {
                 "if ! declare -p __creates >/dev/null 2>&1; then :; \
                  else systemctl enable openbao >/dev/null 2>&1 && \
                  if [[ \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *\" {CONFIG_PATH} \"* ]] \
-                 || [ \"${{__bao_pkg:-0}}\" = 1 ] || ! systemctl is-active --quiet openbao; then \
+                 || [ \"${{__bao_pkg:-0}}\" = 1 ] || {RUNS_OLD_BINARY} || ! systemctl is-active --quiet openbao; then \
                  systemctl restart openbao && \
                  printf 'CHANGED: openbao started; it is sealed until unsealed (bao operator unseal)\\n'; \
                  fi; fi"
@@ -196,7 +210,7 @@ impl Module for OpenbaoModule {
             // Probe-visible; started by the guarded reload, never earlier.
             .command(ManagedCommand::new(
                 "openbao service is enabled and running",
-                "systemctl is-enabled --quiet openbao && systemctl is-active --quiet openbao",
+                format!("systemctl is-enabled --quiet openbao && systemctl is-active --quiet openbao && ! {RUNS_OLD_BINARY}"),
                 ": # started by the guarded reload below",
             ))
             .file(ManagedFile::new(
@@ -208,12 +222,13 @@ impl Module for OpenbaoModule {
             .guarded_reload(self.reload_guard())
             // A revert that put the package's config back: never run on it.
             .after_revert(format!(
-                "  if [ \"$(head -n1 {} 2>/dev/null)\" != {} ]; then {STOP}; fi",
+                "  if [ \"$(head -n1 {} 2>/dev/null)\" != {} ]; then {}; fi",
                 shell_escape(CONFIG_PATH),
-                shell_escape(MARKER)
+                shell_escape(MARKER),
+                stop()
             ))
             // Rollback and removal restore the package's config: stop first.
-            .rollback_first(format!("{STOP}\n"))
+            .rollback_first(format!("{}\n", stop()))
     }
 }
 
@@ -315,7 +330,7 @@ mod tests {
             .rfind("validation or reload failed")
             .expect("failure branch");
         let tail = &apply[failed..];
-        let stop = tail.find(STOP).expect("stop on revert");
+        let stop = tail.find(&stop()).expect("stop on revert");
         assert!(stop < tail.find("exit 1").expect("exit"));
         // Only when the restored file is not ours: a rejected change to a
         // working config keeps the running (unsealed) OpenBao.
@@ -331,7 +346,7 @@ mod tests {
             let f = dir.join("openbao.hcl");
             std::fs::write(&f, format!("{first}\nui = true\n")).unwrap();
             let script = format!(
-                "exec 3>&1\nsystemctl() {{ echo \"systemctl $*\" >&3; }}\n{}\n",
+                "exec 3>&1\nsystemctl() {{ case \"$1\" in is-*) return 1 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n{}\n",
                 check.replace(CONFIG_PATH, &f.to_string_lossy())
             );
             let out = std::process::Command::new("bash")
@@ -350,7 +365,7 @@ mod tests {
     #[test]
     fn rollback_stops_openbao_before_restoring_and_never_starts_it() {
         let rb = module(|_| {}).declaration().render_rollback();
-        let stop = rb.find(STOP).expect("stop");
+        let stop = rb.find(&stop()).expect("stop");
         assert!(stop < rb.find("/etc/openbao/openbao.hcl").expect("restore"));
         // With no change arrays (rollback) the reload does nothing.
         let g = module(|_| {}).reload_guard();
@@ -372,7 +387,7 @@ mod tests {
         let g = module(|_| {}).reload_guard();
         let run = |pre: &str, active: bool| {
             let script = format!(
-                "exec 3>&1\nsystemctl() {{ case \"$1\" in is-active) {} ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n\
+                "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo 0 ;; is-active) {} ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n\
                  {pre}\n{}\n",
                 if active { "return 0" } else { "return 3" },
                 g.reload
@@ -399,6 +414,71 @@ mod tests {
                 "{pre} {active}"
             );
         }
+    }
+
+    #[test]
+    fn install_brings_curl_and_ca_certificates_first() {
+        let apply = module(|_| {}).declaration().render_apply();
+        let boot = crate::modules::apt_install(&["curl", "ca-certificates"]);
+        let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
+        assert!(at(&boot) < at("curl -fsSL"));
+        assert!(apply.contains(&format!(
+            "{{ command -v curl >/dev/null 2>&1 && [ -f /etc/ssl/certs/ca-certificates.crt ]; }} || {boot}\n"
+        )));
+    }
+
+    /// Run a script with systemctl stubbed (is-* return state, MainPID 42)
+    /// and readlink printing exe; returns (exit ok, calls).
+    fn stubbed(script: &str, state: u8, exe: &str) -> (bool, String) {
+        let s = format!(
+            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo 42 ;; is-*) return {state} ;; \
+             *) echo \"systemctl $*\" >&3 ;; esac; }}\nreadlink() {{ printf '%s\\n' '{exe}'; }}\n{script}\n"
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &s])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    #[test]
+    fn an_old_binary_still_running_is_drift_and_restarts() {
+        // An apply stopped between dpkg and the guarded restart.
+        let d = module(|_| {}).declaration();
+        let svc = &d.commands[1].detect;
+        let old = "/usr/bin/bao (deleted)";
+        assert!(stubbed(svc, 0, "/usr/bin/bao").0);
+        assert!(!stubbed(svc, 0, old).0);
+        let reload = format!(
+            "__creates=(); __reverts=()\n{}",
+            module(|_| {}).reload_guard().reload
+        );
+        assert_eq!(
+            stubbed(&reload, 0, "/usr/bin/bao").1,
+            "systemctl enable openbao\n"
+        );
+        assert!(stubbed(&reload, 0, old)
+            .1
+            .contains("systemctl restart openbao\n"));
+    }
+
+    #[test]
+    fn stopping_fails_loudly_when_openbao_stays_up() {
+        let script = format!("{}\necho continued", stop());
+        assert_eq!(
+            stubbed(&script, 1, ""),
+            (true, "systemctl disable --now openbao\ncontinued\n".into())
+        );
+        let (ok, out) = stubbed(&script, 0, "");
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains("FAILED: openbao is still enabled or running")
+                && !out.contains("continued"),
+            "{out}"
+        );
     }
 
     #[test]
