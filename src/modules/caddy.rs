@@ -8,7 +8,10 @@
 //!   holds no secrets. Basic-auth hashes live in per-site snippets computed on
 //!   the host (`0640 root:caddy`), imported by path.
 //! - ufw gets 80/tcp, 443/tcp and 443/udp (HTTP/3) when ufw is installed;
-//!   `listen = "tailnet"` allows only 443 tcp/udp, on `tailscale0`.
+//!   with every site on the tailnet (`listen = "tailnet"`, per site or for
+//!   all) it allows only 443 tcp/udp, on `tailscale0`. A tailnet site beside
+//!   a public one shares the public ports, so Caddy answers it with 403 for
+//!   any address outside [`TAILNET_RANGES`].
 //! - `tls = "tailscale"` sites get their cert from tailscaled, which a
 //!   drop-in permits for the caddy user (`TS_PERMIT_CERT_UID`).
 //! - `tls = "dns"` sites need a DNS-provider module the packaged Caddy lacks:
@@ -34,6 +37,23 @@ use crate::error::{AnvilError, Result};
 use crate::escape::{shell_escape, shell_escape_join};
 
 use super::{apt_install, Module};
+
+/// Tailscale's address ranges (IPv4 CGNAT and its IPv6 ULA prefix): the only
+/// clients a tailnet site answers when it shares the public ports.
+// shortcut: a provider network that routes 100.64.0.0/10 to this host could
+// pass the fence; bind tailnet sites to the node's own address if that matters.
+pub const TAILNET_RANGES: &str = "100.64.0.0/10 fd7a:115c:a1e0::/48";
+
+/// A site's `listen`: its own, else `[caddy] listen`.
+pub fn site_listen<'a>(c: &'a CaddySection, site: &'a CaddySite) -> &'a str {
+    site.listen.as_deref().unwrap_or(&c.listen)
+}
+
+/// The public ports open when any site is public; with every site on the
+/// tailnet, ufw keeps them to `tailscale0`.
+pub fn opens_public_ports(c: &CaddySection) -> bool {
+    c.sites.iter().any(|s| site_listen(c, s) == "public")
+}
 
 /// The Caddyfile this module owns (Fixed Contract for drift/rollback).
 pub const CADDYFILE: &str = "/etc/caddy/Caddyfile";
@@ -262,8 +282,14 @@ impl CaddyModule {
              \t\t?Referrer-Policy \"strict-origin-when-cross-origin\"\n\
              \t\t-Server\n\t}\n}\n",
         );
+        let public_ports = opens_public_ports(c);
         for site in &c.sites {
             s.push_str(&format!("\n{} {{\n\timport anvil_headers\n", site.domain));
+            // ufw fences the tailnet only while no site needs the public ports.
+            let fenced = public_ports && site_listen(c, site) == "tailnet";
+            if fenced {
+                s.push_str(&format!("\t@anvil_offnet not remote_ip {TAILNET_RANGES}\n"));
+            }
             if !site.allow.is_empty() {
                 s.push_str(&format!(
                     "\t@anvil_denied not remote_ip {}\n",
@@ -282,6 +308,9 @@ impl CaddyModule {
                 ));
             }
             s.push_str("\troute {\n");
+            if fenced {
+                s.push_str("\t\trespond @anvil_offnet 403\n");
+            }
             if !site.allow.is_empty() {
                 s.push_str("\t\trespond @anvil_denied 403\n");
             }
@@ -475,10 +504,14 @@ impl CaddyModule {
     /// ufw rules for HTTP, HTTPS and HTTP/3; aligned when ufw is absent.
     /// Needles match `ufw show added` exactly like the firewall module's.
     /// Tailnet: no ACME site is allowed there, so HTTP stays shut.
-    /// Switching `listen` deletes the other mode's rules.
+    /// Switching between the two deletes the other mode's rules.
     fn ufw_commands(&self) -> Vec<ManagedCommand> {
         let (add, stale) = self.ufw_rules();
-        let c = &self.cfg;
+        let mode = if opens_public_ports(&self.cfg) {
+            "a site is public"
+        } else {
+            "every site is on the tailnet"
+        };
         let adds = add.iter().map(|(rule, comment)| {
             ManagedCommand::new(
                 format!("firewall {rule} (caddy)"),
@@ -500,7 +533,7 @@ impl CaddyModule {
             .filter(|(rule, _)| !self.firewall_allows.contains(rule))
             .map(|(rule, comment)| {
                 ManagedCommand::new(
-                    format!("firewall remove {rule} (caddy, listen = {:?})", c.listen),
+                    format!("firewall remove {rule} (caddy, {mode})"),
                     format!(
                         "! command -v ufw >/dev/null 2>&1 || \
                          ! ufw show added 2>/dev/null | grep -xF {} >/dev/null",
@@ -512,7 +545,7 @@ impl CaddyModule {
         adds.chain(deletes).collect()
     }
 
-    /// The ufw rules for the configured `listen` (rule, its comment clause),
+    /// The ufw rules for the sites' `listen` (rule, its comment clause),
     /// then the other mode's, which are stale.
     fn ufw_rules(&self) -> (Vec<UfwRule>, Vec<UfwRule>) {
         let c = &self.cfg;
@@ -534,10 +567,10 @@ impl CaddyModule {
                 " comment 'anvil caddy'",
             )
         });
-        if c.listen == "tailnet" {
-            (tailnet.to_vec(), public.to_vec())
-        } else {
+        if opens_public_ports(c) {
             (public.to_vec(), tailnet.to_vec())
+        } else {
+            (tailnet.to_vec(), public.to_vec())
         }
     }
 
@@ -772,6 +805,7 @@ mod tests {
             tls: "acme".into(),
             dns_provider: None,
             dns_token: None,
+            listen: None,
         }
     }
 
@@ -1432,6 +1466,118 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         c.listen = "tailnet".into();
         c.sites[0].domain = "n1.tail1.ts.net".into();
         c.sites[0].tls = "tailscale".into();
+    }
+
+    /// A tailnet site beside the default (public) one.
+    fn mixed(c: &mut CaddySection) {
+        let mut t = site("n1.tail1.ts.net", "127.0.0.1:5555");
+        t.tls = "tailscale".into();
+        t.listen = Some("tailnet".into());
+        c.sites.push(t);
+    }
+
+    fn public_site(domain: &str) -> CaddySite {
+        let mut s = site(domain, "127.0.0.1:8080");
+        s.listen = Some("public".into());
+        s
+    }
+
+    #[test]
+    fn a_tailnet_site_beside_a_public_one_is_fenced_in_caddy() {
+        // ufw cannot tell two sites on one port apart: the public ports open,
+        // and caddy itself refuses the tailnet site to every other address.
+        let m = module(|c| {
+            mixed(c);
+            c.sites[1].allow = vec!["100.101.102.103".into()];
+        });
+        let apply = m.declaration().render_apply();
+        assert!(
+            apply.contains("ufw allow 443/tcp >/dev/null"),
+            "public ports open"
+        );
+        assert!(
+            !apply.contains(
+                "ufw allow in on tailscale0 to any port 443 proto tcp comment 'anvil caddy' >"
+            ),
+            "no tailnet-only rule is added"
+        );
+        assert_eq!(
+            m.declaration().owns,
+            ["ufw:allow 80/tcp", "ufw:allow 443/tcp", "ufw:allow 443/udp"]
+        );
+        let f = m.caddyfile();
+        let Some((public, tail)) = f.split_once("\nn1.tail1.ts.net {\n") else {
+            panic!("{f}");
+        };
+        assert!(
+            !public.contains("anvil_offnet"),
+            "the public site is open: {f}"
+        );
+        assert!(
+            tail.contains(&format!("\t@anvil_offnet not remote_ip {TAILNET_RANGES}\n")),
+            "{f}"
+        );
+        // The fence is the route's first handler: before allow, auth and proxy.
+        let Some((_, route)) = tail.split_once("\troute {\n") else {
+            panic!("{f}");
+        };
+        assert!(
+            route.starts_with("\t\trespond @anvil_offnet 403\n\t\trespond @anvil_denied 403\n"),
+            "{f}"
+        );
+    }
+
+    #[test]
+    fn sites_all_on_the_tailnet_keep_ufw_as_the_fence() {
+        // [caddy] public, but its only site is on the tailnet: exactly what
+        // listen = "tailnet" renders (no public port, no caddy-side fence).
+        let per_site = module(|c| {
+            tailnet(c);
+            c.listen = "public".into();
+            c.sites[0].listen = Some("tailnet".into());
+        });
+        let whole = module(tailnet);
+        assert_eq!(per_site.declaration().owns, whole.declaration().owns);
+        assert_eq!(per_site.caddyfile(), whole.caddyfile());
+        // Configs without a per-site listen render as before: no fence.
+        for m in [whole, module(|_| {})] {
+            assert!(!m.caddyfile().contains("anvil_offnet"));
+        }
+    }
+
+    #[test]
+    fn a_public_site_opens_the_public_ports_under_a_tailnet_default() {
+        let m = module(|c| {
+            tailnet(c);
+            c.sites.push(public_site("www.example.com"));
+        });
+        assert_eq!(
+            m.declaration().owns,
+            ["ufw:allow 80/tcp", "ufw:allow 443/tcp", "ufw:allow 443/udp"]
+        );
+        let f = m.caddyfile();
+        let Some((tail, public)) = f.split_once("\nwww.example.com {\n") else {
+            panic!("{f}");
+        };
+        assert!(tail.contains("respond @anvil_offnet 403"), "{f}");
+        assert!(!public.contains("anvil_offnet"), "{f}");
+    }
+
+    #[test]
+    fn a_public_site_removes_the_tailscale0_rules() {
+        let added = [
+            "ufw allow in on tailscale0 to any port 443 proto tcp comment 'anvil caddy'",
+            "ufw allow in on tailscale0 to any port 443 proto udp comment 'anvil caddy'",
+        ];
+        let m = module(|c| {
+            tailnet(c);
+            c.sites.push(public_site("www.example.com"));
+        });
+        let calls = run_ufw(&m, &added);
+        for proto in ["tcp", "udp"] {
+            let rule = format!("ufw delete allow in on tailscale0 to any port 443 proto {proto}\n");
+            assert!(calls.contains(&rule), "{rule}: {calls}");
+        }
     }
 
     #[test]

@@ -2399,6 +2399,7 @@ mod tests {
                 tls: "acme".into(),
                 dns_provider: None,
                 dns_token: None,
+                listen: None,
             }],
             order_override: OrderOverride::default(),
         };

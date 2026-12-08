@@ -1266,6 +1266,9 @@ pub struct CaddySite {
     /// `tls = "dns"`: provider API token; pass it as `${ENV}`.
     #[serde(default)]
     pub dns_token: Option<String>,
+    /// `public` or `tailnet`; unset = `[caddy] listen`.
+    #[serde(default)]
+    pub listen: Option<String>,
 }
 
 impl CaddySite {

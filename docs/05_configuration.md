@@ -527,8 +527,9 @@ basic_auth = { user = "ops", password_hash = "${GIT_PASSWORD_HASH}" }   # option
 | `ca` | `"public"` (Let's Encrypt/ZeroSSL); `"staging"` (Let's Encrypt staging, for tests); `"internal"` (Caddy's local CA) |
 | `http_port` / `https_port` | `80` / `443` (public ACME needs these) |
 | `hsts` | `true` (two years, no preload) |
-| `listen` | `"public"`; `"tailnet"`: only 443 tcp/udp, on `tailscale0` (needs `[tailscale]` and `[firewall]`; no `acme` sites). Switching removes the other mode's caddy ufw rules; ones also in `[firewall] allow` stay |
+| `listen` | `"public"`; `"tailnet"`: only 443 tcp/udp, on `tailscale0` (needs `[tailscale]` and `[firewall]`; no `acme` sites). The default for every site; `site[].listen` overrides it. Switching removes the other mode's caddy ufw rules; ones also in `[firewall] allow` stay |
 | `site[].domain` / `site[].upstream` | required: hostname, `host:port` |
+| `site[].listen` | `listen` above — `"public"` or `"tailnet"` for this site. Once any site is public, ufw opens the public ports for all of them (they share 443), so a tailnet site beside a public one is fenced by Caddy instead: 403 for any client outside Tailscale's ranges (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Clients reaching it through a subnet router without SNAT are refused too |
 | `site[].allow` | `[]` (everyone) — IPs/CIDRs |
 | `site[].basic_auth` | – `{ user, password_hash }`; hash from `caddy hash-password`, best passed as `${ENV}`. Written to `/etc/caddy/anvil-auth/<domain>.caddy`; when the site drops `basic_auth` or leaves the config, the next `apply` deletes that file, after Caddy loaded the config without it |
 | `site[].tls` | `"acme"` (the `ca` above); `"tailscale"`: a `*.ts.net` name, certificate from tailscaled (enable MagicDNS and HTTPS Certificates in the tailnet); `"dns"`: ACME DNS-01, works with `listen = "tailnet"` |
@@ -540,7 +541,7 @@ socket `/var/lib/caddy/admin.sock` (root and the `caddy` user only), not on
 TCP `localhost:2019`; `systemctl reload caddy` uses it. Password hashes are written on the host
 to `/etc/caddy/anvil-auth/<domain>.caddy` (`0640 root:caddy`) and never shown
 by `diff`. Rollback restores the previous Caddyfile and never deletes
-certificates in `/var/lib/caddy`. With `listen = "public"`, open TCP 80, TCP 443 and UDP 443 in the
+certificates in `/var/lib/caddy`. With any public site, open TCP 80, TCP 443 and UDP 443 in the
 provider firewall (Hetzner, netcup) too. A `tailscale` site adds
 `TS_PERMIT_CERT_UID=caddy` to tailscaled (drop-in
 `/etc/systemd/system/tailscaled.service.d/99-anvil-caddy.conf`) and restarts it

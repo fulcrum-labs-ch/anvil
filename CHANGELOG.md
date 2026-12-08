@@ -91,6 +91,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[caddy]`: `site[].listen` puts one site on the tailnet and another in
+  public on the same host. `[caddy] listen` stays the default. While any
+  site is public, ufw opens the public ports and Caddy refuses a tailnet
+  site to clients outside Tailscale's address ranges (403). Configs without
+  it render as before (#86).
+
 - `[coding_agents] build_cache_max` + `build_cache_dirs` (#83): a soft size
   cap per Cargo project for the agent user. anvil builds cargo-sweep 0.8.0
   as that user (`cargo install --locked`; it needs its own `cargo`) and runs
