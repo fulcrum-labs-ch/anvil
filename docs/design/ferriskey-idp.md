@@ -144,6 +144,11 @@ the certificate needs an OpenBao login, the login needs FerrisKey.
 5. Runbook for the manual steps in section 5.
 6. Real-host test: milestone 1, then the gate, then SAML federation with AWS IAM
    Identity Center.
+7. Optional, later: **admin devices only.** A per-path fingerprint list in
+   `client_auth`, so FerrisKey's admin API answers only the admins' own
+   devices with 403-before-FerrisKey for every other certificate. Without it,
+   admin access rests on the certificate, FerrisKey's admin role and
+   passkeys. Needs FerrisKey's exact admin API paths first (step 6).
 
 Field names in steps 2 to 4 become public TOML. They are fixed in each step's
 own review, not here.
