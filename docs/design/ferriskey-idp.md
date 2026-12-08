@@ -2,7 +2,8 @@
 
 Status: **proposed 2026-12-08**. Tracking: #86. Milestone 1 (FerrisKey on the
 tailnet, as an example), step 2 (per-site `listen`), step 3 (per-site
-`client_auth`) and step 4 (`[openbao]`) are implemented; the rest is not.
+`client_auth`) and step 4 (`[openbao]`) are implemented, and step 5 is the
+[runbook](ferriskey-runbook.md); the real-host test (step 6) is not done.
 
 ![FerrisKey behind an mTLS gate; OpenBao issues the device certificates](../diagrams/ferriskey-idp.png)
 
@@ -147,6 +148,7 @@ the unseal and recovery keys, kept offline, are the last resort.
    *(done: `[openbao]` with `version`, `sha256_amd64`, `sha256_arm64`,
    `api_addr`, `ui`; init, unseal and PKI stay manual)*
 5. Runbook for the manual steps in section 5.
+   *(done: [ferriskey-runbook.md](ferriskey-runbook.md))*
 6. Real-host test: milestone 1, then the gate, then SAML federation with AWS IAM
    Identity Center.
 7. Optional, later: **admin devices only.** A per-path fingerprint list in
