@@ -1222,7 +1222,7 @@ impl Config {
                 c,
                 self.tls.is_some(),
                 self.tailscale.is_some(),
-                self.firewall.is_some(),
+                self.firewall.as_ref(),
             )?;
         }
         // `plugin::<name>` ids are resolved against discovered plugins later;
@@ -1896,7 +1896,7 @@ fn validate_caddy(
     c: &CaddySection,
     tls_enabled: bool,
     tailscale: bool,
-    firewall: bool,
+    firewall: Option<&FirewallSection>,
 ) -> Result<()> {
     validate_enum("caddy.ca", &c.ca, &["public", "staging", "internal"])?;
     validate_enum("caddy.listen", &c.listen, &["public", "tailnet"])?;
@@ -1907,13 +1907,36 @@ fn validate_caddy(
     }
     let on_tailnet = |s: &CaddySite| crate::modules::caddy::site_listen(c, s) == "tailnet";
     // Without ufw a "tailnet" Caddy would still answer on every interface.
-    if (c.listen == "tailnet" || c.sites.iter().any(on_tailnet)) && !(tailscale && firewall) {
+    if (c.listen == "tailnet" || c.sites.iter().any(on_tailnet))
+        && !(tailscale && firewall.is_some())
+    {
         return Err(AnvilError::Validation(
             "caddy.listen = \"tailnet\" (or a tailnet [[caddy.site]]) needs [tailscale] \
              (the tailscale0 interface) and [firewall] (ufw keeps the ports off the public \
              interfaces)"
                 .into(),
         ));
+    }
+    // A port [firewall] opens to everyone is open before caddy loads the
+    // tailnet fence, and caddy cannot hold it back.
+    if crate::modules::caddy::opens_public_ports(c) && c.sites.iter().any(on_tailnet) {
+        let covers = |spec: &str, port: u16| match spec.split_once(':') {
+            Some((a, b)) => {
+                a.parse::<u16>().is_ok_and(|a| a <= port)
+                    && b.parse::<u16>().is_ok_and(|b| port <= b)
+            }
+            None => spec.parse::<u16>() == Ok(port),
+        };
+        for r in firewall.map_or(&[][..], |f| &f.allow[..]) {
+            if r.from.is_none() && (covers(&r.port, c.http_port) || covers(&r.port, c.https_port)) {
+                return Err(AnvilError::Validation(format!(
+                    "firewall.allow port {:?} opens a [caddy] port to everyone while a tailnet \
+                     [[caddy.site]] shares it: the port would be open before caddy loads the \
+                     tailnet fence. Leave caddy's ports to [caddy], or give the rule a `from`",
+                    r.port
+                )));
+            }
+        }
     }
     validate_port("caddy.http_port", c.http_port)?;
     validate_port("caddy.https_port", c.https_port)?;
@@ -4455,6 +4478,39 @@ mod tests {
         .expect_err("open everything")
         .to_string();
         assert!(err.contains("client_auth.open_paths"), "{err}");
+    }
+
+    #[test]
+    fn a_public_firewall_port_beside_a_fenced_tailnet_site_is_refused() {
+        let caddy = "[caddy]\n[[caddy.site]]\ndomain = \"a.example.com\"\nupstream = \"127.0.0.1:1\"\n\
+                     [[caddy.site]]\ndomain = \"b.example.com\"\nupstream = \"127.0.0.1:2\"\n\
+                     tls = \"dns\"\ndns_provider = \"infomaniak\"\ndns_token = \"t\"\nlisten = \"tailnet\"\n";
+        let body = |allow: &str| format!("[tailscale]\n[firewall]\n{allow}{caddy}");
+        validate_body(&body("")).unwrap();
+        for port in ["443", "80", "400:500", "1:80", "443:443"] {
+            let e = validate_body(&body(&format!("[[firewall.allow]]\nport = \"{port}\"\n")))
+                .expect_err(port)
+                .to_string();
+            assert!(
+                e.contains("firewall.allow") && e.contains("tailnet fence"),
+                "{e}"
+            );
+        }
+        for ok in [
+            "[[firewall.allow]]\nport = \"22\"\n",
+            "[[firewall.allow]]\nport = \"1:79\"\n",
+            "[[firewall.allow]]\nport = \"81:442\"\n",
+            "[[firewall.allow]]\nport = \"444:2000\"\n",
+            "[[firewall.allow]]\nport = \"443\"\nfrom = \"203.0.113.7\"\n",
+        ] {
+            validate_body(&body(ok)).unwrap();
+        }
+        // All public: nothing to fence, the user's 443 is fine.
+        validate_body(
+            "[firewall]\n[[firewall.allow]]\nport = \"443\"\n[caddy]\n[[caddy.site]]\n\
+             domain = \"a.example.com\"\nupstream = \"127.0.0.1:1\"\n",
+        )
+        .unwrap();
     }
 
     #[test]
