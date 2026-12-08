@@ -108,8 +108,10 @@ bao write identity/mfa/login-enforcement/userpass-totp \
 Each user enrolls once, while you still hold the root token: run
 `bao write identity/mfa/method/totp/admin-generate method_id=<method_id> entity_id=<entity id>`
 and the user scans the returned `otpauth://` URL. OpenBao's
-TOTP has no brute-force protection of its own: OpenBao is reachable only on
-the tailnet, which is part of why that is acceptable.
+OpenBao accepts 5 consecutive wrong TOTP codes (`max_validation_attempts` on
+the method), then waits for a fresh code; its docs also recommend rate-limit
+quotas on the login paths. OpenBao is reachable only on the tailnet, which
+keeps the guessing surface small.
 
 **Login 2, everyday: OIDC via FerrisKey.** For renewing a device
 certificate. In FerrisKey, create a confidential client `openbao` in realm

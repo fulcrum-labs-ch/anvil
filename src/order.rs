@@ -194,7 +194,8 @@ pub fn resolve_order(
 /// (CR1: undo the last change first, so `containers` goes before `docker`),
 /// except that `sshd` and `ssh_crypto` roll back before `firewall`, whose
 /// rollback then allows the port the restored sshd listens on. Safe because
-/// anvil never deletes ufw rules: the current connection's port stays allowed.
+/// no rollback deletes the SSH port's ufw rule (caddy's deletes only its own
+/// web-port rules): the current connection's port stays allowed.
 pub fn rollback_order<T>(apply_order: &[T], id: impl Fn(&T) -> &str) -> Vec<&T> {
     let (ssh, mut out): (Vec<&T>, Vec<&T>) = apply_order
         .iter()
