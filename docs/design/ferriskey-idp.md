@@ -1,0 +1,131 @@
+# Design: FerrisKey as an identity provider, behind an mTLS gate
+
+Status: **proposed 2026-12-08**. Tracking: #86. Step 1 (deployment A as an
+example) ships with this note; the rest is not implemented.
+
+![FerrisKey behind an mTLS gate; OpenBao issues the device certificates](../diagrams/ferriskey-idp.png)
+
+## TL;DR
+
+- [FerrisKey](https://github.com/ferriskey/ferriskey) (Apache-2.0, OIDC/OAuth2
+  and SAML) runs as a `[containers]` compose project: PostgreSQL, a one-shot
+  migration, the API and the admin console, all on `127.0.0.1`.
+- **Deployment A, tailnet only:** Caddy listens on `tailscale0`, certificates
+  come from DNS-01. Works with today's modules:
+  [`examples/ferriskey.toml`](../../examples/ferriskey.toml).
+- **Deployment B, public with an mTLS gate:** for OIDC relying parties outside
+  the tailnet. Caddy lets anyone fetch discovery and JWKS, lets clients with
+  credentials call the token endpoints, and asks for a client certificate on
+  everything else.
+- Device certificates come from the **OpenBao PKI engine**. anvil never talks
+  to OpenBao; Caddy only needs the public CA certificate.
+- **One rule:** at least one OpenBao login that can issue device certificates
+  never depends on FerrisKey.
+
+## 1. Who connects to an identity provider
+
+| Party | Calls | Can present a client certificate? |
+|---|---|---|
+| People's browsers | `/auth`, login pages, `/device`, logout | yes, from a YubiKey or the Secure Enclave |
+| Your own app servers | `/token`, `/userinfo`, JWKS | yes |
+| Outside relying parties (SaaS, AWS IAM OIDC roles) | JWKS, often `/token` | no |
+| SAML service providers (AWS IAM Identity Center) | nothing: the browser carries every message | n/a |
+
+SAML needs no reachable IdP: the service provider keeps the IdP's signing
+certificate from the uploaded metadata. When the realm's signing key rotates,
+upload the metadata again. OIDC relying parties fetch JWKS themselves, so
+rotation is automatic, but they must reach the IdP.
+
+## 2. Deployment A: tailnet only
+
+Everything stays on the tailnet: Caddy `listen = "tailnet"`, `tls = "dns"`,
+DNS records pointing at the host's tailnet address. It covers SAML federation
+and OIDC apps whose browsers and servers are on the tailnet. Outsiders resolve
+the name but cannot reach the address.
+
+Do not make the tailnet's own login (Headscale or Tailscale OIDC) depend on an
+IdP that is reachable only through the tailnet.
+
+## 3. Deployment B: public hostname, mTLS gate
+
+One public name, `id.example.com`, for everyone. FerrisKey builds the issuer
+and every endpoint URL from the request's `Host` and `X-Forwarded-Proto`, so
+the IdP must keep exactly one name. Split DNS is not part of the design: the
+gate is the client certificate, not the network.
+
+Caddy runs `client_auth` in `verify_if_given` mode: a certificate, if
+presented, must chain to the trusted CA. Request matchers then sort paths into
+groups, **default deny**:
+
+| Group | Paths (realm `{r}`) | Without a certificate |
+|---|---|---|
+| Open | `/realms/{r}/.well-known/openid-configuration`, `/realms/{r}/protocol/openid-connect/{certs,jwks,jwks.json}` | allowed |
+| Client auth | `/realms/{r}/protocol/openid-connect/{token,userinfo,revoke,token/introspect}` | allowed; FerrisKey requires client credentials |
+| mTLS | `/realms/{r}/protocol/openid-connect/auth`, login pages, `/device`, logout, admin API, **every unlisted path** | 403 |
+
+The admin console is its own site on the tailnet (`iam.example.com`).
+Passkeys or WebAuthn in FerrisKey stay required: a stolen certificate alone
+does not log anyone in.
+
+Revocation: Caddy does not check CRLs for client certificates. At small scale
+an allowlist of certificate fingerprints replaces it: removing a lost device's
+fingerprint and reloading Caddy revokes it.
+
+## 4. Certificates: OpenBao PKI
+
+- An **offline root CA** (YubiKey or an air-gapped machine) signs an
+  **intermediate** held in OpenBao's PKI engine.
+- Devices generate their key in hardware and send a CSR to `pki/sign/<role>`.
+  Never `pki/issue`: it generates the private key inside OpenBao.
+- Device certificates last 90 days.
+- OpenBao runs on its own host, tailnet only, with Raft storage and snapshots
+  kept elsewhere. A sealed or stopped OpenBao blocks new certificates only;
+  Caddy keeps accepting the ones already issued.
+- Unseal keys and the root token live outside OpenBao (password manager,
+  paper). anvil never runs `bao operator init` and never sees them.
+
+### OpenBao logins
+
+OpenBao enables several auth methods side by side; policies decide what each
+may do.
+
+| Login | Depends on FerrisKey | Policy |
+|---|---|---|
+| OIDC via FerrisKey | yes | renew your own certificate |
+| userpass + TOTP, or a recovery client certificate | **no** | enroll a new device, break-glass |
+
+Without the second login a new device loops: FerrisKey needs a certificate,
+the certificate needs an OpenBao login, the login needs FerrisKey.
+
+## 5. What anvil does
+
+| anvil | By hand (runbook) |
+|---|---|
+| Deploy FerrisKey (`[containers]`), Caddy, Tailscale | Create the offline root, sign the intermediate |
+| `[caddy]` client certificate options (step 3) | Configure the PKI role and the two OpenBao logins |
+| Deploy OpenBao (step 4) | `bao operator init`, unseal, keep the keys |
+| Ship the public CA certificate to Caddy | Enroll devices, revoke lost ones |
+
+## 6. Steps
+
+1. `examples/ferriskey.toml`: deployment A. *(this change)*
+2. `[caddy]`: per-site `listen`, so one host can serve a public and a tailnet site.
+3. `[caddy]`: per-site client certificate auth: trusted CA (static content),
+   `verify_if_given`, open paths, allowed fingerprints.
+4. `[openbao]` module: tailnet only, Raft storage, its own TLS.
+5. Runbook for the manual steps in section 5.
+6. Real-host test: A, then B, then SAML federation with AWS IAM Identity Center.
+
+Field names in steps 2 to 4 become public TOML. They are fixed in each step's
+own review, not here.
+
+## 7. Open questions
+
+- Does AWS IAM Identity Center accept FerrisKey's SAML response? FerrisKey
+  signs the assertion, not the response document.
+- Which FerrisKey paths make up the admin API?
+- Caddy: fingerprint matcher or the `leaf` verifier, and the minimum version.
+- OpenBao: login MFA (TOTP on userpass) availability and version; namespaces
+  (open source since 2.3, to be confirmed).
+- FerrisKey is 0.x: pin image tags, and re-check this design on each minor
+  release.
