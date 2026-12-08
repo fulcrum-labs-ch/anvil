@@ -673,7 +673,12 @@ impl CaddyModule {
                          ! ufw show added 2>/dev/null | grep -xF {} >/dev/null",
                         shell_escape(&format!("ufw {rule}{comment}"))
                     ),
-                    format!("ufw delete {rule} >/dev/null"),
+                    // Mixed mode: the tailnet rules stay until the fence is loaded.
+                    if deferred {
+                        "__caddy_fence_pending=1 # removed after the guarded reload below".into()
+                    } else {
+                        format!("ufw delete {rule} >/dev/null")
+                    },
                 )
             });
         adds.chain(deletes).collect()
@@ -707,14 +712,35 @@ impl CaddyModule {
                 shell_escape(&format!("firewall {rule} (caddy)"))
             ));
         }
+        for (rule, comment) in self.ufw_rules().1 {
+            if self.firewall_allows.contains(&rule) {
+                continue;
+            }
+            s.push_str(&format!(
+                "if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -xF {} >/dev/null; \
+                 then ufw delete {rule} >/dev/null; printf 'CHANGED: %s\\n' {}; fi\n",
+                shell_escape(&format!("ufw {rule}{comment}")),
+                shell_escape(&format!("firewall remove {rule} (caddy)"))
+            ));
+        }
         s
+    }
+
+    /// (public, tailnet) ufw rules, whichever mode is current.
+    fn public_and_tailnet_rules(&self) -> (Vec<UfwRule>, Vec<UfwRule>) {
+        let (a, b) = self.ufw_rules();
+        if opens_public_ports(&self.cfg) {
+            (a, b)
+        } else {
+            (b, a)
+        }
     }
 
     /// Rollback from mixed mode: the restored Caddyfile may have no fence,
     /// so before it loads, the tailnet keeps 443 and the public ports close
     /// (fail closed; the next apply reopens them). [firewall] ports stay.
     fn rollback_to_tailnet(&self) -> String {
-        let (public, tailnet) = self.ufw_rules();
+        let (public, tailnet) = self.public_and_tailnet_rules();
         let mut s = String::from(
             "\n# public ports closed: the restored config may have no tailnet fence\n",
         );
@@ -742,7 +768,7 @@ impl CaddyModule {
     /// [`Self::rollback_to_tailnet`] may have added go too.
     fn removal_drops_tailnet_rules(&self) -> String {
         let mut s = format!("\nif ! [ -f {CADDYFILE} ]; then\n");
-        for (rule, comment) in self.ufw_rules().1 {
+        for (rule, comment) in self.public_and_tailnet_rules().1 {
             s.push_str(&format!(
                 "  if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -xF {} >/dev/null; \
                  then ufw delete {rule} >/dev/null; fi\n",
@@ -892,7 +918,17 @@ impl Module for CaddyModule {
                     ),
                     "__caddy_fence_pending=1 # reloaded by the guarded reload below",
                 ))
-                .after_apply(self.deferred_ufw_adds())
+                .after_apply(self.deferred_ufw_adds());
+        }
+        // Any tailnet site (the host may still run mixed mode's public rules,
+        // which the configured mode no longer declares).
+        if self
+            .cfg
+            .sites
+            .iter()
+            .any(|s| site_listen(&self.cfg, s) == "tailnet")
+        {
+            decl = decl
                 .rollback_first(self.rollback_to_tailnet())
                 .rollback_script(self.removal_drops_tailnet_rules());
         }
@@ -1962,10 +1998,10 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             comment: None,
         }]);
         assert!(!run(&kept).contains("ufw delete allow 443/tcp"));
-        // All public or all on the tailnet: rollback leaves ufw alone.
-        for m in [module(|_| {}), module(tailnet)] {
-            assert!(m.declaration().rollback_first.is_none());
-        }
+        // All on the tailnet now (the host may still have mixed mode's rules):
+        // the same close. All public: rollback leaves ufw alone.
+        assert!(run(&module(tailnet)).contains("ufw delete allow 443/tcp\n"));
+        assert!(module(|_| {}).declaration().rollback_first.is_none());
     }
 
     #[test]
@@ -2052,6 +2088,20 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         );
         std::fs::write(&file, "x").unwrap();
         assert_eq!(run(), "", "a rollback that restored a Caddyfile keeps them");
+    }
+
+    #[test]
+    fn entering_mixed_mode_keeps_the_tailnet_rules_until_the_fence_loads() {
+        let m = module(mixed);
+        let apply = m.declaration().render_apply();
+        let reload = apply.find("caddy validate").expect("guard");
+        let del = apply
+            .find("ufw delete allow in on tailscale0 to any port 443 proto tcp")
+            .expect("tailnet rule removed");
+        assert!(del > reload, "removed before the fence loaded");
+        let mine = "ufw allow in on tailscale0 to any port 443 proto tcp comment 'anvil caddy'";
+        assert!(run_ufw(&m, &[mine])
+            .contains("ufw delete allow in on tailscale0 to any port 443 proto tcp\n"));
     }
 
     #[test]
