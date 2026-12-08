@@ -50,6 +50,16 @@ fn stop() -> String {
          \"$__bao_l\" \"$__bao_a\" \"$__bao_e\"; exit 1 ;; esac"
     )
 }
+/// What OpenBao last loaded: the config's sha256, written after a restart.
+const LOADED_STAMP: &str = "/var/lib/anvil/openbao-loaded.sha256";
+/// The config on disk is the one OpenBao last restarted on.
+fn runs_config() -> String {
+    format!("[ -s {LOADED_STAMP} ] && [ \"$(cat {LOADED_STAMP})\" = \"$(sha256sum < {CONFIG_PATH} | cut -d' ' -f1)\" ]")
+}
+/// Record the config OpenBao now runs; a failed write costs one more restart.
+fn record_config() -> String {
+    format!("{{ {{ __s={LOADED_STAMP}; mkdir -p \"${{__s%/*}}\" && sha256sum < {CONFIG_PATH} | cut -d' ' -f1 > \"$__s\"; }} || true; }}")
+}
 /// The running OpenBao still executes a binary dpkg has since replaced
 /// (an apply stopped between the install and the guarded restart).
 const RUNS_OLD_BINARY: &str = "[[ \"$(readlink /proc/\"$(systemctl show -p MainPID --value openbao 2>/dev/null)\"/exe 2>/dev/null)\" == *' (deleted)' ]]";
@@ -198,10 +208,12 @@ impl OpenbaoModule {
                 "if ! declare -p __creates >/dev/null 2>&1; then :; \
                  else __bao_r=0; \
                  if [[ \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *\" {CONFIG_PATH} \"* ]] \
-                 || [ \"${{__bao_pkg:-0}}\" = 1 ] || {RUNS_OLD_BINARY} || ! systemctl is-active --quiet openbao; then \
-                 __bao_r=1; systemctl restart openbao; fi \
+                 || [ \"${{__bao_pkg:-0}}\" = 1 ] || {RUNS_OLD_BINARY} || ! {{ {loaded}; }} || ! systemctl is-active --quiet openbao; then \
+                 __bao_r=1; systemctl restart openbao && {record}; fi \
                  && systemctl enable openbao >/dev/null 2>&1 \
-                 && {{ [ \"$__bao_r\" = 0 ] || printf 'CHANGED: openbao started; it is sealed until unsealed (bao operator unseal)\\n'; }}; fi"
+                 && {{ [ \"$__bao_r\" = 0 ] || printf 'CHANGED: openbao started; it is sealed until unsealed (bao operator unseal)\\n'; }}; fi",
+                loaded = runs_config(),
+                record = record_config(),
             ),
         }
     }
@@ -218,7 +230,7 @@ impl Module for OpenbaoModule {
             // Probe-visible; started by the guarded reload, never earlier.
             .command(ManagedCommand::new(
                 "openbao service is enabled and running",
-                format!("systemctl is-enabled --quiet openbao && systemctl is-active --quiet openbao && ! {RUNS_OLD_BINARY}"),
+                format!("systemctl is-enabled --quiet openbao && systemctl is-active --quiet openbao && ! {RUNS_OLD_BINARY} && {}", runs_config()),
                 ": # started by the guarded reload below",
             ))
             .file(ManagedFile::new(
@@ -231,7 +243,7 @@ impl Module for OpenbaoModule {
             // A revert that put the package's config back: never run on it.
             // Restarted on the rejected config: run the restored one instead.
             .after_revert(format!(
-                "  if [ \"$(head -n1 {} 2>/dev/null)\" != {} ]; then {}; \
+                "  rm -f {LOADED_STAMP}; if [ \"$(head -n1 {} 2>/dev/null)\" != {} ]; then {}; \
                  elif [ \"${{__bao_r:-0}}\" = 1 ]; then systemctl restart openbao \
                  || printf '{MARK_FAILED} openbao did not restart on the restored config\\n'; fi",
                 shell_escape(CONFIG_PATH),
@@ -362,7 +374,9 @@ mod tests {
             std::fs::write(&f, format!("{first}\nui = true\n")).unwrap();
             let script = format!(
                 "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo loaded ;; is-active) echo inactive; return 3 ;; is-enabled) echo disabled; return 1 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n{pre}\n{}\n",
-                check.replace(CONFIG_PATH, &f.to_string_lossy())
+                check
+                    .replace(CONFIG_PATH, &f.to_string_lossy())
+                    .replace(LOADED_STAMP, &dir.join("loaded").to_string_lossy())
             );
             let out = std::process::Command::new("bash")
                 .args(["-c", &script])
@@ -411,7 +425,7 @@ mod tests {
                 g.reload
             );
             let out = std::process::Command::new("bash")
-                .args(["-c", &script])
+                .args(["-c", &on_disk(&script, true).0])
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
@@ -480,18 +494,82 @@ mod tests {
         )
     }
 
+    /// The script with the config and load record moved to a fresh temp
+    /// dir; the record matches the config when `loaded`. Returns the
+    /// script and the record's path.
+    fn on_disk(script: &str, loaded: bool) -> (String, std::path::PathBuf) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("anvil-bao-ld-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cfg, rec) = (dir.join("openbao.hcl"), dir.join("loaded"));
+        std::fs::write(&cfg, "ui = true\n").unwrap();
+        let sum = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &format!("sha256sum < '{}' | cut -d' ' -f1", cfg.display()),
+            ])
+            .output()
+            .unwrap();
+        std::fs::write(
+            &rec,
+            if loaded {
+                sum.stdout
+            } else {
+                b"stale\n".to_vec()
+            },
+        )
+        .unwrap();
+        let s = script
+            .replace(CONFIG_PATH, &cfg.to_string_lossy())
+            .replace(LOADED_STAMP, &rec.to_string_lossy());
+        (s, rec)
+    }
+
     #[test]
-    fn an_old_binary_still_running_is_drift_and_restarts() {
-        // An apply stopped between dpkg and the guarded restart.
+    fn a_config_openbao_has_not_loaded_is_drift_and_restarts() {
+        // A takeover stopped after the managed file, before the restart:
+        // the old process still serves the package's config.
         let d = module(|_| {}).declaration();
         let svc = &d.commands[1].detect;
-        let old = "/usr/bin/bao (deleted)";
-        assert!(stubbed(svc, 0, "/usr/bin/bao").0);
-        assert!(!stubbed(svc, 0, old).0);
+        assert!(stubbed(&on_disk(svc, true).0, 0, "/usr/bin/bao").0);
+        assert!(!stubbed(&on_disk(svc, false).0, 0, "/usr/bin/bao").0);
         let reload = format!(
             "__creates=(); __reverts=()\n{}",
             module(|_| {}).reload_guard().reload
         );
+        let (s, rec) = on_disk(&reload, false);
+        let before = std::fs::read(&rec).unwrap();
+        let out = stubbed(&s, 0, "/usr/bin/bao").1;
+        assert!(
+            out.starts_with("systemctl restart openbao\nsystemctl enable openbao\n"),
+            "{out}"
+        );
+        // Recorded once it runs: the next apply has nothing to do.
+        let (_, fresh) = on_disk("", true);
+        assert_ne!(std::fs::read(&rec).unwrap(), before);
+        assert_eq!(std::fs::read(&rec).unwrap(), std::fs::read(fresh).unwrap());
+        // A revert leaves no record: what runs is unknown.
+        let after = d.after_revert.expect("after_revert");
+        assert!(after.contains(&format!("rm -f {LOADED_STAMP}")), "{after}");
+    }
+
+    #[test]
+    fn an_old_binary_still_running_is_drift_and_restarts() {
+        // An apply stopped between dpkg and the guarded restart.
+        let d = module(|_| {}).declaration();
+        let svc = &on_disk(&d.commands[1].detect, true).0;
+        let old = "/usr/bin/bao (deleted)";
+        assert!(stubbed(svc, 0, "/usr/bin/bao").0);
+        assert!(!stubbed(svc, 0, old).0);
+        let reload = on_disk(
+            &format!(
+                "__creates=(); __reverts=()\n{}",
+                module(|_| {}).reload_guard().reload
+            ),
+            true,
+        )
+        .0;
         assert_eq!(
             stubbed(&reload, 0, "/usr/bin/bao").1,
             "systemctl enable openbao\n"
