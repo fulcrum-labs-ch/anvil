@@ -1929,6 +1929,16 @@ fn validate_caddy(
         };
         let covers = |spec: &str, port: u16| spec.split(',').any(|p| covers(p.trim(), port));
         for r in firewall.map_or(&[][..], |f| &f.allow[..]) {
+            // ufw resolves names ("https") on the host: unknowable here.
+            let numeric = |p: &str| p.split(':').all(|n| n.trim().parse::<u16>().is_ok());
+            if !r.port.split(',').all(numeric) {
+                return Err(AnvilError::Validation(format!(
+                    "firewall.allow port {:?}: use port numbers while a tailnet [[caddy.site]] \
+                     shares caddy's public ports (ufw resolves service names on the host, so a \
+                     name could open a caddy port before caddy loads the tailnet fence)",
+                    r.port
+                )));
+            }
             if covers(&r.port, c.http_port) || covers(&r.port, c.https_port) {
                 return Err(AnvilError::Validation(format!(
                     "firewall.allow port {:?} opens a [caddy] port while a tailnet \
@@ -4489,7 +4499,7 @@ mod tests {
         let body = |allow: &str| format!("[tailscale]\n[firewall]\n{allow}{caddy}");
         validate_body(&body("")).unwrap();
         for port in [
-            "443", "80", "400:500", "1:80", "443:443", "80,443", "22,443",
+            "443", "80", "400:500", "1:80", "443:443", "80,443", "22,443", "https", "22,ssh",
         ] {
             let e = validate_body(&body(&format!("[[firewall.allow]]\nport = \"{port}\"\n")))
                 .expect_err(port)
