@@ -12,6 +12,9 @@
 //!   all) it allows only 443 tcp/udp, on `tailscale0`. A tailnet site beside
 //!   a public one shares the public ports, so Caddy answers it with 403 for
 //!   any address outside [`TAILNET_RANGES`].
+//! - `client_auth` sites ask for client certificates signed by the embedded
+//!   CA; a request without one (or not in `allowed_fingerprints`) gets 403
+//!   unless its path is in `open_paths`.
 //! - `tls = "tailscale"` sites get their cert from tailscaled, which a
 //!   drop-in permits for the caddy user (`TS_PERMIT_CERT_UID`).
 //! - `tls = "dns"` sites need a DNS-provider module the packaged Caddy lacks:
@@ -29,7 +32,7 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 
-use crate::config::schema::{CaddySection, CaddySite, WallRule};
+use crate::config::schema::{CaddyClientAuth, CaddySection, CaddySite, WallRule};
 use crate::engine::{
     Declaration, ManagedCommand, ManagedFile, ReloadGuard, BACKUP_SUFFIX, MARK_FAILED,
 };
@@ -43,6 +46,83 @@ use super::{apt_install, Module};
 // shortcut: a provider network that routes 100.64.0.0/10 to this host could
 // pass the fence; bind tailnet sites to the node's own address if that matters.
 pub const TAILNET_RANGES: &str = "100.64.0.0/10 fd7a:115c:a1e0::/48";
+
+/// Caddy's `tls.client.fingerprint` without a client certificate: the
+/// SHA-256 of zero bytes, not an empty string (caddy#7530).
+pub const NO_CERT_FINGERPRINT: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+const CLIENT_FP: &str = "{http.request.tls.client.fingerprint}";
+
+/// Base64 DER of each certificate in `pem`; `None` unless it holds only
+/// well-formed CERTIFICATE blocks (at least one).
+fn pem_certs(pem: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut body: Option<String> = None;
+    for line in pem.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match (&mut body, line) {
+            (None, "-----BEGIN CERTIFICATE-----") => body = Some(String::new()),
+            (Some(b), "-----END CERTIFICATE-----") => {
+                B64.decode(b.as_bytes()).ok().filter(|d| !d.is_empty())?;
+                out.push(std::mem::take(b));
+                body = None;
+            }
+            // A stray `-----` line inside a block then fails to decode.
+            (Some(b), l) => b.push_str(l),
+            _ => return None,
+        }
+    }
+    (body.is_none() && !out.is_empty()).then_some(out)
+}
+
+/// `sha256:AB:CD…` or `sha256:abcd…` as Caddy prints it: lowercase hex.
+fn fingerprint_hex(f: &str) -> Option<String> {
+    let hex: String = f
+        .strip_prefix("sha256:")?
+        .chars()
+        .filter(|c| *c != ':')
+        .collect();
+    (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+        .filter(|h| h != NO_CERT_FINGERPRINT)
+}
+
+/// Checks a site's `client_auth`; every value lands in the Caddyfile.
+pub fn validate_client_auth(s: &CaddySite) -> Result<()> {
+    let Some(a) = &s.client_auth else {
+        return Ok(());
+    };
+    let err = |field: &str, m: String| {
+        Err(AnvilError::Validation(format!(
+            "caddy.site {:?}: client_auth.{field} {m}",
+            s.domain
+        )))
+    };
+    if pem_certs(&a.ca).is_none() {
+        return err("ca", "must be PEM CERTIFICATE block(s)".into());
+    }
+    for p in &a.open_paths {
+        let ok = p.starts_with('/')
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._~%/*-".contains(c))
+            && p.chars().any(|c| c != '/' && c != '*');
+        if !ok {
+            return err(
+                "open_paths",
+                format!("{p:?}: a path starting with /, of [A-Za-z0-9._~%/*-], not only wildcards"),
+            );
+        }
+    }
+    for f in &a.allowed_fingerprints {
+        if fingerprint_hex(f).is_none() {
+            return err(
+                "allowed_fingerprints",
+                format!("{f:?}: sha256: and 64 hex digits (colons allowed)"),
+            );
+        }
+    }
+    Ok(())
+}
 
 /// A site's `listen`: its own, else `[caddy] listen`.
 pub fn site_listen<'a>(c: &'a CaddySection, site: &'a CaddySite) -> &'a str {
@@ -296,16 +376,32 @@ impl CaddyModule {
                     site.allow.join(" ")
                 ));
             }
+            if let Some(a) = &site.client_auth {
+                s.push_str(&Self::nocert_matcher(a));
+            }
             // `route` keeps written order: the 403 runs before basic_auth
             // (which Caddy would otherwise sort first) and the proxy.
+            let mut tls = String::new();
             if site.tls == "tailscale" {
-                s.push_str("\ttls {\n\t\tget_certificate tailscale\n\t}\n");
+                tls.push_str("\t\tget_certificate tailscale\n");
             }
             if let Some(p) = site.dns_provider.as_deref().and_then(dns_provider) {
-                s.push_str(&format!(
-                    "\ttls {{\n\t\tdns {} {{env.{}}}\n\t}}\n",
-                    p.name, p.env
+                tls.push_str(&format!("\t\tdns {} {{env.{}}}\n", p.name, p.env));
+            }
+            if let Some(a) = &site.client_auth {
+                let mode = if a.open_paths.is_empty() {
+                    "require_and_verify"
+                } else {
+                    "verify_if_given"
+                };
+                tls.push_str(&format!(
+                    "\t\tclient_auth {{\n\t\t\tmode {mode}\n\t\t\ttrust_pool inline {{\n\
+                     \t\t\t\ttrust_der {}\n\t\t\t}}\n\t\t}}\n",
+                    pem_certs(&a.ca).unwrap_or_default().join(" ")
                 ));
+            }
+            if !tls.is_empty() {
+                s.push_str(&format!("\ttls {{\n{tls}\t}}\n"));
             }
             s.push_str("\troute {\n");
             if fenced {
@@ -314,12 +410,41 @@ impl CaddyModule {
             if !site.allow.is_empty() {
                 s.push_str("\t\trespond @anvil_denied 403\n");
             }
+            if site.client_auth.is_some() {
+                s.push_str("\t\trespond @anvil_nocert 403\n");
+            }
             if site.basic_auth.is_some() {
                 s.push_str(&format!("\t\timport {}\n", Self::auth_path(site)));
             }
             s.push_str(&format!("\t\treverse_proxy {}\n\t}}\n}}\n", site.upstream));
         }
         s
+    }
+
+    /// Requests to refuse for want of an (allowed) client certificate: off
+    /// `open_paths`, with none, or with one not in `allowed_fingerprints`.
+    /// Checked per request even when the handshake requires a certificate:
+    /// the handshake is picked by SNI, the site by Host.
+    fn nocert_matcher(a: &CaddyClientAuth) -> String {
+        let mut m = String::from("\t@anvil_nocert {\n");
+        if !a.open_paths.is_empty() {
+            m.push_str(&format!("\t\tnot path {}\n", a.open_paths.join(" ")));
+        }
+        let allowed: Vec<String> = a
+            .allowed_fingerprints
+            .iter()
+            .filter_map(|f| fingerprint_hex(f))
+            .collect();
+        if allowed.is_empty() {
+            m.push_str(&format!(
+                "\t\tnot {{\n\t\t\tvars_regexp {CLIENT_FP} .\n\
+                 \t\t\tnot vars {CLIENT_FP} {NO_CERT_FINGERPRINT}\n\t\t}}\n"
+            ));
+        } else {
+            m.push_str(&format!("\t\tnot vars {CLIENT_FP} {}\n", allowed.join(" ")));
+        }
+        m.push_str("\t}\n");
+        m
     }
 
     /// Prints the site's `basic_auth` block on the host, so the hash only
@@ -806,6 +931,7 @@ mod tests {
             dns_provider: None,
             dns_token: None,
             listen: None,
+            client_auth: None,
         }
     }
 
@@ -1474,6 +1600,212 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         t.tls = "tailscale".into();
         t.listen = Some("tailnet".into());
         c.sites.push(t);
+    }
+
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBAgME\nBQYH\n-----END CERTIFICATE-----\n";
+    const FP: &str = "3f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8";
+
+    fn gated(open: &[&str], fingerprints: &[&str]) -> impl FnOnce(&mut CaddySection) {
+        let open: Vec<String> = open.iter().map(|p| p.to_string()).collect();
+        let fps: Vec<String> = fingerprints.iter().map(|p| p.to_string()).collect();
+        move |c| {
+            c.sites[0].client_auth = Some(CaddyClientAuth {
+                ca: PEM.into(),
+                open_paths: open,
+                allowed_fingerprints: fps,
+            });
+        }
+    }
+
+    /// The site's block in the Caddyfile.
+    fn site_block(f: &str, domain: &str) -> String {
+        let start = f.find(&format!("\n{domain} {{\n")).expect("site");
+        let rest = &f[start + 1..];
+        rest[..rest.find("\n}\n").expect("end") + 3].to_string()
+    }
+
+    #[test]
+    fn open_paths_ask_for_a_cert_and_refuse_certless_requests_elsewhere() {
+        let f = module(gated(
+            &["/realms/*/protocol/openid-connect/certs", "/health"],
+            &[],
+        ))
+        .caddyfile();
+        let b = site_block(&f, "git.example.com");
+        assert!(
+            b.contains(
+                "\ttls {\n\t\tclient_auth {\n\t\t\tmode verify_if_given\n\
+                 \t\t\ttrust_pool inline {\n\t\t\t\ttrust_der MIIBAgMEBQYH\n\t\t\t}\n\t\t}\n\t}\n"
+            ),
+            "{b}"
+        );
+        // No certificate leaves Caddy's fingerprint at the hash of zero bytes,
+        // never empty: presence means a value that is not that hash.
+        assert!(
+            b.contains(&format!(
+                "\t@anvil_nocert {{\n\
+                 \t\tnot path /realms/*/protocol/openid-connect/certs /health\n\
+                 \t\tnot {{\n\
+                 \t\t\tvars_regexp {{http.request.tls.client.fingerprint}} .\n\
+                 \t\t\tnot vars {{http.request.tls.client.fingerprint}} {NO_CERT_FINGERPRINT}\n\
+                 \t\t}}\n\t}}\n"
+            )),
+            "{b}"
+        );
+        let Some((_, route)) = b.split_once("\troute {\n") else {
+            panic!("{b}");
+        };
+        assert!(
+            route.starts_with("\t\trespond @anvil_nocert 403\n\t\treverse_proxy "),
+            "{b}"
+        );
+        assert_eq!(
+            NO_CERT_FINGERPRINT,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn without_open_paths_the_handshake_requires_a_cert() {
+        let b = site_block(&module(gated(&[], &[])).caddyfile(), "git.example.com");
+        assert!(b.contains("\t\t\tmode require_and_verify\n"), "{b}");
+        // Still checked per request: the handshake is chosen by SNI, the
+        // site by Host, and the two need not name the same site.
+        assert!(b.contains("\t@anvil_nocert {\n\t\tnot {\n"), "{b}");
+        assert!(!b.contains("not path"), "{b}");
+        assert!(b.contains("\t\trespond @anvil_nocert 403\n"), "{b}");
+    }
+
+    #[test]
+    fn the_cert_check_runs_after_the_ip_fences_and_before_auth() {
+        let b = site_block(
+            &module(|c| {
+                gated(&["/health"], &[])(c);
+                c.sites[0].allow = vec!["192.0.2.0/24".into()];
+                c.sites[0].basic_auth = Some(CaddyBasicAuth {
+                    user: "u".into(),
+                    password_hash: HASH.into(),
+                });
+            })
+            .caddyfile(),
+            "git.example.com",
+        );
+        let at = |n: &str| b.find(n).unwrap_or_else(|| panic!("{n}: {b}"));
+        assert!(at("respond @anvil_denied 403") < at("respond @anvil_nocert 403"));
+        assert!(at("respond @anvil_nocert 403") < at("\t\timport /etc/caddy/anvil-auth/"));
+    }
+
+    #[test]
+    fn every_certificate_in_ca_is_trusted() {
+        let two = format!("{PEM}{}", PEM.replace("MIIBAgME\nBQYH", "MIIC"));
+        let b = site_block(
+            &module(|c| {
+                gated(&[], &[])(c);
+                c.sites[0].client_auth.as_mut().expect("set").ca = two;
+            })
+            .caddyfile(),
+            "git.example.com",
+        );
+        assert!(b.contains("\t\t\t\ttrust_der MIIBAgMEBQYH MIIC\n"), "{b}");
+    }
+
+    #[test]
+    fn allowed_fingerprints_replace_the_presence_check() {
+        let upper = FP.to_ascii_uppercase();
+        let colons: Vec<String> = upper
+            .as_bytes()
+            .chunks(2)
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        let listed = format!("sha256:{}", colons.join(":"));
+        for open in [&["/health"][..], &[]] {
+            let b = site_block(
+                &module(gated(open, &[listed.as_str()])).caddyfile(),
+                "git.example.com",
+            );
+            assert!(
+                b.contains(&format!(
+                    "\t\tnot vars {{http.request.tls.client.fingerprint}} {FP}\n"
+                )),
+                "normalized to lowercase hex: {b}"
+            );
+            assert!(!b.contains("vars_regexp"), "{b}");
+            assert!(b.contains("\t\trespond @anvil_nocert 403\n"), "{b}");
+        }
+    }
+
+    #[test]
+    fn client_auth_shares_the_site_tls_block() {
+        let f = module(|c| {
+            tailnet(c);
+            gated(&["/health"], &[])(c);
+        })
+        .caddyfile();
+        let b = site_block(&f, "n1.tail1.ts.net");
+        assert_eq!(b.matches("\ttls {").count(), 1, "{b}");
+        assert!(
+            b.contains("\ttls {\n\t\tget_certificate tailscale\n\t\tclient_auth {\n"),
+            "{b}"
+        );
+        let dns = site_block(
+            &module(|c| {
+                c.sites[0].tls = "dns".into();
+                c.sites[0].dns_provider = Some("infomaniak".into());
+                c.sites[0].dns_token = Some("t".into());
+                gated(&["/health"], &[])(c);
+            })
+            .caddyfile(),
+            "git.example.com",
+        );
+        assert_eq!(dns.matches("\ttls {").count(), 1, "{dns}");
+        assert!(
+            dns.contains("\t\tdns infomaniak {env.INFOMANIAK_API_TOKEN}\n\t\tclient_auth {\n"),
+            "{dns}"
+        );
+        // Sites without client_auth render as before.
+        for m in [module(|_| {}), module(tailnet)] {
+            assert!(!m.caddyfile().contains("client_auth"));
+        }
+    }
+
+    #[test]
+    fn client_auth_is_validated() {
+        let check = |ca: &str, open: &[&str], fps: &[&str]| {
+            let mut s = site("id.example.com", "127.0.0.1:1");
+            s.client_auth = Some(CaddyClientAuth {
+                ca: ca.into(),
+                open_paths: open.iter().map(|p| p.to_string()).collect(),
+                allowed_fingerprints: fps.iter().map(|p| p.to_string()).collect(),
+            });
+            validate_client_auth(&s).map_err(|e| e.to_string())
+        };
+        let fp = format!("sha256:{FP}");
+        check(PEM, &["/realms/*/protocol/openid-connect/token"], &[&fp]).unwrap();
+        let rejects = |r: std::result::Result<(), String>, needle: &str| {
+            let e = r.expect_err(needle);
+            assert!(e.contains(needle), "{needle}: {e}");
+        };
+        for bad in [
+            "",
+            "not a pem",
+            "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+            "-----BEGIN PRIVATE KEY-----\nMIIBAgME\n-----END PRIVATE KEY-----\n",
+        ] {
+            rejects(check(bad, &[], &[]), "client_auth.ca");
+        }
+        for bad in ["realms/x", "/*", "*", "/a b", "/a\"b", "/{x}", "/a;b"] {
+            rejects(check(PEM, &[bad], &[]), "client_auth.open_paths");
+        }
+        let empty_hash = format!("sha256:{NO_CERT_FINGERPRINT}");
+        for bad in [
+            FP,
+            "sha256:abc",
+            "sha1:00",
+            &format!("sha256:{}", "z".repeat(64)),
+            empty_hash.as_str(),
+        ] {
+            rejects(check(PEM, &[], &[bad]), "client_auth.allowed_fingerprints");
+        }
     }
 
     fn public_site(domain: &str) -> CaddySite {

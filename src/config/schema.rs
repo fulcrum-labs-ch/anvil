@@ -1269,6 +1269,22 @@ pub struct CaddySite {
     /// `public` or `tailnet`; unset = `[caddy] listen`.
     #[serde(default)]
     pub listen: Option<String>,
+    /// Client certificates (mTLS) for this site.
+    #[serde(default)]
+    pub client_auth: Option<CaddyClientAuth>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaddyClientAuth {
+    /// PEM certificate(s) of the CA that signs client certificates.
+    pub ca: String,
+    /// Paths reachable without a certificate (Caddy path patterns).
+    #[serde(default)]
+    pub open_paths: Vec<String>,
+    /// `sha256:<hex>` of the only certificates accepted; empty = any the CA signed.
+    #[serde(default)]
+    pub allowed_fingerprints: Vec<String>,
 }
 
 impl CaddySite {

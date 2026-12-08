@@ -1,8 +1,8 @@
 # Design: FerrisKey as an identity provider, behind an mTLS gate
 
 Status: **proposed 2026-12-08**. Tracking: #86. Milestone 1 (FerrisKey on the
-tailnet, as an example) and step 2 (per-site `listen`) are implemented; the
-rest is not.
+tailnet, as an example), step 2 (per-site `listen`) and step 3 (per-site
+`client_auth`) are implemented; the rest is not.
 
 ![FerrisKey behind an mTLS gate; OpenBao issues the device certificates](../diagrams/ferriskey-idp.png)
 
@@ -119,6 +119,8 @@ the certificate needs an OpenBao login, the login needs FerrisKey.
    Caddy, since ufw cannot split one port by site)*
 3. `[caddy]`: per-site client certificate auth: trusted CA (static content),
    `verify_if_given`, open paths, allowed fingerprints.
+   *(done: `[caddy.site.client_auth]` with `ca`, `open_paths`,
+   `allowed_fingerprints`; the CA is embedded in the Caddyfile)*
 4. `[openbao]` module: tailnet only, Raft storage, its own TLS.
 5. Runbook for the manual steps in section 5.
 6. Real-host test: milestone 1, then the gate, then SAML federation with AWS IAM

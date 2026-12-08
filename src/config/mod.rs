@@ -1971,6 +1971,7 @@ fn validate_caddy(
         }
         validate_enum("caddy.site.tls", &s.tls, &["acme", "tailscale", "dns"])?;
         crate::modules::caddy::validate_dns(s, &mut dns_tokens)?;
+        crate::modules::caddy::validate_client_auth(s)?;
         if s.tls == "acme" && on_tailnet(s) {
             return Err(AnvilError::Validation(format!(
                 "caddy.site {:?}: tls = \"acme\" cannot work on a tailnet site (the CA's \
@@ -4422,6 +4423,22 @@ mod tests {
             "{ts}[caddy]\nlisten = \"tailnet\"\n{public}listen = \"public\"\n"
         ))
         .unwrap();
+    }
+
+    #[test]
+    fn caddy_client_auth_is_checked_by_validate() {
+        let site = "[[caddy.site]]\ndomain = \"id.example.com\"\nupstream = \"127.0.0.1:3333\"\n";
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIBAgME\n-----END CERTIFICATE-----\n";
+        validate_body(&format!(
+            "[caddy]\n{site}[caddy.site.client_auth]\nca = {pem:?}\nopen_paths = [\"/health\"]\n"
+        ))
+        .unwrap();
+        let err = validate_body(&format!(
+            "[caddy]\n{site}[caddy.site.client_auth]\nca = {pem:?}\nopen_paths = [\"/*\"]\n"
+        ))
+        .expect_err("open everything")
+        .to_string();
+        assert!(err.contains("client_auth.open_paths"), "{err}");
     }
 
     #[test]

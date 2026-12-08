@@ -97,6 +97,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   site to clients outside Tailscale's address ranges (403). Configs without
   it render as before (#86).
 
+- `[caddy]`: `[caddy.site.client_auth]` asks for client certificates (mTLS)
+  signed by `ca`. Requests without one get 403, except on `open_paths`
+  (e.g. OIDC discovery and JWKS); without `open_paths` the TLS handshake
+  itself requires a certificate. `allowed_fingerprints` narrows access to
+  listed certificates, so deleting a line revokes a device (#86).
+
 - `[coding_agents] build_cache_max` + `build_cache_dirs` (#83): a soft size
   cap per Cargo project for the agent user. anvil builds cargo-sweep 0.8.0
   as that user (`cargo install --locked`; it needs its own `cargo`) and runs
