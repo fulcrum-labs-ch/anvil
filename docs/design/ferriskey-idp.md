@@ -11,9 +11,10 @@ tailnet, as an example), step 2 (per-site `listen`) and step 3 (per-site
 - [FerrisKey](https://github.com/ferriskey/ferriskey) (Apache-2.0, OIDC/OAuth2
   and SAML) runs as a `[containers]` compose project: PostgreSQL, a one-shot
   migration, the API and the admin console, all on `127.0.0.1`.
-- **Target:** one public name behind an mTLS gate. Caddy lets anyone fetch
-  discovery and JWKS, lets clients with credentials call the token endpoints,
-  and asks for a client certificate on everything else. This is what OIDC
+- **Target:** FerrisKey public behind an mTLS gate. Caddy lets anyone fetch
+  discovery and JWKS, lets relying parties call the token endpoints (no
+  password grant), and asks for a client certificate on everything else,
+  the login web app included. This is what OIDC
   relying parties outside the tailnet need.
 - **Milestone 1, on the way there:** the same FerrisKey host, tailnet only
   (Caddy on `tailscale0`, DNS-01 certificates). It works with today's
@@ -53,9 +54,10 @@ IdP that is reachable only through the tailnet.
 
 ## 3. Target: public hostname, mTLS gate
 
-One public name, `id.example.com`, for everyone. FerrisKey builds the issuer
-and every endpoint URL from the request's `Host` and `X-Forwarded-Proto`, so
-the IdP must keep exactly one name. Split DNS is not part of the design: the
+One public name for the IdP, `id.example.com`, for everyone. FerrisKey builds
+the issuer and every endpoint URL from the request's `Host` and
+`X-Forwarded-Proto`, so the IdP must keep exactly one name. Its web app has
+its own (below). Split DNS is not part of the design: the
 gate is the client certificate, not the network.
 
 Caddy runs `client_auth` in `verify_if_given` mode: a certificate, if
@@ -65,16 +67,33 @@ groups, **default deny**:
 | Group | Paths (realm `{r}`) | Without a certificate |
 |---|---|---|
 | Open | `/realms/{r}/.well-known/openid-configuration`, `/realms/{r}/protocol/openid-connect/{certs,jwks,jwks.json}` | allowed |
-| Client auth | `/realms/{r}/protocol/openid-connect/{token,userinfo,revoke,token/introspect}` | allowed; FerrisKey requires client credentials |
+| Token | `/realms/{r}/protocol/openid-connect/{token,userinfo,revoke,token/introspect}` | allowed; safe only with the realm policy below |
 | mTLS | `/realms/{r}/protocol/openid-connect/auth`, login pages, `/device`, logout, admin API, **every unlisted path** | 403 |
 
-The admin console is its own site on the tailnet (`iam.example.com`).
+The token endpoint is open because relying parties call it server to server.
+That is safe only if no grant there skips the gate:
+
+- **No password grant**: direct access grants (`grant_type=password`) are
+  off on every client. Otherwise a public client trades a password for tokens
+  without a certificate.
+- Users get tokens only through the authorization code flow (with PKCE for
+  public clients), whose `/auth` step needs a certificate. Refresh tokens
+  descend from such a login; `client_credentials` needs a client secret.
+
+The FerrisKey web app (`iam.example.com`) serves both the login pages and
+the admin console, and FerrisKey redirects logins there (`WEBAPP_URL`). A
+device outside the tailnet must reach it to log in, so it is public too,
+behind `client_auth` without `open_paths`: no certificate, no handshake.
+Administration is then protected by the certificate, FerrisKey's admin roles
+and passkeys, not by the network.
 Passkeys or WebAuthn in FerrisKey stay required: a stolen certificate alone
 does not log anyone in.
 
 Revocation: Caddy does not check CRLs for client certificates. At small scale
 an allowlist of certificate fingerprints replaces it: removing a lost device's
-fingerprint and reloading Caddy revokes it.
+fingerprint and reloading Caddy revokes it. An empty list admits no
+certificate, so revoking the last device fails closed; only an omitted list
+accepts every certificate the CA signed.
 
 ## 4. Certificates: OpenBao PKI
 
