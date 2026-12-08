@@ -136,6 +136,8 @@ pub fn opens_public_ports(c: &CaddySection) -> bool {
     c.sites.iter().any(|s| site_listen(c, s) == "public")
 }
 
+/// sha256 of the Caddyfile caddy last (re)loaded, written by the guard.
+const LOADED_STAMP: &str = "/var/lib/anvil/caddy-loaded.sha256";
 /// The Caddyfile this module owns (Fixed Contract for drift/rollback).
 pub const CADDYFILE: &str = "/etc/caddy/Caddyfile";
 /// Admin API socket (CA1): a unix socket only root and the caddy user can
@@ -736,6 +738,21 @@ impl CaddyModule {
         s
     }
 
+    /// Removal (no Caddyfile left after rollback): the tailscale0 rules
+    /// [`Self::rollback_to_tailnet`] may have added go too.
+    fn removal_drops_tailnet_rules(&self) -> String {
+        let mut s = format!("\nif ! [ -f {CADDYFILE} ]; then\n");
+        for (rule, comment) in self.ufw_rules().1 {
+            s.push_str(&format!(
+                "  if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -xF {} >/dev/null; \
+                 then ufw delete {rule} >/dev/null; fi\n",
+                shell_escape(&format!("ufw {rule}{comment}"))
+            ));
+        }
+        s.push_str("fi\n");
+        s
+    }
+
     /// The ufw rules for the sites' `listen` (rule, its comment clause),
     /// then the other mode's, which are stale.
     fn ufw_rules(&self) -> (Vec<UfwRule>, Vec<UfwRule>) {
@@ -829,12 +846,12 @@ impl CaddyModule {
                 // nothing after it runs.
                 + &format!("__caddy_fail=0; if [ -f {CADDYFILE} ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
                      if ! systemctl is-active --quiet caddy || [ \"${{__caddy_restart:-0}}\" = 1 ]; \
-                     then systemctl restart caddy || __caddy_fail=1; \
+                     then systemctl restart caddy && __caddy_did=1 || __caddy_fail=1; \
                      elif ! declare -p __creates >/dev/null 2>&1 \
                      || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ] \
                      || [ \"${{__caddy_fence_pending:-0}}\" = 1 ]; \
-                     then systemctl reload caddy || systemctl restart caddy || __caddy_fail=1; fi; \
-                     else systemctl disable --now caddy >/dev/null 2>&1 || true; fi")
+                     then {{ systemctl reload caddy || systemctl restart caddy; }} && __caddy_did=1 || __caddy_fail=1; fi; \
+                     else systemctl disable --now caddy >/dev/null 2>&1 || true; rm -f {LOADED_STAMP}; fi")
                 + &(if self.uses_tailscale_certs() {
                     Self::tailscaled_restart()
                 } else {
@@ -843,6 +860,9 @@ impl CaddyModule {
                      || __caddy_fail=1; fi"
                         .to_string()
                 })
+                // Record what caddy now runs (mixed mode's probe compares it).
+                + &format!("; if [ \"$__caddy_fail\" = 0 ] && [ \"${{__caddy_did:-0}}\" = 1 ]; then \
+                     __s={LOADED_STAMP}; {{ mkdir -p \"${{__s%/*}}\" && sha256sum < {CADDYFILE} | cut -d' ' -f1 > \"$__s\"; }} || true; fi")
                 + "; [ \"$__caddy_fail\" = 0 ]",
         }
     }
@@ -862,9 +882,19 @@ impl Module for CaddyModule {
             decl = decl.command(c);
         }
         if self.fences_tailnet_sites() {
+            // An apply stopped between the write and the reload leaves the
+            // fence on disk only: drift until caddy has loaded it.
             decl = decl
+                .command(ManagedCommand::new(
+                    "caddy runs the Caddyfile on disk",
+                    format!(
+                        "! [ -f {CADDYFILE} ] || [ \"$(sha256sum < {CADDYFILE} | cut -d' ' -f1)\" = \"$(cat {LOADED_STAMP} 2>/dev/null)\" ]"
+                    ),
+                    "__caddy_fence_pending=1 # reloaded by the guarded reload below",
+                ))
                 .after_apply(self.deferred_ufw_adds())
-                .rollback_first(self.rollback_to_tailnet());
+                .rollback_first(self.rollback_to_tailnet())
+                .rollback_script(self.removal_drops_tailnet_rules());
         }
         // Its ports are caddy's in the host's record too (#51): a dropped
         // `[[firewall.allow]]` for the same port is then not deleted.
@@ -1936,6 +1966,92 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         for m in [module(|_| {}), module(tailnet)] {
             assert!(m.declaration().rollback_first.is_none());
         }
+    }
+
+    #[test]
+    fn a_caddyfile_caddy_has_not_loaded_is_drift_in_mixed_mode() {
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, stamp) = (dir.join("Caddyfile"), dir.join("loaded"));
+        let paths = |s: &str| {
+            s.replace(CADDYFILE, &file.to_string_lossy())
+                .replace(LOADED_STAMP, &stamp.to_string_lossy())
+        };
+        let bash = |s: &str| {
+            std::process::Command::new("bash")
+                .args(["-c", &format!("exec 3>&1\nsystemctl() {{ case \"$1\" in is-active) return 0 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n__creates=(); __reverts=()\n{s}\n")])
+                .output()
+                .unwrap()
+        };
+        let m = module(mixed);
+        let d = m.declaration();
+        let loaded = d
+            .commands
+            .iter()
+            .find(|c| c.describe == "caddy runs the Caddyfile on disk")
+            .expect("probe-visible");
+        std::fs::write(&file, "new").unwrap();
+        std::fs::write(&stamp, "old\n").unwrap();
+        assert!(
+            !bash(&paths(&loaded.detect)).status.success(),
+            "never loaded: drift"
+        );
+        // The retry: the converge forces the reload, which records the load.
+        let reload = paths(&m.reload_guard().reload);
+        let out = bash(&format!("{}\n{reload}", loaded.converge));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("systemctl reload caddy\n"));
+        assert!(
+            bash(&paths(&loaded.detect)).status.success(),
+            "loaded: aligned"
+        );
+        // No reload, no record.
+        std::fs::remove_file(&stamp).unwrap();
+        bash(&reload);
+        assert!(!stamp.exists());
+        // Only mixed mode needs it.
+        for m in [module(|_| {}), module(tailnet)] {
+            assert!(!m
+                .declaration()
+                .commands
+                .iter()
+                .any(|c| c.describe.contains("on disk")));
+        }
+    }
+
+    #[test]
+    fn removing_a_mixed_caddy_takes_its_tailnet_rules_too() {
+        let tail = module(mixed)
+            .declaration()
+            .rollback
+            .expect("rollback script");
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-rm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Caddyfile");
+        let mine = [
+            "ufw allow in on tailscale0 to any port 443 proto tcp comment 'anvil caddy'",
+            "ufw allow in on tailscale0 to any port 443 proto udp comment 'anvil caddy'",
+        ];
+        let run = || {
+            let s = format!(
+                "ufw() {{ if [ \"$1 $2\" = 'show added' ]; then printf '%s\\n' {}; else echo \"ufw $*\" >&3; fi; }}\n\
+                 exec 3>&1\n{{ {}\n}} >/dev/null\n",
+                mine.map(shell_escape).join(" "),
+                tail.replace(CADDYFILE, &file.to_string_lossy())
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &s])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(
+            run(),
+            "ufw delete allow in on tailscale0 to any port 443 proto tcp\n\
+             ufw delete allow in on tailscale0 to any port 443 proto udp\n"
+        );
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(run(), "", "a rollback that restored a Caddyfile keeps them");
     }
 
     #[test]
