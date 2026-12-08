@@ -1,7 +1,7 @@
 # Design: FerrisKey as an identity provider, behind an mTLS gate
 
-Status: **proposed 2026-12-08**. Tracking: #86. Step 1 (deployment A as an
-example) ships with this note; the rest is not implemented.
+Status: **proposed 2026-12-08**. Tracking: #86. Milestone 1 (FerrisKey on the
+tailnet, as an example) ships with this note; the rest is not implemented.
 
 ![FerrisKey behind an mTLS gate; OpenBao issues the device certificates](../diagrams/ferriskey-idp.png)
 
@@ -10,13 +10,15 @@ example) ships with this note; the rest is not implemented.
 - [FerrisKey](https://github.com/ferriskey/ferriskey) (Apache-2.0, OIDC/OAuth2
   and SAML) runs as a `[containers]` compose project: PostgreSQL, a one-shot
   migration, the API and the admin console, all on `127.0.0.1`.
-- **Deployment A, tailnet only:** Caddy listens on `tailscale0`, certificates
-  come from DNS-01. Works with today's modules:
-  [`examples/ferriskey.toml`](../../examples/ferriskey.toml).
-- **Deployment B, public with an mTLS gate:** for OIDC relying parties outside
-  the tailnet. Caddy lets anyone fetch discovery and JWKS, lets clients with
-  credentials call the token endpoints, and asks for a client certificate on
-  everything else.
+- **Target:** one public name behind an mTLS gate. Caddy lets anyone fetch
+  discovery and JWKS, lets clients with credentials call the token endpoints,
+  and asks for a client certificate on everything else. This is what OIDC
+  relying parties outside the tailnet need.
+- **Milestone 1, on the way there:** the same FerrisKey host, tailnet only
+  (Caddy on `tailscale0`, DNS-01 certificates). It works with today's
+  modules ([`examples/ferriskey.toml`](../../examples/ferriskey.toml)) and
+  already serves SAML federation and tailnet apps. When the gate lands, the
+  host is opened up, not rebuilt.
 - Device certificates come from the **OpenBao PKI engine**. anvil never talks
   to OpenBao; Caddy only needs the public CA certificate.
 - **One rule:** at least one OpenBao login that can issue device certificates
@@ -36,17 +38,19 @@ certificate from the uploaded metadata. When the realm's signing key rotates,
 upload the metadata again. OIDC relying parties fetch JWKS themselves, so
 rotation is automatic, but they must reach the IdP.
 
-## 2. Deployment A: tailnet only
+## 2. Milestone 1: tailnet only
 
-Everything stays on the tailnet: Caddy `listen = "tailnet"`, `tls = "dns"`,
+Until the gate exists, FerrisKey runs privately. Everything stays on the
+tailnet: Caddy `listen = "tailnet"`, `tls = "dns"`,
 DNS records pointing at the host's tailnet address. It covers SAML federation
 and OIDC apps whose browsers and servers are on the tailnet. Outsiders resolve
-the name but cannot reach the address.
+the name but cannot reach the address. Someone who needs no more than that can
+stop here.
 
 Do not make the tailnet's own login (Headscale or Tailscale OIDC) depend on an
 IdP that is reachable only through the tailnet.
 
-## 3. Deployment B: public hostname, mTLS gate
+## 3. Target: public hostname, mTLS gate
 
 One public name, `id.example.com`, for everyone. FerrisKey builds the issuer
 and every endpoint URL from the request's `Host` and `X-Forwarded-Proto`, so
@@ -108,13 +112,14 @@ the certificate needs an OpenBao login, the login needs FerrisKey.
 
 ## 6. Steps
 
-1. `examples/ferriskey.toml`: deployment A. *(this change)*
+1. `examples/ferriskey.toml`: milestone 1, tailnet only. *(this change)*
 2. `[caddy]`: per-site `listen`, so one host can serve a public and a tailnet site.
 3. `[caddy]`: per-site client certificate auth: trusted CA (static content),
    `verify_if_given`, open paths, allowed fingerprints.
 4. `[openbao]` module: tailnet only, Raft storage, its own TLS.
 5. Runbook for the manual steps in section 5.
-6. Real-host test: A, then B, then SAML federation with AWS IAM Identity Center.
+6. Real-host test: milestone 1, then the gate, then SAML federation with AWS IAM
+   Identity Center.
 
 Field names in steps 2 to 4 become public TOML. They are fixed in each step's
 own review, not here.
