@@ -2255,6 +2255,10 @@ fn every_example_config_validates() {
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             )
             .env("FORGEJO_ADMIN_PASSWORD", "test-only")
+            .env("FK_DB_PASSWORD", "test-only") // examples/ferriskey.toml
+            .env("FK_ADMIN_PASSWORD", "test-only")
+            .env("FK_SECRETS_KEY", "test-only")
+            .env("INFOMANIAK_API_TOKEN", "test-only")
             .env(
                 "GITHUB_APP_KEY", // examples/github-runner-ephemeral.toml
                 "-----BEGIN RSA PRIVATE KEY-----\ntest-only\n-----END RSA PRIVATE KEY-----",
