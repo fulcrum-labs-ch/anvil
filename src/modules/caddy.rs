@@ -649,7 +649,7 @@ impl CaddyModule {
                 format!("firewall {rule} (caddy)"),
                 Self::ufw_has(rule),
                 if deferred {
-                    ": # opened after the guarded reload below".into()
+                    "__caddy_fence_pending=1 # opened after the guarded reload below".into()
                 } else {
                     format!("ufw {rule}{comment} >/dev/null")
                 },
@@ -803,7 +803,8 @@ impl CaddyModule {
                      if ! systemctl is-active --quiet caddy || [ \"${{__caddy_restart:-0}}\" = 1 ]; \
                      then systemctl restart caddy || __caddy_fail=1; \
                      elif ! declare -p __creates >/dev/null 2>&1 \
-                     || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ]; \
+                     || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ] \
+                     || [ \"${{__caddy_fence_pending:-0}}\" = 1 ]; \
                      then systemctl reload caddy || systemctl restart caddy || __caddy_fail=1; fi; \
                      else systemctl disable --now caddy >/dev/null 2>&1 || true; fi")
                 + &(if self.uses_tailscale_certs() {
@@ -1825,6 +1826,40 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             apply.find("ufw allow 443/tcp >/dev/null").expect("add")
                 < apply.find("caddy validate").expect("reload")
         );
+    }
+
+    #[test]
+    fn a_retry_after_an_interrupted_mixed_apply_reloads_before_opening() {
+        // The fenced Caddyfile is on disk but was never loaded: this run
+        // changes no file, caddy is active, the public rules are missing.
+        let m = module(mixed);
+        let d = m.declaration();
+        let add = d
+            .commands
+            .iter()
+            .find(|c| c.describe == "firewall allow 443/tcp (caddy)")
+            .expect("public add");
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("Caddyfile");
+        std::fs::write(&f, "x").unwrap();
+        let reload = m
+            .reload_guard()
+            .reload
+            .replace(CADDYFILE, &f.to_string_lossy());
+        let run = |pre: &str| {
+            let script = format!(
+                "exec 3>&1\nsystemctl() {{ case \"$1\" in is-active) return 0 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n\
+                 __creates=(); __reverts=()\n{pre}\n{reload}\n"
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(run(&add.converge).contains("systemctl reload caddy\n"));
+        assert!(!run(":").contains("systemctl reload caddy"));
     }
 
     #[test]
