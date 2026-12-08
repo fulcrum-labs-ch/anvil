@@ -34,13 +34,17 @@ pub const DATA_DIR: &str = "/opt/openbao/data";
 pub const LISTEN: &str = "127.0.0.1:8200";
 /// First line of our config; a restored file without it is the package's.
 const MARKER: &str = "# Managed by anvil — do not edit by hand";
-/// Disable and stop; a unit still enabled or running afterwards fails
-/// the run (rollback then stops before restoring the package config).
+/// Disable and stop; unless systemd then reports it inactive and not
+/// enabled (a missing unit is inactive), the run fails: rollback stops
+/// before restoring the package config.
 fn stop() -> String {
     format!(
         "systemctl disable --now openbao >/dev/null 2>&1 || true; \
-         if systemctl is-active --quiet openbao || [ \"$(systemctl is-enabled openbao 2>/dev/null)\" = enabled ]; then \
-         printf '{MARK_FAILED} openbao is still enabled or running after systemctl disable --now\\n'; \
+         __bao_a=$(systemctl is-active openbao 2>/dev/null || true); \
+         __bao_e=$(systemctl is-enabled openbao 2>/dev/null || true); \
+         case \"$__bao_a/$__bao_e\" in */enabled*) __bao_up=1 ;; inactive/*|failed/*) __bao_up=0 ;; *) __bao_up=1 ;; esac; \
+         if [ \"$__bao_up\" = 1 ]; then \
+         printf '{MARK_FAILED} openbao is not confirmed stopped and disabled (active: %s, enabled: %s)\\n' \"$__bao_a\" \"$__bao_e\"; \
          exit 1; fi"
     )
 }
@@ -346,7 +350,7 @@ mod tests {
             let f = dir.join("openbao.hcl");
             std::fs::write(&f, format!("{first}\nui = true\n")).unwrap();
             let script = format!(
-                "exec 3>&1\nsystemctl() {{ case \"$1\" in is-*) return 1 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n{}\n",
+                "exec 3>&1\nsystemctl() {{ case \"$1\" in is-active) echo inactive; return 3 ;; is-enabled) echo disabled; return 1 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n{}\n",
                 check.replace(CONFIG_PATH, &f.to_string_lossy())
             );
             let out = std::process::Command::new("bash")
@@ -430,7 +434,7 @@ mod tests {
         let ca = dir.join("ca.crt");
         let run = || {
             let s = format!(
-                "set -euo pipefail\napt-get() {{ echo \"apt-get $*\" | cut -d' ' -f1-4; }}\n{}\n",
+                "set -euo pipefail\ncurl() {{ :; }}\napt-get() {{ echo \"apt-get $*\" | cut -d' ' -f1-4; }}\n{}\n",
                 guard.replace("/etc/ssl/certs/ca-certificates.crt", &ca.to_string_lossy())
             );
             let out = std::process::Command::new("bash")
@@ -449,7 +453,7 @@ mod tests {
     /// and readlink printing exe; returns (exit ok, calls).
     fn stubbed(script: &str, state: u8, exe: &str) -> (bool, String) {
         let s = format!(
-            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo 42 ;; is-enabled) [ {state} != 0 ] || echo enabled; return {state} ;; is-*) return {state} ;; \
+            "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo 42 ;; is-active) [ \"$2\" = --quiet ] || {{ [ {state} = 0 ] && echo active || echo inactive; }}; return {state} ;; is-enabled) [ \"$2\" = --quiet ] || {{ [ {state} = 0 ] && echo enabled || echo disabled; }}; return {state} ;; \
              *) echo \"systemctl $*\" >&3 ;; esac; }}\nreadlink() {{ printf '%s\\n' '{exe}'; }}\n{script}\n"
         );
         let out = std::process::Command::new("bash")
@@ -491,9 +495,20 @@ mod tests {
             (true, "systemctl disable --now openbao\ncontinued\n".into())
         );
         let (ok, out) = stubbed(&script, 0, "");
+        // No answer from systemd is no proof either.
+        let mute = format!("exec 3>&1\nsystemctl() {{ return 1; }}\n{script}\n");
+        let o = std::process::Command::new("bash")
+            .args(["-c", &mute])
+            .output()
+            .unwrap();
+        assert!(
+            !o.status.success(),
+            "{}",
+            String::from_utf8_lossy(&o.stdout)
+        );
         assert!(!ok, "{out}");
         assert!(
-            out.contains("FAILED: openbao is still enabled or running")
+            out.contains("FAILED: openbao is not confirmed stopped and disabled")
                 && !out.contains("continued"),
             "{out}"
         );
