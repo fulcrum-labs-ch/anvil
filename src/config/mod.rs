@@ -1917,8 +1917,8 @@ fn validate_caddy(
                 .into(),
         ));
     }
-    // A port [firewall] opens to everyone is open before caddy loads the
-    // tailnet fence, and caddy cannot hold it back.
+    // Caddy opens its own ports after the fence loads; a [firewall] rule on
+    // them (any source) would open them before, and caddy cannot hold it back.
     if crate::modules::caddy::opens_public_ports(c) && c.sites.iter().any(on_tailnet) {
         let covers = |spec: &str, port: u16| match spec.split_once(':') {
             Some((a, b)) => {
@@ -1927,12 +1927,13 @@ fn validate_caddy(
             }
             None => spec.parse::<u16>() == Ok(port),
         };
+        let covers = |spec: &str, port: u16| spec.split(',').any(|p| covers(p.trim(), port));
         for r in firewall.map_or(&[][..], |f| &f.allow[..]) {
-            if r.from.is_none() && (covers(&r.port, c.http_port) || covers(&r.port, c.https_port)) {
+            if covers(&r.port, c.http_port) || covers(&r.port, c.https_port) {
                 return Err(AnvilError::Validation(format!(
-                    "firewall.allow port {:?} opens a [caddy] port to everyone while a tailnet \
+                    "firewall.allow port {:?} opens a [caddy] port while a tailnet \
                      [[caddy.site]] shares it: the port would be open before caddy loads the \
-                     tailnet fence. Leave caddy's ports to [caddy], or give the rule a `from`",
+                     tailnet fence. Leave caddy's ports to [caddy], which opens them itself",
                     r.port
                 )));
             }
@@ -4487,7 +4488,9 @@ mod tests {
                      tls = \"dns\"\ndns_provider = \"infomaniak\"\ndns_token = \"t\"\nlisten = \"tailnet\"\n";
         let body = |allow: &str| format!("[tailscale]\n[firewall]\n{allow}{caddy}");
         validate_body(&body("")).unwrap();
-        for port in ["443", "80", "400:500", "1:80", "443:443"] {
+        for port in [
+            "443", "80", "400:500", "1:80", "443:443", "80,443", "22,443",
+        ] {
             let e = validate_body(&body(&format!("[[firewall.allow]]\nport = \"{port}\"\n")))
                 .expect_err(port)
                 .to_string();
@@ -4496,12 +4499,23 @@ mod tests {
                 "{e}"
             );
         }
+        // Caddy opens its ports itself: any [firewall] rule on them only opens
+        // them early, whatever its source.
+        for from in ["203.0.113.7", "0.0.0.0/0"] {
+            assert!(
+                validate_body(&body(&format!(
+                    "[[firewall.allow]]\nport = \"443\"\nfrom = \"{from}\"\n"
+                )))
+                .is_err(),
+                "{from}"
+            );
+        }
         for ok in [
             "[[firewall.allow]]\nport = \"22\"\n",
             "[[firewall.allow]]\nport = \"1:79\"\n",
             "[[firewall.allow]]\nport = \"81:442\"\n",
             "[[firewall.allow]]\nport = \"444:2000\"\n",
-            "[[firewall.allow]]\nport = \"443\"\nfrom = \"203.0.113.7\"\n",
+            "[[firewall.allow]]\nport = \"22,8080\"\n",
         ] {
             validate_body(&body(ok)).unwrap();
         }
