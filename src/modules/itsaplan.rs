@@ -20,6 +20,20 @@ use super::Module;
 /// Compose project name (upstream's `name:`, so its volumes keep their names).
 const NAME: &str = "itsaplan";
 
+/// The schema's default release. Images are digest-pinned at this version
+/// (#90.17, manifest digests as served by the registries); a custom
+/// `version` stays tag-only.
+const DEFAULT_VERSION: &str = "1.13.0";
+const POSTGRES_IMAGE: &str =
+    "postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0";
+const RUSTFS_IMAGE: &str =
+    "rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff";
+const API_DIGEST: &str = "@sha256:ce6115bc891a546da96746a8e1c002a9fe51128c8d5e720622c750ec079f6219";
+const WORKER_DIGEST: &str =
+    "@sha256:4eba777fe6cded029962c313a1e70fda232123f6b1b22e3357b9656d7d4801cf";
+const BOT_DIGEST: &str = "@sha256:a7bfe8d61e2e04aea38ec057969906f6278d5acac1bf40882890fccf082018de";
+const WEB_DIGEST: &str = "@sha256:de5f57c2a4edc7aa662081858f6f9fb376943b2d92b0a099c7a5dad91d890578";
+
 /// The session cookie's `Domain`: the deepest parent the two hostnames share
 /// (`.example.com` for `plan.` + `plan-api.`, and for an apex `example.com` +
 /// `api.`), or `None` when that parent is a public suffix (`.co.uk`, `.com`),
@@ -83,7 +97,7 @@ impl ItsaplanModule {
              name: {NAME}\n\
              services:\n\
              \x20 postgres:\n\
-             \x20   image: postgres:17-alpine\n\
+             \x20   image: {postgres}\n\
              \x20   restart: unless-stopped\n\
              \x20   environment:\n\
              \x20     POSTGRES_USER: itsaplan\n\
@@ -96,7 +110,7 @@ impl ItsaplanModule {
              \x20     timeout: 5s\n\
              \x20     retries: 10\n\
              \x20 minio:\n\
-             \x20   image: rustfs/rustfs:1.0.0\n\
+             \x20   image: {rustfs}\n\
              \x20   restart: unless-stopped\n\
              \x20   user: \"0:0\"\n\
              \x20   environment:\n\
@@ -110,7 +124,7 @@ impl ItsaplanModule {
              \x20     retries: 5\n\
              \x20     start_period: 20s\n\
              \x20 minio-init:\n\
-             \x20   image: rustfs/rustfs:1.0.0\n\
+             \x20   image: {rustfs}\n\
              \x20   restart: \"no\"\n\
              \x20   depends_on:\n\
              \x20     minio: {{ condition: service_healthy }}\n\
@@ -120,7 +134,7 @@ impl ItsaplanModule {
              \x20   entrypoint: [\"/bin/sh\", \"-c\", \"curl -fsS -X PUT --aws-sigv4 aws:amz:us-east-1:s3 \
              --user \\\"$$S3_ACCESS_KEY_ID:$$S3_SECRET_ACCESS_KEY\\\" http://minio:9000/planner-attachments\"]\n\
              \x20 migrate:\n\
-             \x20   image: ghcr.io/croffasia/itsaplan-api:{v}\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-api:{v}{d_api}\n\
              \x20   restart: \"no\"\n\
              \x20   command: [\"bun\", \"run\", \"packages/db/src/migrate.ts\"]\n\
              \x20   depends_on:\n\
@@ -129,7 +143,7 @@ impl ItsaplanModule {
              \x20     DATABASE_URL: {db}\n\
              \x20   volumes: [\"db-backups:/backups\"]\n\
              \x20 api:\n\
-             \x20   image: ghcr.io/croffasia/itsaplan-api:{v}\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-api:{v}{d_api}\n\
              \x20   restart: unless-stopped\n\
              \x20   command: [\"bun\", \"run\", \"apps/api/src/index.ts\"]\n\
              \x20   depends_on:\n\
@@ -154,7 +168,7 @@ impl ItsaplanModule {
              \x20     start_period: 30s\n\
              \x20   ports: [\"127.0.0.1:{api_port}:3000\"]\n\
              \x20 worker:\n\
-             \x20   image: ghcr.io/croffasia/itsaplan-worker:{v}\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-worker:{v}{d_worker}\n\
              \x20   restart: unless-stopped\n\
              {after_migrate}\
              \x20   environment:\n\
@@ -164,7 +178,7 @@ impl ItsaplanModule {
              \x20     TELEMETRY_DISABLED: \"1\"\n\
              {s3}\
              \x20 bot:\n\
-             \x20   image: ghcr.io/croffasia/itsaplan-bot:{v}\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-bot:{v}{d_bot}\n\
              \x20   restart: unless-stopped\n\
              {after_migrate}\
              \x20   environment:\n\
@@ -172,7 +186,7 @@ impl ItsaplanModule {
              \x20     DATABASE_URL: {db}\n\
              \x20     APP_ENCRYPTION_KEY: ${{APP_ENCRYPTION_KEY:?}}\n\
              \x20 web:\n\
-             \x20   image: ghcr.io/croffasia/itsaplan-web:{v}\n\
+             \x20   image: ghcr.io/croffasia/itsaplan-web:{v}{d_web}\n\
              \x20   restart: unless-stopped\n\
              \x20   depends_on: [api]\n\
              \x20   environment:\n\
@@ -193,6 +207,16 @@ impl ItsaplanModule {
              \x20 minio-data:\n\
              \x20 db-backups:\n",
             v = c.version,
+            postgres = POSTGRES_IMAGE,
+            rustfs = RUSTFS_IMAGE,
+            d_api = if c.version == DEFAULT_VERSION { API_DIGEST } else { "" },
+            d_worker = if c.version == DEFAULT_VERSION {
+                WORKER_DIGEST
+            } else {
+                ""
+            },
+            d_bot = if c.version == DEFAULT_VERSION { BOT_DIGEST } else { "" },
+            d_web = if c.version == DEFAULT_VERSION { WEB_DIGEST } else { "" },
             // Browsers send lowercase origins; upstream compares them verbatim.
             domain = c.domain.to_ascii_lowercase(),
             api_domain = c.api_domain.to_ascii_lowercase(),
@@ -317,8 +341,16 @@ mod tests {
     fn compose_pins_images_binds_loopback_and_names_the_origins() {
         let y = module().compose_content();
         for img in ["api", "worker", "bot", "web"] {
-            assert!(y.contains(&format!("image: ghcr.io/croffasia/itsaplan-{img}:1.13.0\n")));
+            // Default release is digest-pinned (#90.17).
+            assert!(
+                y.contains(&format!(
+                    "image: ghcr.io/croffasia/itsaplan-{img}:1.13.0@sha256:"
+                )),
+                "{img} digest-pinned: {y}"
+            );
         }
+        assert!(y.contains("image: postgres:17-alpine@sha256:"), "{y}");
+        assert!(y.contains("image: rustfs/rustfs:1.0.0@sha256:"), "{y}");
         assert!(!y.contains("latest") && !y.contains("build:"));
         assert!(y.contains("ports: [\"127.0.0.1:3100:3000\"]"));
         assert!(y.contains("ports: [\"127.0.0.1:3101:3001\"]"));
