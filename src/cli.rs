@@ -3003,8 +3003,8 @@ fn rollback_left(
     id: &str,
     listed: &std::result::Result<registry::Listing, String>,
     timeout: Option<Duration>,
-) -> (ApplyStatus, Option<String>) {
-    let failed = |r: String| (ApplyStatus::Failed, Some(r));
+) -> (ApplyStatus, Option<String>, bool) {
+    let failed = |r: String| (ApplyStatus::Failed, Some(r), true);
     let (entry, items) = match listed {
         Err(e) => return failed(format!("could not read the registry: {e}")),
         Ok(l) => (
@@ -3041,6 +3041,7 @@ fn rollback_left(
                     "acknowledged and cleared; anvil did not undo it, clean up by hand: {}{skew}",
                     ack_text(id)
                 )),
+                false,
             ),
             Err(e) => failed(format!("could not clear its record: {e}")),
         };
@@ -3087,17 +3088,21 @@ fn rollback_left(
         }
         steps.push((item, hash));
     }
-    let mut result = (ApplyStatus::Ok, None);
+    let mut result = (ApplyStatus::Ok, None, false);
     let mut changed = false;
     for (item, hash) in &steps {
         result = run_stored(host, id, *item, hash, timeout, &skew);
         match (&result.0, item) {
             (ApplyStatus::Failed, Some(key)) => {
-                return failed(format!(
-                    "its item {}: {}",
-                    inert(key, ITEM_KEY_SHOWN),
-                    result.1.unwrap_or_default()
-                ))
+                return (
+                    ApplyStatus::Failed,
+                    Some(format!(
+                        "its item {}: {}",
+                        inert(key, ITEM_KEY_SHOWN),
+                        result.1.clone().unwrap_or_default()
+                    )),
+                    result.2,
+                )
             }
             (ApplyStatus::Failed, None) => return result,
             (st, _) => changed |= *st == ApplyStatus::Changed,
@@ -3167,12 +3172,13 @@ fn run_left(
     skew: &str,
 ) -> (ApplyStatus, Option<String>) {
     if let Some(key) = &e.item {
-        return run_stored(host, &e.id, Some(key), hash, timeout, skew);
+        let (status, reason, _) = run_stored(host, &e.id, Some(key), hash, timeout, skew);
+        return (status, reason);
     }
     let mut changed = false;
     for (key, item_hash) in &e.items {
         match run_stored(host, &e.id, Some(key), item_hash, timeout, skew) {
-            (ApplyStatus::Failed, r) => {
+            (ApplyStatus::Failed, r, _) => {
                 return (
                     ApplyStatus::Failed,
                     Some(format!(
@@ -3182,12 +3188,12 @@ fn run_left(
                     )),
                 )
             }
-            (st, _) => changed |= st == ApplyStatus::Changed,
+            (st, _, _) => changed |= st == ApplyStatus::Changed,
         }
     }
     match run_stored(host, &e.id, None, hash, timeout, skew) {
-        (ApplyStatus::Ok, r) if changed => (ApplyStatus::Changed, r),
-        other => other,
+        (ApplyStatus::Ok, r, _) if changed => (ApplyStatus::Changed, r),
+        (status, reason, _) => (status, reason),
     }
 }
 
@@ -3201,7 +3207,10 @@ fn run_stored(
     hash: &str,
     timeout: Option<Duration>,
     skew: &str,
-) -> (ApplyStatus, Option<String>) {
+) -> (ApplyStatus, Option<String>, bool) {
+    // The bool is execution failure only: a cleanup (record-delete) failure
+    // after a successful run reports `Failed` overall but did execute, so
+    // it must not fence later rollback steps (#90.3 follow-up).
     let run = match item {
         Some(key) => registry::render_run_item(id, key, hash),
         None => registry::render_run(id, hash),
@@ -3217,22 +3226,28 @@ fn run_stored(
                 return (
                     ApplyStatus::Failed,
                     Some(format!("{}{skew}", remote_error(&out))),
+                    true,
                 );
             }
             match forget_hash(host, id, item, hash, timeout) {
-                Ok(()) => (
-                    parse_apply(&out.stdout),
-                    Some(format!("from its stored rollback{skew}")),
-                ),
+                Ok(()) => {
+                    let status = parse_apply(&out.stdout);
+                    (
+                        status,
+                        Some(format!("from its stored rollback{skew}")),
+                        status == ApplyStatus::Failed,
+                    )
+                }
                 Err(e) => (
                     ApplyStatus::Failed,
                     Some(format!(
                         "rolled back, but its record on the host was kept: {e}"
                     )),
+                    false,
                 ),
             }
         }
-        Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
+        Err(e) => (ApplyStatus::Failed, Some(e.to_string()), true),
     }
 }
 
@@ -3403,8 +3418,8 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     return (id.to_string(), ApplyStatus::Skipped, Some(reason));
                 }
                 let Some(r) = rendered.get(id) else {
-                    let (status, reason) = rollback_left(host, id, &listed, timeout);
-                    if status == ApplyStatus::Failed {
+                    let (status, reason, exec_failed) = rollback_left(host, id, &listed, timeout);
+                    if exec_failed {
                         failed.push(id.to_string());
                     }
                     return (id.to_string(), status, reason);
@@ -3414,6 +3429,10 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     r.local,
                     lock_wait(timeout),
                 );
+                // Execution failure only: a registry-cleanup failure after a
+                // successful rollback reports `Failed` below but executed,
+                // so it must not fence the next step.
+                let exec_failed;
                 let (status, reason) = match exec_script(host, &wrapped, r.local, timeout) {
                     Ok(out) => {
                         let status = if out.success() {
@@ -3421,6 +3440,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                         } else {
                             ApplyStatus::Failed
                         };
+                        exec_failed = status == ApplyStatus::Failed;
                         let reason = (status == ApplyStatus::Failed).then(|| remote_error(&out));
                         // Forget the module only on proof the rollback completed.
                         // A no-rollback entry undid nothing: it waits for the
@@ -3464,9 +3484,12 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                             Ok(()) => (status, note.or(reason)),
                         }
                     }
-                    Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
+                    Err(e) => {
+                        exec_failed = true;
+                        (ApplyStatus::Failed, Some(e.to_string()))
+                    }
                 };
-                if status == ApplyStatus::Failed {
+                if exec_failed {
                     failed.push(id.to_string());
                 }
                 (id.to_string(), status, reason)
@@ -3855,7 +3878,11 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
                             ),
                             Ok((hash, script)) => match guard_refusal(id, &script, host) {
                                 Some(refusal) => failed(refusal),
-                                None => run_stored(host, id, Some(key), &hash, timeout, &skew),
+                                None => {
+                                    let (status, reason, _) =
+                                        run_stored(host, id, Some(key), &hash, timeout, &skew);
+                                    (status, reason)
+                                }
                             },
                         }
                     }
