@@ -179,7 +179,15 @@ fn prologue(step: &str) -> String {
 }
 
 /// Take the registry lock, so an entry is never half-written by two runs.
-const LOCK: &str = "exec 9>\"$__d/.lock\"\nflock 9\n";
+/// The wait is bounded (#90.9): an unbounded `flock` outlives a timed-out
+/// ssh (the remote shell is not killed with it) and would wedge every
+/// later registry step forever.
+fn lock() -> String {
+    format!(
+        "exec 9>\"$__d/.lock\"\n\
+         flock -w {RUN_LOCK_WAIT} 9 || {{ printf 'FAILED: registry lock held (waited {RUN_LOCK_WAIT}s)\\n'; exit 1; }}\n"
+    )
+}
 
 /// Hash of the entry's script, or of `meta` for an entry without one.
 const ENTRY_HASH: &str = "__f=\"$__e/rollback.sh\"\n[ -f \"$__f\" ] || __f=\"$__e/meta\"\n";
@@ -212,7 +220,7 @@ pub fn render_record(entries: &[&Entry], config: &std::path::Path) -> String {
          [ -d \"$__d\" ] || mkdir -m 0700 \"$__d\"\n\
          chmod 0700 \"$__d\"\n",
     );
-    s.push_str(LOCK);
+    s.push_str(&lock());
     s.push_str("umask 077\n__at=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n");
     let version = shell_escape(env!("CARGO_PKG_VERSION"));
     let config = shell_escape(&config_label(config));
@@ -384,7 +392,7 @@ pub fn render_forget_items(id: &str, items: &[(String, String)]) -> String {
     s.push_str(COMMITTED);
     s.push_str(&address(id, None));
     s.push_str("if [ -d \"$__m/items\" ] && [ ! -L \"$__m\" ] && [ ! -L \"$__m/items\" ]; then\n");
-    s.push_str(LOCK);
+    s.push_str(&lock());
     s.push_str("if __committed \"$__m\"; then\n");
     for (key, rollback) in items {
         s.push_str(&format!(
@@ -440,7 +448,7 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     s.push_str(COMMITTED);
     s.push_str(&format!("__e=\"$__d\"/{}\n", shell_escape(id)));
     s.push_str("if [ -d \"$__e\" ]; then\n");
-    s.push_str(LOCK);
+    s.push_str(&lock());
     s.push_str(ENTRY_HASH);
     s.push_str(&format!(
         "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ] \\\n\
@@ -472,7 +480,7 @@ fn forget(id: &str, item: Option<&str>, hash: &str) -> String {
     s.push_str(COMMITTED);
     s.push_str(&address(id, item));
     s.push_str(&format!("if [ -d \"$__e\" ] && {}; then\n", plain(item)));
-    s.push_str(LOCK);
+    s.push_str(&lock());
     s.push_str(ENTRY_HASH);
     s.push_str(&format!(
         "if __has_items \"$__e\"; then printf '%s\\n' {items_kept}\n\
@@ -599,7 +607,7 @@ fn run(id: &str, item: Option<&str>, hash: &str) -> String {
          # check and the copy. A shared-only script must not run while its\n\
          # items are recorded (#51).\n\
          exec 9>\"$__d/.lock\"\n\
-         flock 9\n\
+         flock -w {wait} 9 || {{ printf 'FAILED: registry lock held (waited {wait}s)\\n'; exit 1; }}\n\
          {committed}\
          ! __has_items \"$__e\" || __refuse 'it still holds item records'\n\
          cat \"$__f\" > \"$__t\"\n\
@@ -615,6 +623,7 @@ fn run(id: &str, item: Option<&str>, hash: &str) -> String {
         plain = plain(item),
         hash = shell_escape(hash),
         done = shell_escape(DONE),
+        wait = RUN_LOCK_WAIT,
     ));
     s
 }
@@ -1007,7 +1016,10 @@ mod tests {
         let check = s
             .find("if ! (\necho why >&2\nexit 1\n); then\n  echo 'anvil: demo cannot be recorded; nothing was changed' >&2\n  exit 1\nfi\n")
             .expect("check");
-        assert!(s.find("flock 9").unwrap() < check, "under the lock");
+        assert!(
+            s.find(&format!("flock -w {RUN_LOCK_WAIT} 9")).unwrap() < check,
+            "under the lock"
+        );
         assert!(check < s.find("mkdir -p \"$__e\"").unwrap(), "{s}");
         // The check is handed the item keys the host already records.
         let listed = s
@@ -1220,7 +1232,7 @@ mod tests {
         let e = Entry::new(&decl(), "app");
         let meta_only = Entry::new(&decl().local(), "access");
         let s = render_record(&[&e, &meta_only], Path::new("x/h.toml"));
-        let lock = s.find("flock 9").unwrap();
+        let lock = s.find(&format!("flock -w {RUN_LOCK_WAIT} 9")).unwrap();
         let tmp = s.find("mktemp \"$__e/.rollback.XXXXXX\"").unwrap();
         let mv = s.find("mv -f \"$__t\" \"$__e/rollback.sh\"").unwrap();
         assert!(lock < tmp && tmp < mv);
@@ -1349,7 +1361,7 @@ mod tests {
     #[test]
     fn delete_compares_the_hash_under_the_lock() {
         let s = render_delete("sshd", "abc", "x");
-        let lock = s.find("flock 9").unwrap();
+        let lock = s.find(&format!("flock -w {RUN_LOCK_WAIT} 9")).unwrap();
         let rm = s
             .find(
                 "= 'abc' ] \\\n  && grep -qsxF \"rollback_sha256=$(printf '%s' 'eA==' | base64 -d \

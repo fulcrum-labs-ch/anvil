@@ -3264,7 +3264,12 @@ fn forget_hash(
         Some(key) => registry::render_forget_item(id, key, hash),
         None => registry::render_forget(id, hash),
     };
-    match exec_script(host, &forget, false, timeout) {
+    match exec_script(
+        host,
+        &mutating(&forget, false, lock_wait(timeout)),
+        false,
+        timeout,
+    ) {
         Ok(out)
             if registry::completed(out.success(), &out.stdout)
                 && out.stdout.contains(registry::KEPT) =>
@@ -3681,7 +3686,11 @@ fn forget(
 ) -> std::result::Result<(), String> {
     match exec_script(
         host,
-        &registry::render_delete(id, hash, stored),
+        &mutating(
+            &registry::render_delete(id, hash, stored),
+            false,
+            lock_wait(timeout),
+        ),
         false,
         timeout,
     ) {
@@ -3705,7 +3714,11 @@ fn forget_items(
     }
     match exec_script(
         host,
-        &registry::render_forget_items(id, items),
+        &mutating(
+            &registry::render_forget_items(id, items),
+            false,
+            lock_wait(timeout),
+        ),
         false,
         timeout,
     ) {

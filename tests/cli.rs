@@ -4824,8 +4824,8 @@ fn v_str() -> &'static str {
 
 #[test]
 fn only_steps_that_change_the_host_take_its_run_lock() {
-    // #89: apply and every rollback (stored or rendered) wait for another
-    // run's lock; reads and registry bookkeeping do not.
+    // #89/#90.9: apply, every rollback (stored or rendered), and every
+    // registry delete wait for another run's lock; reads do not.
     let check = |t: &str, want: &[&str]| {
         let l = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("locks"))
             .unwrap_or_default();
@@ -4841,7 +4841,9 @@ fn only_steps_that_change_the_host_take_its_run_lock() {
         for x in l.lines() {
             let (k, s) = x.split_once(' ').unwrap();
             let want = match k {
-                "record" | "apply" | "run" | "rollback" => "bounded",
+                "record" | "apply" | "run" | "rollback" | "forget" | "forget-items" | "delete" => {
+                    "bounded"
+                }
                 _ => "open",
             };
             assert_eq!(s, want, "{t}: {l}");
