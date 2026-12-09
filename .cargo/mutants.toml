@@ -5,6 +5,7 @@
 test_tool = "nextest"
 profile = "mutants"   # Cargo.toml: test profile without debug info
 
-# The SSH/local transport and the binary entrypoint are deliberately not
-# unit-tested (AGENTS.md: "keep them thin"); mutants there are noise.
-exclude_globs = ["src/main.rs", "src/ssh.rs", "src/local.rs"]
+# The binary entrypoint is a thin exit-code mapping; mutants there are
+# noise. ssh/local stay covered (#90.20): build_ssh_argv, remote_command,
+# spawn_writer and run_child carry logic now pinned by tests.
+exclude_globs = ["src/main.rs"]

@@ -86,7 +86,8 @@ The test suite includes a `bash -n` gate that parses every generated script —
 quoting/heredoc mistakes fail there.
 
 Mutation testing: `cargo mutants` (config in `.cargo/mutants.toml`; excludes
-the deliberately-thin ssh/local/main layers). CI runs `cargo mutants --in-diff`
+only the deliberately-thin main layer; ssh/local are covered). CI runs
+`cargo mutants --in-diff`
 against the PR diff — new logic whose tests can't fail gets flagged there.
 
 Real host: `scripts/acceptance.sh <user@host>` hardens an existing
