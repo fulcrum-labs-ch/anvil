@@ -967,11 +967,16 @@ fn check_and_apply_succeed_against_a_converged_host() {
             "check" => assert_eq!(module["status"], "aligned"),
             _ => assert_eq!(module["status"], "ok", "aligned apply is ok"),
         }
-        // Exactly one ssh call: the probe. Apply must skip its second phase.
+        // Check probes once; apply probes, re-probes before recording
+        // (#90.12), and must skip its converge phase.
         let calls =
             std::fs::read_to_string(tmpdir().join(format!("shim-converged-{cmd}")).join("calls"))
                 .unwrap();
-        assert_eq!(calls.len(), 1, "{cmd}: exactly one probe, no converge");
+        assert_eq!(
+            calls.len(),
+            if cmd == "apply" { 2 } else { 1 },
+            "{cmd}: probe(s) only, no converge"
+        );
     }
 }
 
@@ -1635,7 +1640,7 @@ fn apply_fans_out_over_every_host_in_config_order() {
         assert_eq!(h["modules"][0]["status"], "ok", "{h}");
     }
     let calls = std::fs::read_to_string(tmpdir().join("shim-fleet").join("calls")).unwrap();
-    assert_eq!(calls.len(), 2, "one probe per host");
+    assert_eq!(calls.len(), 4, "probe + re-probe per host");
 }
 
 fn fleet_cfg() -> PathBuf {
@@ -1695,7 +1700,7 @@ fn host_filter_selects_one_host() {
         "only the selected host runs"
     );
     let calls = std::fs::read_to_string(tmpdir().join("shim-hf-host").join("calls")).unwrap();
-    assert_eq!(calls.len(), 1, "one probe for the selected host");
+    assert_eq!(calls.len(), 2, "probe + re-probe for the selected host");
 }
 
 #[test]
@@ -1716,7 +1721,7 @@ fn host_filter_excludes_a_host() {
     );
     assert_eq!(host_addresses(&out), ["beta"], "excluded host is skipped");
     let calls = std::fs::read_to_string(tmpdir().join("shim-hf-excl").join("calls")).unwrap();
-    assert_eq!(calls.len(), 1, "one probe for the non-excluded host");
+    assert_eq!(calls.len(), 2, "probe + re-probe for the non-excluded host");
 }
 
 #[test]
@@ -3079,9 +3084,13 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
     assert_eq!(code, Some(0));
     assert_eq!(log, "list\nrecord\napply\n");
 
-    // Aligned: recorded in one step after the probes, nothing converged.
+    // Aligned: recorded in one step after the probes (plus the flush
+    // re-probe, #90.12), nothing converged.
     let (code, v, log) = run("rec-aligned", "echo 'OK: x'", REC_OK, &[]);
-    assert_eq!((code, log.as_str()), (Some(0), "list\nprobe\nrecord\n"));
+    assert_eq!(
+        (code, log.as_str()),
+        (Some(0), "list\nprobe\nprobe\nrecord\n")
+    );
     assert_eq!(v[0]["modules"].as_array().unwrap().len(), 1, "{v}");
 
     // The record cannot be written: the module is not converged.
@@ -3154,7 +3163,10 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
 
     // Aligned modules whose record fails: a failed `record` step, exit 1.
     let (code, v, log) = run("rec-aligned-fail", "echo 'OK: x'", "exit 1", &[]);
-    assert_eq!((code, log.as_str()), (Some(1), "list\nprobe\nrecord\n"));
+    assert_eq!(
+        (code, log.as_str()),
+        (Some(1), "list\nprobe\nprobe\nrecord\n")
+    );
     assert_eq!(v[0]["modules"][0]["status"], "ok");
     assert_eq!(v[0]["modules"][1]["module"], "record");
     assert_eq!(v[0]["modules"][1]["status"], "failed");
@@ -3190,12 +3202,15 @@ fn apply_records_aligned_modules_with_the_next_change_and_stops_after_a_failed_r
     let (code, log) = run("rec-two", REC_OK);
     assert_eq!(code, Some(0));
     assert_eq!(
-        log, "list\nprobe\nprobe\nrecord\napply\n",
-        "one record step for both"
+        log, "list\nprobe\nprobe\nprobe\nrecord\napply\n",
+        "one record step for both (third probe is the flush re-probe)"
     );
     let (code, log) = run("rec-two-fail", "exit 1");
     assert_eq!(code, Some(1));
-    assert_eq!(log, "list\nprobe\nprobe\nrecord\n", "no retry, no converge");
+    assert_eq!(
+        log, "list\nprobe\nprobe\nprobe\nrecord\n",
+        "no retry, no converge"
+    );
 }
 
 #[test]
