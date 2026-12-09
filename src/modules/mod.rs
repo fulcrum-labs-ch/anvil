@@ -189,8 +189,11 @@ const DOCKER_SIGNING_KEY_FPR: &str = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88";
 /// key. On mismatch the key file is removed and the command fails.
 /// `what` is a static caller-supplied label.
 pub fn apt_key_fingerprint_check(key_path: &str, fingerprint: &str, what: &str) -> String {
+    // Exactly one primary key may be present: apt's `signed-by=` trusts
+    // every key in the file, so an appended second key would ride along
+    // unchecked. Subkey `fpr` records are expected and ignored.
     format!(
-        "if [ \"$(gpg --show-keys --with-fingerprint --with-colons {path} 2>/dev/null | awk -F: '$1 == \"fpr\" {{ print $10; exit }}')\" != {fpr} ]; then\n\
+        "if [ \"$(gpg --show-keys --with-fingerprint --with-colons {path} 2>/dev/null | awk -F: '$1 == \"pub\" {{ p++ }} $1 == \"fpr\" && p == 1 && !f {{ f = $10 }} END {{ print (p == 1 ? f : \"\") }}')\" != {fpr} ]; then\n\
          \x20 rm -f {path}\n\
          \x20 printf 'FAILED: {what} signing key fingerprint mismatch; refusing to trust it\\n'\n\
          \x20 exit 1\n\

@@ -849,12 +849,15 @@ impl Declaration {
              __reverts=()\n\
              __creates=()\n\
              __rundir=$(mktemp -d /var/lib/anvil/revert.XXXXXX 2>/dev/null || mktemp -d)\n\
-             trap '[ -n \"${{__tmp:-}}\" ] && rm -f \"$__tmp\"; rm -rf \"$__rundir\"; [ \"$__manifest\" = /dev/null ] || [ -s \"$__manifest\" ] || rm -f \"$__manifest\"' EXIT\n\
+             trap '[ -n \"${{__tmp:-}}\" ] && rm -f \"$__tmp\" 2>/dev/null || true; rm -rf \"$__rundir\"; [ \"$__manifest\" = /dev/null ] || [ -s \"$__manifest\" ] || rm -f \"$__manifest\"' EXIT\n\
              {created_fns}",
             manifest_dir = shell_escape(MANIFEST_DIR),
             module = self.module_id,
             created_fns = created_list_fns(),
         ));
+        // The EXIT trap's `$__tmp` cleanup is `|| true`: module commands
+        // may reuse `$__tmp` (runner downloads use it for a directory), and
+        // a failed `rm -f` there must not skip the rundir cleanup.
         // Refuse symlinked / non-regular static paths before any command
         // mutates the host (#90.2): a refusal after installs or useradd
         // would leave the host changed by a failed apply.
@@ -1651,6 +1654,20 @@ mod tests {
             !s.contains("| base64 -d > \"$__path\"")
                 && !s.contains("printf '%s\\n' \"$__desired\" > \"$__path\""),
             "no direct truncation of the live path:\n{s}"
+        );
+        // The trap's temp cleanup is non-fatal (`|| true`) and precedes the
+        // rundir cleanup, so a module reusing `$__tmp` for a directory
+        // cannot stop the rundir removal under `set -e`.
+        let trap = s.find("trap '").expect("exit trap");
+        let tmp_rm = s[trap..]
+            .find("rm -f \"$__tmp\" 2>/dev/null || true")
+            .expect("non-fatal tmp cleanup");
+        let rundir_rm = s[trap..]
+            .find("rm -rf \"$__rundir\"")
+            .expect("rundir cleanup");
+        assert!(
+            tmp_rm < rundir_rm,
+            "tmp cleanup before rundir cleanup:\n{s}"
         );
     }
 

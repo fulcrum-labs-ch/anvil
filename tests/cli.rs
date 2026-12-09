@@ -1247,6 +1247,25 @@ fn diff_classifies_absent_files_as_create() {
 }
 
 #[test]
+fn diff_missing_read_result_is_a_failed_read() {
+    // The shim exits 0 but prints no record for the requested paths (no
+    // FAKE_DIFF_ABSENT): that is a failed read, not absent files (#90.5).
+    let cfg = one_host_cfg(&tmpdir(), "diff-missing.toml");
+    for args in [&["diff", "--output", "json"][..], &["diff"][..]] {
+        let out = Command::new(bin())
+            .env("PATH", fake_ssh("diff-missing", "exit 0"))
+            .args(args)
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("no read result"), "{args:?}: {stdout}");
+    }
+}
+
+#[test]
 fn diff_counts_unreadable_hosts_as_failures() {
     let cfg = one_host_cfg(&tmpdir(), "diff-fail.toml");
     let out = Command::new(bin())

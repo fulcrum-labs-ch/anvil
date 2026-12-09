@@ -8,7 +8,7 @@ mkdir -p '/var/lib/anvil/runs' 2>/dev/null || true
 __reverts=()
 __creates=()
 __rundir=$(mktemp -d /var/lib/anvil/revert.XXXXXX 2>/dev/null || mktemp -d)
-trap '[ -n "${__tmp:-}" ] && rm -f "$__tmp"; rm -rf "$__rundir"; [ "$__manifest" = /dev/null ] || [ -s "$__manifest" ] || rm -f "$__manifest"' EXIT
+trap '[ -n "${__tmp:-}" ] && rm -f "$__tmp" 2>/dev/null || true; rm -rf "$__rundir"; [ "$__manifest" = /dev/null ] || [ -s "$__manifest" ] || rm -f "$__manifest"' EXIT
 __created_list=${ANVIL_STATE_DIR:-'/var/lib/anvil'}/created
 __anvil_created() { grep -qsxF -- "$1" "$__created_list"; }
 __anvil_remember() { __anvil_created "$1" || { mkdir -p "$(dirname "$__created_list")" && printf '%s\n' "$1" >> "$__created_list"; } || true; }
