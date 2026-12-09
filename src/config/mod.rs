@@ -91,6 +91,8 @@ pub struct Config {
     #[serde(default)]
     pub headscale: Option<HeadscaleSection>,
     #[serde(default)]
+    pub openbao: Option<OpenbaoSection>,
+    #[serde(default)]
     pub tailscale: Option<TailscaleSection>,
     #[serde(default)]
     pub greptimedb: Option<GreptimedbSection>,
@@ -160,6 +162,7 @@ pub const MODULE_IDS: &[&str] = &[
     "forgejo_runner",
     "restic",
     "coding_agents",
+    "openbao",
 ];
 
 /// Top-level keys a plugin may never bind as its section: every
@@ -248,6 +251,7 @@ impl Config {
         push!(self.hetzner, "hetzner");
         push!(self.netcup, "netcup");
         push!(self.headscale, "headscale");
+        push!(self.openbao, "openbao");
         push!(self.tailscale, "tailscale");
         push!(self.greptimedb, "greptimedb");
         push!(self.itsaplan, "itsaplan");
@@ -256,7 +260,9 @@ impl Config {
         if let Some(c) = &self.caddy {
             // Tailnet ports and Tailscale certificates need tailscaled up first.
             let mut order_override = c.order_override.clone();
-            if c.listen == "tailnet" || c.sites.iter().any(|s| s.tls == "tailscale") {
+            if c.sites.iter().any(|s| {
+                s.tls == "tailscale" || crate::modules::caddy::site_listen(c, s) == "tailnet"
+            }) {
                 order_override.after.push("tailscale".into());
             }
             out.push(EnabledSection {
@@ -455,7 +461,11 @@ impl Config {
     /// their public ports shut.
     fn provider_firewall_warnings(&self, provider: &str, rules: &[CloudEdgeRule]) -> Vec<String> {
         let mut w = Vec::new();
-        if let Some(c) = self.caddy.as_ref().filter(|c| c.listen == "public") {
+        if let Some(c) = self
+            .caddy
+            .as_ref()
+            .filter(|c| crate::modules::caddy::opens_public_ports(c))
+        {
             for (port, effect) in [
                 (
                     c.http_port,
@@ -1067,6 +1077,9 @@ impl Config {
                 ));
             }
         }
+        if let Some(o) = &self.openbao {
+            crate::modules::openbao::validate(o)?;
+        }
         if let Some(g) = &self.greptimedb {
             validate_greptimedb_data_dir(&g.data_dir)?;
             validate_greptimedb_version(&g.version)?;
@@ -1209,7 +1222,7 @@ impl Config {
                 c,
                 self.tls.is_some(),
                 self.tailscale.is_some(),
-                self.firewall.is_some(),
+                self.firewall.as_ref(),
             )?;
         }
         // `plugin::<name>` ids are resolved against discovered plugins later;
@@ -1883,18 +1896,65 @@ fn validate_caddy(
     c: &CaddySection,
     tls_enabled: bool,
     tailscale: bool,
-    firewall: bool,
+    firewall: Option<&FirewallSection>,
 ) -> Result<()> {
     validate_enum("caddy.ca", &c.ca, &["public", "staging", "internal"])?;
     validate_enum("caddy.listen", &c.listen, &["public", "tailnet"])?;
-    let tailnet = c.listen == "tailnet";
+    for s in &c.sites {
+        if let Some(l) = &s.listen {
+            validate_enum("caddy.site.listen", l, &["public", "tailnet"])?;
+        }
+    }
+    let on_tailnet = |s: &CaddySite| crate::modules::caddy::site_listen(c, s) == "tailnet";
     // Without ufw a "tailnet" Caddy would still answer on every interface.
-    if tailnet && !(tailscale && firewall) {
+    if (c.listen == "tailnet" || c.sites.iter().any(on_tailnet))
+        && !(tailscale && firewall.is_some())
+    {
         return Err(AnvilError::Validation(
-            "caddy.listen = \"tailnet\" needs [tailscale] (the tailscale0 interface) and \
-             [firewall] (ufw keeps the ports off the public interfaces)"
+            "caddy.listen = \"tailnet\" (or a tailnet [[caddy.site]]) needs [tailscale] \
+             (the tailscale0 interface) and [firewall] (ufw keeps the ports off the public \
+             interfaces)"
                 .into(),
         ));
+    }
+    if c.sites.iter().any(on_tailnet) && firewall.is_some_and(|f| f.default_incoming == "allow") {
+        return Err(AnvilError::Validation(
+            "a tailnet [caddy] site needs firewall.default_incoming = \"deny\" (or \"reject\"); \
+             with \"allow\" ufw keeps nothing off the public interfaces"
+                .into(),
+        ));
+    }
+    // Caddy opens its own ports after the fence loads; a [firewall] rule on
+    // them (any source) would open them before, and caddy cannot hold it back.
+    if crate::modules::caddy::opens_public_ports(c) && c.sites.iter().any(on_tailnet) {
+        let covers = |spec: &str, port: u16| match spec.split_once(':') {
+            Some((a, b)) => {
+                a.parse::<u16>().is_ok_and(|a| a <= port)
+                    && b.parse::<u16>().is_ok_and(|b| port <= b)
+            }
+            None => spec.parse::<u16>() == Ok(port),
+        };
+        let covers = |spec: &str, port: u16| spec.split(',').any(|p| covers(p.trim(), port));
+        for r in firewall.map_or(&[][..], |f| &f.allow[..]) {
+            // ufw resolves names ("https") on the host: unknowable here.
+            let numeric = |p: &str| p.split(':').all(|n| n.trim().parse::<u16>().is_ok());
+            if !r.port.split(',').all(numeric) {
+                return Err(AnvilError::Validation(format!(
+                    "firewall.allow port {:?}: use port numbers while a tailnet [[caddy.site]] \
+                     shares caddy's public ports (ufw resolves service names on the host, so a \
+                     name could open a caddy port before caddy loads the tailnet fence)",
+                    r.port
+                )));
+            }
+            if covers(&r.port, c.http_port) || covers(&r.port, c.https_port) {
+                return Err(AnvilError::Validation(format!(
+                    "firewall.allow port {:?} opens a [caddy] port while a tailnet \
+                     [[caddy.site]] shares it: the port would be open before caddy loads the \
+                     tailnet fence. Leave caddy's ports to [caddy], which opens them itself",
+                    r.port
+                )));
+            }
+        }
     }
     validate_port("caddy.http_port", c.http_port)?;
     validate_port("caddy.https_port", c.https_port)?;
@@ -1959,11 +2019,12 @@ fn validate_caddy(
         }
         validate_enum("caddy.site.tls", &s.tls, &["acme", "tailscale", "dns"])?;
         crate::modules::caddy::validate_dns(s, &mut dns_tokens)?;
-        if s.tls == "acme" && tailnet {
+        crate::modules::caddy::validate_client_auth(s)?;
+        if s.tls == "acme" && on_tailnet(s) {
             return Err(AnvilError::Validation(format!(
-                "caddy.site {:?}: tls = \"acme\" cannot work with caddy.listen = \"tailnet\" \
-                 (the CA's HTTP/TLS challenge cannot reach a tailnet-only port); use \
-                 tls = \"tailscale\" for a *.ts.net name",
+                "caddy.site {:?}: tls = \"acme\" cannot work on a tailnet site (the CA's \
+                 HTTP/TLS challenge cannot reach it); use tls = \"tailscale\" for a *.ts.net \
+                 name, or tls = \"dns\"",
                 s.domain
             )));
         }
@@ -4240,9 +4301,23 @@ mod tests {
                 "needs [tailscale]",
             );
         }
+        // An allow-all ufw keeps nothing off the public interfaces.
+        rejects(
+            &format!(
+                "[tailscale]\n[firewall]\ndefault_incoming = \"allow\"\n[caddy]\nlisten = \"tailnet\"\n{ts_site}"
+            ),
+            "default_incoming",
+        );
+        // So does a mixed host, before caddy loads its fence.
+        rejects(
+            &format!(
+                "[tailscale]\n[firewall]\ndefault_incoming = \"allow\"\n[caddy]\n{ts_site}listen = \"tailnet\"\n{acme_site}"
+            ),
+            "default_incoming",
+        );
         rejects(
             &format!("{ts}[caddy]\nlisten = \"tailnet\"\n{ts_site}{acme_site}"),
-            "cannot work with caddy.listen",
+            "cannot work on a tailnet site",
         );
         rejects(
             &format!(
@@ -4373,6 +4448,158 @@ mod tests {
         assert_eq!(
             after(&format!("listen = \"tailnet\"\n{}", site("acme"))),
             ["tailscale"]
+        );
+    }
+
+    #[test]
+    fn caddy_site_listen_is_validated() {
+        let rejects = |body: &str, needle: &str| {
+            let err = validate_body(body).expect_err(body).to_string();
+            assert!(err.contains(needle), "{body}: {err}");
+        };
+        let ts = "[tailscale]\n[firewall]\n";
+        let public = "[[caddy.site]]\ndomain = \"id.example.com\"\nupstream = \"127.0.0.1:3333\"\n";
+        let tailnet =
+            "[[caddy.site]]\ndomain = \"iam.example.com\"\nupstream = \"127.0.0.1:5555\"\n\
+                       tls = \"dns\"\ndns_provider = \"infomaniak\"\ndns_token = \"t\"\n\
+                       listen = \"tailnet\"\n";
+        validate_body(&format!("{ts}[caddy]\n{public}{tailnet}")).unwrap();
+        rejects(
+            &format!("{ts}[caddy]\n{public}listen = \"lan\"\n"),
+            "caddy.site.listen",
+        );
+        // A tailnet site needs tailscale0 and ufw, like a tailnet [caddy].
+        for missing in ["[tailscale]\n", "[firewall]\n"] {
+            rejects(
+                &format!("{missing}[caddy]\n{public}{tailnet}"),
+                "needs [tailscale]",
+            );
+        }
+        // ACME cannot reach a tailnet site, whatever [caddy] listen says;
+        // a public site under a tailnet default can use it.
+        rejects(
+            &format!("{ts}[caddy]\n{public}listen = \"tailnet\"\n"),
+            "cannot work on a tailnet site",
+        );
+        validate_body(&format!(
+            "{ts}[caddy]\nlisten = \"tailnet\"\n{public}listen = \"public\"\n"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn openbao_is_checked_by_validate() {
+        validate_body("[openbao]\napi_addr = \"https://bao.example.com\"\n").unwrap();
+        let err = validate_body("[openbao]\napi_addr = \"http://bao.example.com\"\n")
+            .expect_err("plain http")
+            .to_string();
+        assert!(err.contains("openbao.api_addr"), "{err}");
+    }
+
+    #[test]
+    fn caddy_client_auth_is_checked_by_validate() {
+        let site = "[[caddy.site]]\ndomain = \"id.example.com\"\nupstream = \"127.0.0.1:3333\"\n";
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIBAgME\n-----END CERTIFICATE-----\n";
+        validate_body(&format!(
+            "[caddy]\n{site}[caddy.site.client_auth]\nca = {pem:?}\nopen_paths = [\"/health\"]\n"
+        ))
+        .unwrap();
+        let err = validate_body(&format!(
+            "[caddy]\n{site}[caddy.site.client_auth]\nca = {pem:?}\nopen_paths = [\"/*\"]\n"
+        ))
+        .expect_err("open everything")
+        .to_string();
+        assert!(err.contains("client_auth.open_paths"), "{err}");
+    }
+
+    #[test]
+    fn a_public_firewall_port_beside_a_fenced_tailnet_site_is_refused() {
+        let caddy = "[caddy]\n[[caddy.site]]\ndomain = \"a.example.com\"\nupstream = \"127.0.0.1:1\"\n\
+                     [[caddy.site]]\ndomain = \"b.example.com\"\nupstream = \"127.0.0.1:2\"\n\
+                     tls = \"dns\"\ndns_provider = \"infomaniak\"\ndns_token = \"t\"\nlisten = \"tailnet\"\n";
+        let body = |allow: &str| format!("[tailscale]\n[firewall]\n{allow}{caddy}");
+        validate_body(&body("")).unwrap();
+        for port in [
+            "443", "80", "400:500", "1:80", "443:443", "80,443", "22,443", "https", "22,ssh",
+        ] {
+            let e = validate_body(&body(&format!("[[firewall.allow]]\nport = \"{port}\"\n")))
+                .expect_err(port)
+                .to_string();
+            assert!(
+                e.contains("firewall.allow") && e.contains("tailnet fence"),
+                "{e}"
+            );
+        }
+        // Caddy opens its ports itself: any [firewall] rule on them only opens
+        // them early, whatever its source.
+        for from in ["203.0.113.7", "0.0.0.0/0"] {
+            assert!(
+                validate_body(&body(&format!(
+                    "[[firewall.allow]]\nport = \"443\"\nfrom = \"{from}\"\n"
+                )))
+                .is_err(),
+                "{from}"
+            );
+        }
+        for ok in [
+            "[[firewall.allow]]\nport = \"22\"\n",
+            "[[firewall.allow]]\nport = \"1:79\"\n",
+            "[[firewall.allow]]\nport = \"81:442\"\n",
+            "[[firewall.allow]]\nport = \"444:2000\"\n",
+            "[[firewall.allow]]\nport = \"22,8080\"\n",
+        ] {
+            validate_body(&body(ok)).unwrap();
+        }
+        // All public: nothing to fence, the user's 443 is fine.
+        validate_body(
+            "[firewall]\n[[firewall.allow]]\nport = \"443\"\n[caddy]\n[[caddy.site]]\n\
+             domain = \"a.example.com\"\nupstream = \"127.0.0.1:1\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_tailnet_site_orders_caddy_after_tailscale() {
+        let after = host_plus(
+            "[tailscale]\n[firewall]\n[caddy]\n[[caddy.site]]\ndomain = \"a.example.com\"\n\
+             upstream = \"127.0.0.1:1\"\ntls = \"dns\"\ndns_provider = \"infomaniak\"\n\
+             dns_token = \"t\"\nlisten = \"tailnet\"\n",
+        )
+        .enabled_sections()
+        .into_iter()
+        .find(|e| e.id == "caddy")
+        .expect("caddy")
+        .order_override
+        .after;
+        assert_eq!(after, ["tailscale"]);
+    }
+
+    #[test]
+    fn provider_rules_are_checked_when_any_caddy_site_is_public() {
+        let warns = |caddy: &str| {
+            host_plus(&format!("[caddy]\n{caddy}[netcup]\nserver = \"7\"\n"))
+                .warnings()
+                .join("\n")
+        };
+        let site = |domain: &str, listen: &str| {
+            format!(
+                "[[caddy.site]]\ndomain = \"{domain}\"\nupstream = \"127.0.0.1:1\"\n\
+                 tls = \"tailscale\"\nlisten = \"{listen}\"\n"
+            )
+        };
+        // One public site among tailnet ones needs the provider's 80/443.
+        let mixed = format!(
+            "listen = \"tailnet\"\n{}{}",
+            site("n.t.ts.net", "tailnet"),
+            site("m.t.ts.net", "public")
+        );
+        assert!(warns(&mixed).contains("[caddy]"), "{}", warns(&mixed));
+        // Every site on the tailnet, under a public default: nothing to open.
+        let all_tailnet = site("n.t.ts.net", "tailnet");
+        assert!(
+            !warns(&all_tailnet).contains("[caddy]"),
+            "{}",
+            warns(&all_tailnet)
         );
     }
 

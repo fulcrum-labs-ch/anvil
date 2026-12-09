@@ -1,0 +1,131 @@
+# examples/ferriskey.toml — FerrisKey (OIDC/OAuth2 + SAML identity provider),
+# reachable only on your tailnet.
+# Start: existing admin with key SSH + NOPASSWD sudo; DNS for both names at
+#        Infomaniak, as A records pointing at this host's tailnet (100.x) IP.
+# Edit: host, domains, email; export the secrets below.
+# Verify: from a tailnet device, https://iam.example.com (console, log in as
+#         admin), then https://id.example.com/realms/master/.well-known/openid-configuration
+#
+#   export FK_DB_PASSWORD="$(openssl rand -hex 24)"
+#   export FK_ADMIN_PASSWORD='a-long-admin-password'      # first boot only
+#   export FK_SECRETS_KEY="k1:$(openssl rand -base64 32)" # back it up off the host:
+#                                                         # losing it loses the signing keys
+#   export INFOMANIAK_API_TOKEN='...'                     # DNS-01 certificates
+#   export TAILSCALE_AUTH_KEY='tskey-...'                 # first join only
+#   anvil validate -c examples/ferriskey.toml
+#   anvil diff     -c examples/ferriskey.toml             # .env is never printed
+#
+# Nothing here is public: Caddy listens on tailscale0 only (443), and the
+# certificates come from DNS-01, so no inbound port 80/443 is needed.
+# id.example.com is the API, OIDC issuer and SAML IdP; iam.example.com is the
+# admin console. Containers publish on 127.0.0.1 only.
+#
+# AWS IAM Identity Center federates over SAML through the user's browser: AWS
+# never connects to FerrisKey, so a tailnet-only IdP works. Upload the realm's
+# SAML metadata (id.example.com/realms/<realm>/protocol/saml/descriptor) to
+# Identity Center once, and again whenever the realm's signing key rotates.
+# Keep break-glass AWS access that does not depend on this host.
+# Design and next steps (public mTLS gate, OpenBao PKI): docs/design/ferriskey-idp.md (#86).
+
+[host]
+address = "203.0.113.40"
+user = "admin"
+
+[sshd]
+allow_users = ["admin"]
+
+[firewall]
+default_incoming = "deny"
+
+[tailscale]
+auth_key = "${TAILSCALE_AUTH_KEY:-}"
+
+# Keep Docker's own rules so containers reach the internet (see containers.toml).
+[docker]
+iptables_off = false
+
+[containers.compose.ferriskey]
+content = '''
+services:
+  db:
+    image: postgres:18.2
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ferriskey
+      POSTGRES_USER: ferriskey
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      PGUSER: ferriskey
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d ferriskey"]
+      interval: 10s
+      retries: 5
+      start_period: 30s
+
+  migrations:
+    image: ghcr.io/ferriskey/ferriskey-api:0.12.1
+    entrypoint: ["sqlx"]
+    command: ["migrate", "run", "--source", "/usr/local/src/ferriskey/migrations"]
+    environment:
+      DATABASE_URL: postgresql://ferriskey:${DB_PASSWORD}@db/ferriskey
+    restart: "no"
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    image: ghcr.io/ferriskey/ferriskey-api:0.12.1
+    restart: unless-stopped
+    environment:
+      DATABASE_HOST: db
+      DATABASE_NAME: ferriskey
+      DATABASE_USER: ferriskey
+      DATABASE_PASSWORD: ${DB_PASSWORD}
+      SERVER_PUBLIC_URL: https://id.example.com
+      ALLOWED_ORIGINS: https://iam.example.com
+      WEBAPP_URL: https://iam.example.com
+      SERVER_TRUST_FORWARDED_FOR: "true"   # Caddy is the only way in
+      ADMIN_USERNAME: admin
+      ADMIN_EMAIL: ops@example.com
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SECRETS_ENCRYPTION_KEYS: ${SECRETS_KEY}
+    ports:
+      - "127.0.0.1:3333:3333"
+    depends_on:
+      migrations: { condition: service_completed_successfully }
+
+  webapp:
+    image: ghcr.io/ferriskey/ferriskey-webapp:0.12.1
+    restart: unless-stopped
+    environment:
+      API_URL: https://id.example.com
+    ports:
+      - "127.0.0.1:5555:80"
+
+volumes:
+  pgdata:
+'''
+env = { DB_PASSWORD = "${FK_DB_PASSWORD}", ADMIN_PASSWORD = "${FK_ADMIN_PASSWORD}", SECRETS_KEY = "${FK_SECRETS_KEY}" }
+
+[caddy]
+email = "ops@example.com"
+listen = "tailnet"             # 443 on tailscale0 only; no public ports
+
+# API, OIDC issuer and SAML IdP.
+[[caddy.site]]
+domain = "id.example.com"
+upstream = "127.0.0.1:3333"
+tls = "dns"
+dns_provider = "infomaniak"
+dns_token = "${INFOMANIAK_API_TOKEN}"
+
+# Admin console.
+[[caddy.site]]
+domain = "iam.example.com"
+upstream = "127.0.0.1:5555"
+tls = "dns"
+dns_provider = "infomaniak"
+dns_token = "${INFOMANIAK_API_TOKEN}"
+
+[updates]
+security_only = true

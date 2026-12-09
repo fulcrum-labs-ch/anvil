@@ -1079,6 +1079,39 @@ pub struct TailscaleSection {
     pub order_override: OrderOverride,
 }
 
+// --- [openbao] (#86) ---------------------------------------------------------
+
+/// OpenBao, one node with Raft storage, on loopback only: reach it through a
+/// `[[caddy.site]]` (`upstream = "127.0.0.1:8200"`). Init, unseal and PKI
+/// setup stay manual.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenbaoSection {
+    #[serde(default = "OpenbaoSection::d_version")]
+    pub version: String,
+    /// `.deb` checksums; built in for the default version, required otherwise.
+    #[serde(default)]
+    pub sha256_amd64: Option<String>,
+    #[serde(default)]
+    pub sha256_arm64: Option<String>,
+    /// The address clients use: the Caddy site in front, `https://<host>[:port]`.
+    pub api_addr: String,
+    /// OpenBao's web UI.
+    #[serde(default = "OpenbaoSection::d_ui")]
+    pub ui: bool,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
+impl OpenbaoSection {
+    fn d_version() -> String {
+        crate::modules::openbao::DEFAULT_VERSION.into()
+    }
+    fn d_ui() -> bool {
+        true
+    }
+}
+
 // --- [greptimedb] (R45) -----------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1266,6 +1299,26 @@ pub struct CaddySite {
     /// `tls = "dns"`: provider API token; pass it as `${ENV}`.
     #[serde(default)]
     pub dns_token: Option<String>,
+    /// `public` or `tailnet`; unset = `[caddy] listen`.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Client certificates (mTLS) for this site.
+    #[serde(default)]
+    pub client_auth: Option<CaddyClientAuth>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaddyClientAuth {
+    /// PEM certificate(s) of the CA that signs client certificates.
+    pub ca: String,
+    /// Paths reachable without a certificate (Caddy path patterns).
+    #[serde(default)]
+    pub open_paths: Vec<String>,
+    /// `sha256:<hex>` of the only certificates accepted. Omitted = any the
+    /// CA signed; `[]` = none (revoking the last device fails closed).
+    #[serde(default)]
+    pub allowed_fingerprints: Option<Vec<String>>,
 }
 
 impl CaddySite {

@@ -9,9 +9,9 @@ use fulcrum_anvil::diff::read_files_script;
 use fulcrum_anvil::engine::MARK_CHANGED;
 use fulcrum_anvil::modules::{lynis, Plan};
 use fulcrum_anvil::registry::{
-    render_delete, render_forget, render_forget_item, render_forget_items, render_hashes,
-    render_list, render_record, render_run, render_run_item, render_show, render_show_item,
-    wrap_rollback, Entry,
+    record_then_apply, render_delete, render_forget, render_forget_item, render_forget_items,
+    render_hashes, render_list, render_record, render_run, render_run_item, render_show,
+    render_show_item, run_locked, wrap_rollback, Entry, RUN_LOCK_WAIT,
 };
 
 /// A config with EVERY implemented section enabled, built from the binary's
@@ -114,6 +114,26 @@ fn every_generated_script_parses_under_bash_n() {
         for (kind, script) in [
             ("probe", decl.render_probe()),
             ("apply", decl.render_apply()),
+            // As sent (#89): under the host run lock.
+            (
+                "locked apply",
+                run_locked(&decl.render_apply(), RUN_LOCK_WAIT),
+            ),
+            (
+                "record then apply",
+                run_locked(
+                    &record_then_apply(
+                        &[&Entry::new(&decl, "test")],
+                        std::path::Path::new("wide.toml"),
+                        &decl.render_apply(),
+                    ),
+                    RUN_LOCK_WAIT,
+                ),
+            ),
+            (
+                "locked rollback",
+                run_locked(&wrap_rollback(&decl.render_rollback()), RUN_LOCK_WAIT),
+            ),
         ] {
             if let Err(err) = bash_parse_ok(&script) {
                 panic!(

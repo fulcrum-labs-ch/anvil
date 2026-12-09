@@ -40,6 +40,9 @@ add `--dry-run` to `apply`.
   `APP_DB_PASSWORD`; publishes the web container on loopback.
 - **[A Forgejo git forge](forgejo.toml)** — DNS and four exported secrets;
   nginx, HTTPS and git SSH. [Guide](../docs/modules/forgejo.md)
+- **[A FerrisKey identity provider](ferriskey.toml)** — tailnet-only OIDC and
+  SAML IdP (e.g. for AWS IAM Identity Center); Infomaniak DNS and five
+  exported secrets.
 
 ## Operate and scale
 

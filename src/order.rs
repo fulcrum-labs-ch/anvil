@@ -48,6 +48,7 @@ pub fn default_order(id: &str) -> i64 {
         // After forgejo (58): a runner on the same host connects to it.
         "forgejo_runner" => 59,
         "headscale" => 60,
+        "openbao" => 60,
         "tailscale" => 61,
         "greptimedb" => 62,
         "itsaplan" => 62,
@@ -193,7 +194,8 @@ pub fn resolve_order(
 /// (CR1: undo the last change first, so `containers` goes before `docker`),
 /// except that `sshd` and `ssh_crypto` roll back before `firewall`, whose
 /// rollback then allows the port the restored sshd listens on. Safe because
-/// anvil never deletes ufw rules: the current connection's port stays allowed.
+/// no rollback deletes the SSH port's ufw rule (caddy's deletes only its own
+/// web-port rules): the current connection's port stays allowed.
 pub fn rollback_order<T>(apply_order: &[T], id: impl Fn(&T) -> &str) -> Vec<&T> {
     let (ssh, mut out): (Vec<&T>, Vec<&T>) = apply_order
         .iter()
@@ -420,6 +422,7 @@ mod tests {
             "github_runner",
             "forgejo_runner",
             "headscale",
+            "openbao",
             "tailscale",
             "greptimedb",
             "itsaplan",
@@ -464,6 +467,7 @@ mod tests {
             "itsaplan",
             "greptimedb",
             "tailscale",
+            "openbao",
             "headscale",
             "forgejo_runner",
             "github_runner",

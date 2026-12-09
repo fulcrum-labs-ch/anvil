@@ -30,6 +30,7 @@ pub mod kernel;
 pub mod kernel_modules;
 pub mod lynis;
 pub mod netcup;
+pub mod openbao;
 pub mod packages;
 pub mod pam;
 pub mod podman;
@@ -535,7 +536,7 @@ pub fn class_of(id: &str) -> Option<Class> {
         }
         "docker" | "podman" | "apps_resources" | "ci_resources" => Class::Engine,
         "containers" | "itsaplan" | "forgejo" | "greptimedb" | "caddy" | "vector" | "beszel"
-        | "restic" | "github_runner" | "forgejo_runner" | "coding_agents" => Class::App,
+        | "restic" | "github_runner" | "forgejo_runner" | "coding_agents" | "openbao" => Class::App,
         "packages" | "lynis" | "hetzner" => Class::NoRollback,
         p if p.starts_with("plugin::") => Class::NoRollback,
         _ => return None,
@@ -678,6 +679,7 @@ fn build_module(id: &str, config: &Config) -> Option<Box<dyn Module>> {
                 config.live_ssh_ports(),
             )) as Box<dyn Module>
         }),
+        "openbao" => m!(openbao, openbao::OpenbaoModule::new),
         "headscale" => m!(headscale, |c| headscale::HeadscaleModule::new(c)
             .docker_distro(docker_distro)
             .engine(config.host_engine())),
@@ -1254,7 +1256,8 @@ mod tests {
                 "github_runner",
                 "forgejo_runner",
                 "restic",
-                "coding_agents"
+                "coding_agents",
+                "openbao"
             ]
         );
     }

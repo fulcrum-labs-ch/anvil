@@ -527,9 +527,11 @@ basic_auth = { user = "ops", password_hash = "${GIT_PASSWORD_HASH}" }   # option
 | `ca` | `"public"` (Let's Encrypt/ZeroSSL); `"staging"` (Let's Encrypt staging, for tests); `"internal"` (Caddy's local CA) |
 | `http_port` / `https_port` | `80` / `443` (public ACME needs these) |
 | `hsts` | `true` (two years, no preload) |
-| `listen` | `"public"`; `"tailnet"`: only 443 tcp/udp, on `tailscale0` (needs `[tailscale]` and `[firewall]`; no `acme` sites). Switching removes the other mode's caddy ufw rules; ones also in `[firewall] allow` stay |
+| `listen` | `"public"`; `"tailnet"`: only 443 tcp/udp, on `tailscale0` (needs `[tailscale]` and `[firewall]` with `default_incoming` other than `"allow"`; no `acme` sites). The default for every site; `site[].listen` overrides it. Switching removes the other mode's caddy ufw rules; ones also in `[firewall] allow` stay |
 | `site[].domain` / `site[].upstream` | required: hostname, `host:port` |
+| `site[].listen` | `listen` above — `"public"` or `"tailnet"` for this site. Once any site is public, ufw opens the public ports for all of them (they share 443), so a tailnet site beside a public one is fenced by Caddy instead: 403 for any client outside Tailscale's ranges (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Clients reaching it through a subnet router without SNAT are refused too. `anvil rollback` of such a mix closes the public ports before restoring the older Caddyfile (which may have no fence): every site is then tailnet-only until the next `apply`. In such a mix `[firewall] allow` may not list caddy's ports at all, from any source, and its ports must be numbers (ufw resolves names like `https` on the host): caddy opens its ports itself once the fence is loaded, and a firewall rule would open them before |
 | `site[].allow` | `[]` (everyone) — IPs/CIDRs |
+| `site[].client_auth` | – `{ ca, open_paths, allowed_fingerprints }`: client certificates (mTLS). `ca`: PEM of the CA (or CAs) that signs them, embedded in the Caddyfile. `open_paths`: Caddy path patterns reachable without a certificate (`*` allowed, also mid-path: `/realms/*/protocol/openid-connect/certs`); every other request without a valid certificate gets 403, checked before `basic_auth`. Empty: the TLS handshake itself requires one. `allowed_fingerprints`: `"sha256:<hex>"` (colons allowed) — only these certificates are accepted; delete a line and `apply` to revoke a device. Omitted: any certificate the CA signed. `[]`: none, so deleting the last line locks every certificate out instead of letting them all in. Caddy matches paths cleaned and case-insensitively but forwards them unchanged, so keep `open_paths` exact |
 | `site[].basic_auth` | – `{ user, password_hash }`; hash from `caddy hash-password`, best passed as `${ENV}`. Written to `/etc/caddy/anvil-auth/<domain>.caddy`; when the site drops `basic_auth` or leaves the config, the next `apply` deletes that file, after Caddy loaded the config without it |
 | `site[].tls` | `"acme"` (the `ca` above); `"tailscale"`: a `*.ts.net` name, certificate from tailscaled (enable MagicDNS and HTTPS Certificates in the tailnet); `"dns"`: ACME DNS-01, works with `listen = "tailnet"` |
 | `site[].dns_provider` / `site[].dns_token` | `tls = "dns"` only: `"infomaniak"`; the API token, as `${INFOMANIAK_API_TOKEN}`; Infomaniak scopes `dns:read`, `dns:write` and `domain:read` (without `domain:read` the ACME challenge fails with HTTP 403) |
@@ -540,7 +542,7 @@ socket `/var/lib/caddy/admin.sock` (root and the `caddy` user only), not on
 TCP `localhost:2019`; `systemctl reload caddy` uses it. Password hashes are written on the host
 to `/etc/caddy/anvil-auth/<domain>.caddy` (`0640 root:caddy`) and never shown
 by `diff`. Rollback restores the previous Caddyfile and never deletes
-certificates in `/var/lib/caddy`. With `listen = "public"`, open TCP 80, TCP 443 and UDP 443 in the
+certificates in `/var/lib/caddy`. With any public site, open TCP 80, TCP 443 and UDP 443 in the
 provider firewall (Hetzner, netcup) too. A `tailscale` site adds
 `TS_PERMIT_CERT_UID=caddy` to tailscaled (drop-in
 `/etc/systemd/system/tailscaled.service.d/99-anvil-caddy.conf`) and restarts it
@@ -756,6 +758,29 @@ its config naming `db_path`), remove only this database's line from
 is `db_path`; other databases keep theirs), pin `version` (and its `sha256` pins) to
 that release, and apply; the gate then takes the running daemon as its
 baseline. Step up again one minor at a time.
+
+### `[openbao]`
+
+OpenBao, one node with Raft storage in `/opt/openbao/data`, listening on
+`127.0.0.1:8200` only, without TLS. Serve it on the tailnet with a
+`[[caddy.site]]` (`upstream = "127.0.0.1:8200"`, `listen = "tailnet"`), which
+terminates TLS and passes the client address in `X-Forwarded-For`.
+
+| Field | Default |
+|---|---|
+| `version` | `"2.7.3"`. The `.deb` from OpenBao's GitHub release is SHA-256-verified before install (the built-in pins come from the release's GPG-signed `checksums.txt`); another version needs `sha256_amd64` and `sha256_arm64` |
+| `api_addr` | **required** — `https://<host>[:port]`, the address clients use: the Caddy site in front |
+| `ui` | `true` — OpenBao's web UI |
+
+anvil writes `/etc/openbao/openbao.hcl`, checks it with `bao operator
+validate-config` and only then enables and starts `openbao.service`; the
+package's own config (every interface, self-signed TLS) never runs.
+**Every restart seals OpenBao**: apply restarts it only when the config or the
+package changed, or it is not running, and then reports that it is sealed.
+Unseal by hand (`bao operator unseal`). `bao operator init`, the unseal and
+recovery keys, auth methods and PKI setup stay manual and are never in the
+config. `rollback` and removing the section stop and disable OpenBao and keep
+its data.
 
 ### `[tailscale]`
 

@@ -54,6 +54,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   `[[firewall.allow]]` rules before the next apply.
 - `[tailscale]`: `tailnet_only_ssh = true` without `[firewall]` is now a
   validation error; it was a silent no-op that left public SSH open.
+- `[caddy]`: a tailnet site (`listen = "tailnet"`, or `site[].listen`) with
+  `firewall.default_incoming = "allow"` is now a validation error; under
+  that policy ufw kept nothing off the public interfaces, so the site was
+  open to everyone. Set `default_incoming` to `"deny"` or `"reject"`.
 - `[beszel]`: downloads are checked against SHA-256s compiled in for the
   default version (0.21.1) instead of the release's own checksums file; an
   overridden `version` now needs a `sha256` table with each tarball's hash
@@ -90,6 +94,32 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   was accepted before may now fail with `invalid config`.
 
 ### Added
+
+- `[openbao]`: OpenBao from its pinned, SHA-256-verified release `.deb`, with
+  Raft storage and a loopback listener meant for a `[caddy]` tailnet site.
+  It starts only after its config validates and restarts (sealing it) only
+  when the config or package changed or it is down. Init, unseal and PKI
+  setup stay manual (#86).
+
+- `[caddy]`: `site[].listen` puts one site on the tailnet and another in
+  public on the same host. `[caddy] listen` stays the default. While any
+  site is public, ufw opens the public ports and Caddy refuses a tailnet
+  site to clients outside Tailscale's address ranges (403). Configs without
+  it render as before (#86).
+
+- `[caddy]`: `[caddy.site.client_auth]` asks for client certificates (mTLS)
+  signed by `ca`. Requests without one get 403, except on `open_paths`
+  (e.g. OIDC discovery and JWKS); without `open_paths` the TLS handshake
+  itself requires a certificate. `allowed_fingerprints` narrows access to
+  listed certificates, so deleting a line revokes a device; an empty list
+  admits none. With a tailnet site beside a public one, the public ports
+  open only after Caddy loaded the tailnet fence (#86).
+
+- `[caddy]`: anvil records which Caddyfile Caddy last loaded
+  (`/var/lib/anvil/caddy-loaded.sha256`). An apply interrupted between
+  writing the file and the reload now reads as drift, so a removed
+  `allowed_fingerprints` line or a new tailnet fence is loaded on the next
+  apply. The first apply after upgrading reloads Caddy once.
 
 - `[coding_agents] build_cache_max` + `build_cache_dirs` (#83): a soft size
   cap per Cargo project for the agent user. anvil builds cargo-sweep 0.8.0
@@ -397,6 +427,15 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- engine (#89): a module's record and its apply now travel in one script
+  under one bounded `run.lock` wait, instead of the apply waiting without
+  a bound after the record. The remote shell outlives a killed `ssh`, so
+  that unbounded wait could converge the host after the run had already
+  reported the step `failed` on `--timeout`; and a refusal in between
+  would have left the new rollback recorded for the old config. A refusal
+  or timeout now precedes both halves, or neither happens. When the answer
+  to that script is lost (a timeout, or ssh's own exit 255) the module is
+  reported as `outcome unknown` rather than as not recorded.
 - `[containers]`, `[greptimedb]`: when a reload fails after the containers
   were already recreated (for example a GreptimeDB dashboard import), anvil
   restored the old compose file or Quadlet but left the containers on the
