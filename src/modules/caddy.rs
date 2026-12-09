@@ -886,7 +886,7 @@ impl CaddyModule {
                      || __caddy_fail=1; fi"
                         .to_string()
                 })
-                // Record what caddy now runs (mixed mode's probe compares it).
+                // Record what caddy now runs (the probe compares it).
                 // A failure drops it: caddy may run a file the guard reverts.
                 + &format!("; if [ \"$__caddy_fail\" = 0 ] && [ \"${{__caddy_did:-0}}\" = 1 ]; then \
                      __s={LOADED_STAMP}; {{ mkdir -p \"${{__s%/*}}\" && sha256sum < {CADDYFILE} | cut -d' ' -f1 > \"$__s\"; }} || true; \
@@ -909,18 +909,18 @@ impl Module for CaddyModule {
         for c in self.ufw_commands() {
             decl = decl.command(c);
         }
+        // An apply stopped between the write and the reload leaves the new
+        // policy (a tailnet fence, a revoked certificate) on disk only: drift
+        // until caddy has loaded it.
+        decl = decl.command(ManagedCommand::new(
+            "caddy runs the Caddyfile on disk",
+            format!(
+                "! [ -f {CADDYFILE} ] || [ \"$(sha256sum < {CADDYFILE} | cut -d' ' -f1)\" = \"$(cat {LOADED_STAMP} 2>/dev/null)\" ]"
+            ),
+            "__caddy_fence_pending=1 # reloaded by the guarded reload below",
+        ));
         if self.fences_tailnet_sites() {
-            // An apply stopped between the write and the reload leaves the
-            // fence on disk only: drift until caddy has loaded it.
-            decl = decl
-                .command(ManagedCommand::new(
-                    "caddy runs the Caddyfile on disk",
-                    format!(
-                        "! [ -f {CADDYFILE} ] || [ \"$(sha256sum < {CADDYFILE} | cut -d' ' -f1)\" = \"$(cat {LOADED_STAMP} 2>/dev/null)\" ]"
-                    ),
-                    "__caddy_fence_pending=1 # reloaded by the guarded reload below",
-                ))
-                .after_apply(self.deferred_ufw_adds());
+            decl = decl.after_apply(self.deferred_ufw_adds());
         }
         // Any tailnet site (the host may still run mixed mode's public rules,
         // which the configured mode no longer declares).
@@ -2007,7 +2007,7 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
     }
 
     #[test]
-    fn a_caddyfile_caddy_has_not_loaded_is_drift_in_mixed_mode() {
+    fn a_caddyfile_caddy_has_not_loaded_is_drift() {
         let dir = std::env::temp_dir().join(format!("anvil-caddy-stamp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (file, stamp) = (dir.join("Caddyfile"), dir.join("loaded"));
@@ -2059,13 +2059,14 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             .unwrap();
         assert!(!out.status.success(), "the guard fails");
         assert!(!stamp.exists(), "a failed reload drops the stamp");
-        // Only mixed mode needs it.
+        // Every mode has it: a certificate dropped from a site's list is
+        // revoked only once caddy loads the file.
         for m in [module(|_| {}), module(tailnet)] {
-            assert!(!m
-                .declaration()
-                .commands
-                .iter()
-                .any(|c| c.describe.contains("on disk")));
+            let d = m.declaration();
+            let c = d.commands.iter().find(|c| c.describe.contains("on disk"));
+            assert!(!bash(&paths(&c.expect("every mode").detect))
+                .status
+                .success());
         }
     }
 

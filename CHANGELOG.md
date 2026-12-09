@@ -115,6 +115,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   admits none. With a tailnet site beside a public one, the public ports
   open only after Caddy loaded the tailnet fence (#86).
 
+- `[caddy]`: anvil records which Caddyfile Caddy last loaded
+  (`/var/lib/anvil/caddy-loaded.sha256`). An apply interrupted between
+  writing the file and the reload now reads as drift, so a removed
+  `allowed_fingerprints` line or a new tailnet fence is loaded on the next
+  apply. The first apply after upgrading reloads Caddy once.
+
 - `[coding_agents] build_cache_max` + `build_cache_dirs` (#83): a soft size
   cap per Cargo project for the agent user. anvil builds cargo-sweep 0.8.0
   as that user (`cargo install --locked`; it needs its own `cargo`) and runs
