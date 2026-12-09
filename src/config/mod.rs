@@ -2434,6 +2434,31 @@ fn validate_host(h: &HostSpec, index: usize) -> Result<()> {
             "host[{index}].user must not be empty"
         )));
     }
+    // The destination is built as `{user}@{address}` for ssh argv (#90.13):
+    // a leading `-` would be parsed as ssh's own option (ProxyCommand =
+    // local command execution), and `@`/whitespace would smuggle a second
+    // user or host. Reject anything outside the plain name charsets.
+    let user_ok = h.user.bytes().enumerate().all(|(i, b)| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'.' | b'_' | b'-') && i > 0
+            || i == 0 && (b.is_ascii_alphabetic() || b == b'_')
+    }) && !h.user.starts_with('-');
+    if !user_ok {
+        return Err(AnvilError::Validation(format!(
+            "host[{index}].user {:?} is not a valid user name",
+            h.user
+        )));
+    }
+    let address_ok = !h.address.starts_with('-')
+        && h.address.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']' | b'%')
+        });
+    if !address_ok {
+        return Err(AnvilError::Validation(format!(
+            "host[{index}].address {:?} is not a valid host name or address",
+            h.address
+        )));
+    }
     validate_port(&format!("host[{index}].port"), h.port)
 }
 
@@ -4056,6 +4081,43 @@ mod tests {
     fn missing_host_fails_validation() {
         let c = base("[sshd]\n");
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn host_user_and_address_cannot_smuggle_ssh_options() {
+        // #90.13: the destination is ssh argv `user@address`; a leading
+        // `-` becomes ssh's own option (ProxyCommand = local exec).
+        let cfg = |user: &str, address: &str| -> Result<()> {
+            let c: Config =
+                toml::from_str(&format!("[host]\naddress = {address:?}\nuser = {user:?}\n"))
+                    .expect("parse");
+            c.validate()
+        };
+        for (user, address) in [
+            ("-oProxyCommand=evil", "h"),
+            ("a b", "h"),
+            ("a@b", "h"),
+            ("u", "-oProxyCommand=evil"),
+            ("u", "a@b"),
+            ("u", "a b"),
+            ("u", "a/b"),
+            ("u", "-h"),
+        ] {
+            assert!(
+                cfg(user, address).is_err(),
+                "reject user={user:?} address={address:?}"
+            );
+        }
+        for (user, address) in [
+            ("root", "h"),
+            ("deploy_1", "10.0.0.9"),
+            ("_svc", "v6.example"),
+            ("u", "::1"),
+            ("u", "[::1]"),
+        ] {
+            let r = cfg(user, address);
+            assert!(r.is_ok(), "accept user={user:?} address={address:?}: {r:?}");
+        }
     }
 
     #[test]
