@@ -2880,6 +2880,9 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
     for (test, record) in [
         ("rec-fail-exit", "echo 'read-only file system' >&2; exit 1"),
         ("rec-fail-nodone", "exit 0"),
+        // Stdout without the done line is still a failed record: output
+        // alone must not be read as the record half having finished.
+        ("rec-fail-stdout", "echo 'half-written'; exit 1"),
     ] {
         let (code, v, log) = run(test, "echo 'DRIFTED: x'", record, &[]);
         assert_eq!(code, Some(1), "{test}");
