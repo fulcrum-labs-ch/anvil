@@ -133,7 +133,9 @@ pub fn stored_rollback(decl: &Declaration) -> String {
 /// [`run_locked`] acquisition: a refusal precedes the record and the
 /// converge alike, so neither half is stranded by a timeout.
 pub fn record_then_apply(entries: &[&Entry], config: &std::path::Path, apply: &str) -> String {
-    format!("(\n{}\n)\n{apply}", render_record(entries, config))
+    // ssh runs plain `bash -s`: without this errexit a failed record subshell
+    // would fall through to the apply.
+    format!("set -e\n(\n{}\n)\n{apply}", render_record(entries, config))
 }
 
 /// Bash for the SHA-256 of `rollback`, computed on the host: the operator's
@@ -1169,6 +1171,48 @@ mod tests {
         );
         assert_eq!(config_label(Path::new("a b$`x'.toml")), "a_b__x_.toml");
         assert_eq!(config_label(Path::new("/")), "");
+    }
+
+    #[test]
+    fn a_failed_record_stops_the_apply_behind_it() {
+        // ssh runs plain `bash -s`: no outer errexit, so a failed record
+        // subshell must still stop the apply that follows it.
+        let refused = Entry::new(&Declaration::new("demo").record_check("exit 1"), "access");
+        let plain = Entry::new(&Declaration::new("first"), "app");
+        let run = |e: &Entry| {
+            let dir =
+                std::env::temp_dir().join(format!("anvil-rta-{}-{}", std::process::id(), e.id));
+            let _ = std::fs::remove_dir_all(&dir);
+            let s = record_then_apply(&[e], Path::new("h.toml"), "echo APPLIED");
+            let out = std::process::Command::new("bash")
+                .arg("-s")
+                .env("ANVIL_STATE_DIR", &dir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .and_then(|mut c| {
+                    use std::io::Write;
+                    c.stdin.take().unwrap().write_all(s.as_bytes())?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+        let (ok, out) = run(&refused);
+        assert!(!ok && !out.contains("APPLIED"), "{out}");
+        let has_flock = std::process::Command::new("sh")
+            .args(["-c", "command -v flock"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if has_flock {
+            let (ok, out) = run(&plain);
+            assert!(ok && out.contains(DONE) && out.contains("APPLIED"), "{out}");
+        }
     }
 
     #[test]
