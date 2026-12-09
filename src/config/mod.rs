@@ -1917,6 +1917,15 @@ fn validate_caddy(
                 .into(),
         ));
     }
+    if (c.listen == "tailnet" || c.sites.iter().any(on_tailnet))
+        && firewall.is_some_and(|f| f.default_incoming == "allow")
+    {
+        return Err(AnvilError::Validation(
+            "a tailnet [caddy] site needs firewall.default_incoming = \"deny\" (or \"reject\"); \
+             with \"allow\" ufw keeps nothing off the public interfaces"
+                .into(),
+        ));
+    }
     // Caddy opens its own ports after the fence loads; a [firewall] rule on
     // them (any source) would open them before, and caddy cannot hold it back.
     if crate::modules::caddy::opens_public_ports(c) && c.sites.iter().any(on_tailnet) {
@@ -4294,6 +4303,13 @@ mod tests {
                 "needs [tailscale]",
             );
         }
+        // An allow-all ufw keeps nothing off the public interfaces.
+        rejects(
+            &format!(
+                "[tailscale]\n[firewall]\ndefault_incoming = \"allow\"\n[caddy]\nlisten = \"tailnet\"\n{ts_site}"
+            ),
+            "default_incoming",
+        );
         rejects(
             &format!("{ts}[caddy]\nlisten = \"tailnet\"\n{ts_site}{acme_site}"),
             "cannot work on a tailnet site",
