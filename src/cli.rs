@@ -1167,8 +1167,11 @@ fn apply_host(
                     record_error = Some(record_reason(&out));
                 }
                 Err(e) => {
+                    // One script: the host may have recorded and applied it.
                     unrecorded.pop();
-                    record_error = Some(e.to_string());
+                    let e = format!("outcome unknown, check the host before a re-run: {e}");
+                    record_error = Some(e.clone());
+                    applied = Some(Err(AnvilError::Ssh(e)));
                 }
             }
         }

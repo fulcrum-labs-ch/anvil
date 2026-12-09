@@ -2897,6 +2897,20 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
             "{reason}"
         );
     }
+    // Record and apply go as one script: a timeout cannot tell whether the
+    // host recorded and applied it, so the reason must not claim it did not.
+    let (code, v, _) = run(
+        "rec-timeout",
+        "echo 'DRIFTED: x'",
+        "sleep 5",
+        &["--timeout", "1"],
+    );
+    assert_eq!(code, Some(1));
+    let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("outcome unknown") && !reason.contains("could not record it"),
+        "{reason}"
+    );
     let (_, v, _) = run("rec-nodone-reason", "echo 'DRIFTED: x'", "exit 0", &[]);
     let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
     assert!(
