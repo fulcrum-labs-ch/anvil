@@ -1,4 +1,5 @@
-//! Typed library errors (R99). The CLI boundary wraps these in `anyhow`.
+//! Typed library errors (R99). The CLI boundary boxes these into
+//! `Box<dyn Error>` (see `cli.rs`).
 
 use thiserror::Error;
 

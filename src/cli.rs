@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::Result;
+/// CLI-boundary result: every command handler funnels its errors here and
+/// `main` maps them to an exit code. `Box<dyn Error>` so `AnvilError`, io,
+/// and serde errors all convert with `?` (anyhow was only ever this alias).
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
