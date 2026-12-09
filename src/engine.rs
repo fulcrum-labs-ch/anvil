@@ -1006,7 +1006,7 @@ fn render_file_apply(f: &ManagedFile) -> String {
          \x20 # files meant for service users stay reachable; the file's own mode guards it.\n\
          \x20 (umask 022 && mkdir -p \"$(dirname \"$__path\")\")\n\
          \x20 if [ -f \"$__path\" ]; then\n\
-         \x20\x20 cp -a \"$__path\" \"$__rundir/${{__path//\\//%}}\"\n\
+         \x20\x20 cp -a \"$__path\" \"$__rundir/$(__anvil_key \"$__path\")\"\n\
          \x20\x20 # Keep the pristine original — back up on the first change\n\
          \x20\x20 # only, and never for a file anvil itself created.\n\
          \x20\x20 if [ ! -e \"$__path{bak}\" ] && ! __anvil_created \"$__path\"; then\n\
@@ -1028,7 +1028,7 @@ fn render_file_apply(f: &ManagedFile) -> String {
          if [ \"$(stat -c '%a' \"$__path\")\" != {mode_norm} ] || ! {owner_check}; then\n\
          \x20 if [ -z \"$__verb\" ]; then\n\
          \x20\x20 # Mode/owner-only fix; the copy keeps both so the guard can revert\n\
-         \x20\x20 cp -a \"$__path\" \"$__rundir/${{__path//\\//%}}\"\n\
+         \x20\x20 cp -a \"$__path\" \"$__rundir/$(__anvil_key \"$__path\")\"\n\
          \x20\x20 # A pre-existing file needs its pristine mode/owner kept too,\n\
          \x20\x20 # or rollback has no backup and would treat it as anvil-created.\n\
          \x20\x20 if [ ! -e \"$__path{bak}\" ] && ! __anvil_created \"$__path\"; then\n\
@@ -1129,7 +1129,9 @@ fn render_file_rollback(f: &ManagedFile) -> String {
 /// `Created`): an old `Created` line must not delete a file a later run backed
 /// up and a rollback restored, also when that rollback is retried (#39).
 /// `__anvil_restored <path>` writes the `Restored` line a rollback records
-/// before it drops the backup it restored from.
+/// before it drops the backup it restored from. `__anvil_key <path>` is the
+/// rundir copy name for a path: `%`→`%25`, `/`→`%2F`, which is injective —
+/// the old `/`→`%` alone collided `/etc/a/b` with `/etc/a%b` (#90.10).
 fn created_list_fns() -> String {
     format!(
         "__created_list=${{ANVIL_STATE_DIR:-{state}}}/created\n\
@@ -1137,7 +1139,8 @@ fn created_list_fns() -> String {
          __anvil_remember() {{ __anvil_created \"$1\" || {{ mkdir -p \"$(dirname \"$__created_list\")\" && printf '%s\\n' \"$1\" >> \"$__created_list\"; }} || true; }}\n\
          __anvil_last_change() {{ __p=\"$1\" awk -F '\\t' '($1 == \"Created\" || $1 == \"Modified\" || $1 == \"Restored\") && $2 == ENVIRON[\"__p\"] {{ print $3 \"\\t\" $1 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }}\n\
          __anvil_restored() {{ {{ mkdir -p \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs\" && printf 'Restored\\t%s\\t%s\\n' \"$1\" \"$(date +%Y%m%dT%H%M%S)\" >> \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs/restored\"; }} 2>/dev/null; }}\n\
-         __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n",
+         __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n\
+         __anvil_key() {{ __k=${{1//%/%25}}; printf '%s' \"${{__k//\\//%2F}}\"; }}\n",
         state = shell_escape(CREATED_LIST.trim_end_matches("/created")),
     )
 }
@@ -1240,8 +1243,8 @@ fn render_reload_guard(
          \x20 done\n\
          \x20 for __r in \"${{__reverts[@]:-}}\"; do\n\
          \x20\x20 [ -n \"$__r\" ] || continue\n\
-         \x20\x20 if [ -f \"$__rundir/${{__r//\\//%}}\" ]; then cp -a \"$__rundir/${{__r//\\//%}}\" \"$__r\";\n\
-         \x20\x20 elif [ -f \"$__r{bak}\" ]; then mv -f \"$__r{bak}\" \"$__r\"; else rm -f \"$__r\"; fi\n\
+         \x20\x20 if [ -f \"$__rundir/$(__anvil_key \"$__r\")\" ]; then cp -a \"$__rundir/$(__anvil_key \"$__r\")\" \"$__r\";\n\
+         \x20\x20 elif [ -f \"$__r{bak}\" ]; then mv -f -T \"$__r{bak}\" \"$__r\"; else rm -f \"$__r\"; fi\n\
          \x20 done\n\
          {after}\
          \x20 exit 1\n\
@@ -1728,6 +1731,27 @@ mod tests {
     }
 
     #[test]
+    fn rundir_keys_are_injective_for_percent_and_slash() {
+        // #90.10: /etc/a/b and /etc/a%b must not share a rundir copy name.
+        let s = sample()
+            .guarded_reload(ReloadGuard {
+                describe: "demo".into(),
+                validate: "true".into(),
+                reload: "true".into(),
+            })
+            .render_apply();
+        assert!(s.contains("__anvil_key()"), "key helper present:\n{s}");
+        assert!(
+            s.contains("$(__anvil_key \"$__path\")") && s.contains("$(__anvil_key \"$__r\")"),
+            "copies and revert both key through the helper:\n{s}"
+        );
+        assert!(
+            !s.contains("${__path//\\//%}") && !s.contains("${__r//\\//%}"),
+            "old colliding transform gone:\n{s}"
+        );
+    }
+
+    #[test]
     fn apply_backs_up_before_overwrite() {
         let s = sample().render_apply();
         // Backup precedes the write in source order.
@@ -1750,7 +1774,7 @@ mod tests {
         let d = guard(sample()).after_revert("echo put-back");
         let apply = d.render_apply();
         let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
-        assert!(at("mv -f \"$__r") < at("echo put-back\n"));
+        assert!(at("mv -f -T \"$__r") < at("echo put-back\n"));
         assert!(apply[at("echo put-back\n")..].starts_with("echo put-back\n  exit 1\n"));
         assert!(
             !d.render_rollback().contains("put-back") && !d.render_probe().contains("put-back")
@@ -1868,7 +1892,7 @@ mod tests {
         // The failure branch walks the reverts and moves each backup back.
         let failure = s.rfind(MARK_FAILED).expect("failure branch present");
         let restore = s
-            .find(&format!("mv -f \"$__r{BACKUP_SUFFIX}\" \"$__r\""))
+            .find(&format!("mv -f -T \"$__r{BACKUP_SUFFIX}\" \"$__r\""))
             .expect("backup restore present");
         let exit = s.rfind("exit 1").expect("exit present");
         assert!(
