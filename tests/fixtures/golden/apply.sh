@@ -69,7 +69,7 @@ else
   printf '%s' 'a2V5ID0gdmFsdWUK' | base64 -d > "$__tmp"
   chown 'root:root' "$__tmp"
   chmod '0640' "$__tmp"
-  mv -f "$__tmp" "$__path"
+  mv -f -T "$__tmp" "$__path"
   if [ "$__verb" = Created ]; then __anvil_remember "$__path"; fi
 fi
 if [ "$(stat -c '%a' "$__path")" != '640' ] || ! [ "$(stat -c '%U:%G' "$__path")" = 'root:root' ]; then
@@ -121,7 +121,7 @@ else
   printf '%s\n' "$__desired" > "$__tmp"
   chown 'root:root' "$__tmp"
   chmod '0644' "$__tmp"
-  mv -f "$__tmp" "$__path"
+  mv -f -T "$__tmp" "$__path"
   if [ "$__verb" = Created ]; then __anvil_remember "$__path"; fi
 fi
 if [ "$(stat -c '%a' "$__path")" != '644' ] || ! [ "$(stat -c '%U:%G' "$__path")" = 'root:root' ]; then

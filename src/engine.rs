@@ -1022,7 +1022,7 @@ fn render_file_apply(f: &ManagedFile) -> String {
          \x20 {write}\n\
          \x20 chown {owner} \"$__tmp\"\n\
          \x20 chmod {mode} \"$__tmp\"\n\
-         \x20 mv -f \"$__tmp\" \"$__path\"\n\
+         \x20 mv -f -T \"$__tmp\" \"$__path\"\n\
          \x20 if [ \"$__verb\" = Created ]; then __anvil_remember \"$__path\"; fi\n\
          fi\n\
          if [ \"$(stat -c '%a' \"$__path\")\" != {mode_norm} ] || ! {owner_check}; then\n\
@@ -1644,7 +1644,13 @@ mod tests {
         let write = s.find("> \"$__tmp\"").expect("write goes to temp");
         let chmod = s.find("chmod").expect("chmod present");
         let chown = s.find("chown").expect("chown present");
-        let mv = s.find("mv -f \"$__tmp\" \"$__path\"").expect("rename over");
+        let mv = s
+            .find("mv -f -T \"$__tmp\" \"$__path\"")
+            .expect("rename over");
+        // `-T` treats the target as a file, never a directory: plain mv
+        // would move the staged file *into* a directory that appeared
+        // after the preflight refusal checks (TOCTOU), then chown/chmod
+        // and record the directory as created.
         assert!(
             tmp < write && write < chmod && chmod < mv,
             "temp order:\n{s}"
@@ -1716,7 +1722,7 @@ mod tests {
             "resolver refusal stays post-command:\n{resolved}"
         );
 
-        let mv = at(&s, "mv -f \"$__tmp\" \"$__path\"");
+        let mv = at(&s, "mv -f -T \"$__tmp\" \"$__path\"");
         let remember = at(&s, "__anvil_remember \"$__path\"");
         assert!(mv < remember, "created recorded after the write:\n{s}");
     }
