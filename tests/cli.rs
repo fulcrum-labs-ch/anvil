@@ -1372,6 +1372,112 @@ fn rollback_failure_carries_the_scripts_reason() {
 }
 
 #[test]
+fn rollback_fences_firewall_after_failed_sshd_rollback() {
+    // #90.3: when the sshd rollback fails, the firewall rollback (which
+    // assumes the restored sshd listener) must be skipped, not run — for
+    // sshd in the plan and for sshd rolled back from its stored record.
+    // The success halves pin the other side: a clean sshd rollback lets
+    // the firewall rollback run.
+    let dir = tmpdir();
+    let firewall_status = |v: &serde_json::Value| {
+        v[0]["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["module"] == "firewall")
+            .expect("firewall row")["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let run_with = |test: &str, cfg: &Path, shim: &std::ffi::OsString, extra: &[&str]| {
+        let out = Command::new(bin())
+            .env("PATH", shim)
+            .env("FAKE_REGISTRY", "body")
+            .arg("rollback")
+            .args(extra)
+            .args(["--output", "json", "-c"])
+            .arg(cfg)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            shim_log(test),
+        )
+    };
+
+    // sshd in the plan: its wrapped rollback script fails / succeeds.
+    let cfg = dir.join("rb-fence.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[firewall]\n",
+    )
+    .unwrap();
+    let body = |sshd_fail: bool| {
+        format!(
+            "mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+             echo \"rollback $mod\" >> \"$(dirname \"$0\")/log\"\n\
+             if [ \"$mod\" = sshd ] && [ {} = 1 ]; then echo 'FAILED: sshd reload'; exit 1; fi\n\
+             echo 'CHANGED: x'; exit 0",
+            u8::from(sshd_fail)
+        )
+    };
+    let t = "rb-fence-plan-fail";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, &body(true)), &[]);
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "skipped", "{v}");
+    assert!(
+        log.contains("rollback sshd") && !log.contains("rollback firewall"),
+        "{log}"
+    );
+
+    let t = "rb-fence-plan-ok";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, &body(false)), &[]);
+    assert_eq!(code, Some(0), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "changed", "{v}");
+    assert!(log.contains("rollback firewall"), "{log}");
+
+    // sshd left the config: its stored rollback fails / succeeds.
+    let cfg = dir.join("rb-fence-left.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[firewall]\n",
+    )
+    .unwrap();
+    // A left module joins only when named: --only sshd,firewall.
+    let t = "rb-fence-left-fail";
+    let (code, v, log) = run_with(
+        t,
+        &cfg,
+        &left_rollback_shim(
+            t,
+            &[("sshd", true)],
+            SCRIPT,
+            "echo 'FAILED: sshd stored'; exit 1",
+        ),
+        &["--only", "sshd,firewall"],
+    );
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "skipped", "{v}");
+    assert!(
+        log.contains("run") && !log.contains("rollback firewall"),
+        "{log}"
+    );
+
+    let t = "rb-fence-left-ok";
+    let (code, v, log) = run_with(
+        t,
+        &cfg,
+        &left_rollback_shim(t, &[("sshd", true)], SCRIPT, DONE_RUN),
+        &["--only", "sshd,firewall"],
+    );
+    assert_eq!(code, Some(0), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "changed", "{v}");
+    assert!(log.contains("rollback firewall"), "{log}");
+}
+
+#[test]
 fn report_check_probes_hosts_and_fails_on_probe_errors() {
     let cfg = one_host_cfg(&tmpdir(), "report-check.toml");
 
