@@ -31,6 +31,10 @@ jobs:
         with:
           tool: zizmor
       - run: zizmor --offline --min-severity medium .github/workflows
+      # The real-host acceptance run stays manual (disposable box), but
+      # its script must at least parse in CI (#90.15).
+      - name: Acceptance script parses
+        run: bash -n scripts/acceptance.sh
 
   ci:
     name: fmt + clippy + test

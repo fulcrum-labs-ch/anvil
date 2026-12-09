@@ -49,6 +49,15 @@ fn gnu_stat_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Skip a tier that the local box cannot run — except in CI, where a
+/// silently skipped tier would fake a green run (#90.15).
+fn skip_or_fail(reason: &str) {
+    if std::env::var_os("CI").is_some() {
+        panic!("skipping is not allowed in CI: {reason}");
+    }
+    eprintln!("skipping: {reason}");
+}
+
 fn ready() -> bool {
     bash_available() && gnu_stat_available()
 }
@@ -148,7 +157,7 @@ fn mode_of(path: &str) -> String {
 #[test]
 fn apply_converges_then_probe_agrees_and_bytes_round_trip() {
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("converge");
@@ -199,7 +208,7 @@ fn apply_converges_then_probe_agrees_and_bytes_round_trip() {
 #[test]
 fn computed_content_is_written_with_a_final_newline_and_stays_aligned() {
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("computed");
@@ -224,7 +233,7 @@ fn computed_content_is_written_with_a_final_newline_and_stays_aligned() {
 #[test]
 fn mode_drift_is_detected_and_corrected_even_when_content_matches() {
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("mode");
@@ -267,7 +276,7 @@ fn mode_drift_is_detected_and_corrected_even_when_content_matches() {
 #[test]
 fn owner_drift_is_detected() {
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("owner-drift");
@@ -303,7 +312,7 @@ fn rollback_restores_a_command_edited_file() {
     // leaves the file intact (it is never deleted). No GNU stat needed
     // (rollback uses only cp/rm), so this runs on any bash, including macOS dev.
     if !bash_available() {
-        eprintln!("skipping: needs bash");
+        skip_or_fail("needs bash");
         return;
     }
     let dir = scratch("rb");
@@ -352,7 +361,7 @@ fn rollback_deletes_a_command_created_file_it_remembered() {
     // it with __anvil_remember; rollback must delete it, and a file nobody
     // remembered must survive. Uses only bash/grep/rm, so it runs everywhere.
     if !bash_available() {
-        eprintln!("skipping: needs bash");
+        skip_or_fail("needs bash");
         return;
     }
     let dir = scratch("rb-created");
@@ -395,7 +404,7 @@ fn reload_failure_after_validation_reverts_every_write() {
     // exited inside the success arm, leaving the new files on disk while the
     // service kept its old config. The revert must run for a failed reload too.
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("reload-fail");
@@ -427,7 +436,7 @@ fn unwritable_created_list_does_not_abort_the_revert() {
     // read-only, __anvil_forget's mv failed under `set -e` and the revert
     // stopped before restoring modified files.
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("forget-ro");
@@ -469,7 +478,7 @@ fn rollback_restores_the_pristine_original_after_two_changes() {
     // anvil's own first version, so rollback restored that, not the original.
     // And a file anvil created must still be deleted after it was changed.
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("pristine");
@@ -517,7 +526,7 @@ fn symlinked_managed_path_is_refused_before_anything_is_written() {
     // itself, so rollback could never restore the target's bytes. A symlinked
     // path is refused up front: probe reports drift, apply fails untouched.
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("symlink");
@@ -560,7 +569,7 @@ fn guard_failure_reverts_a_mode_only_correction() {
     // chmod/chown on a content-correct file was in neither __creates nor
     // __reverts, so a failed guard left this run's mode change applied.
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("guard-mode");
@@ -593,7 +602,7 @@ fn rollback_never_deletes_a_preexisting_file_anvil_only_chmodded() {
     // deleted it. Now the first change keeps a backup and rollback restores
     // the original mode; without a backup or a creation record it never deletes.
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("chmod-only");
@@ -762,7 +771,7 @@ fn a_retried_rollback_never_deletes_a_file_it_restored() {
     // retry (a stored script re-run) must not read the old Created line and
     // delete the restored file.
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("retry");
@@ -803,7 +812,7 @@ fn a_retried_rollback_keeps_a_restore_whose_apply_left_no_manifest_line() {
     // records the restore and drops the backup only once a retry provably
     // keeps the file; otherwise the backup stays and a retry restores again.
     if !ready() {
-        eprintln!("skipping: needs bash + GNU stat");
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     // (case, Created timestamp, path in the created list, state dir, backup kept)

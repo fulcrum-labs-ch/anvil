@@ -339,6 +339,11 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !has_yaml {
+            // In CI the compose YAML must actually be parsed (#90.15).
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "python3+yaml required in CI"
+            );
             return;
         }
         let py = "import sys,yaml,json; s=yaml.safe_load(sys.stdin)['services']; \
