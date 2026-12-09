@@ -887,8 +887,10 @@ impl CaddyModule {
                         .to_string()
                 })
                 // Record what caddy now runs (mixed mode's probe compares it).
+                // A failure drops it: caddy may run a file the guard reverts.
                 + &format!("; if [ \"$__caddy_fail\" = 0 ] && [ \"${{__caddy_did:-0}}\" = 1 ]; then \
-                     __s={LOADED_STAMP}; {{ mkdir -p \"${{__s%/*}}\" && sha256sum < {CADDYFILE} | cut -d' ' -f1 > \"$__s\"; }} || true; fi")
+                     __s={LOADED_STAMP}; {{ mkdir -p \"${{__s%/*}}\" && sha256sum < {CADDYFILE} | cut -d' ' -f1 > \"$__s\"; }} || true; \
+                     elif [ \"$__caddy_fail\" = 1 ]; then rm -f {LOADED_STAMP}; fi")
                 + "; [ \"$__caddy_fail\" = 0 ]",
         }
     }
@@ -2044,6 +2046,19 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         std::fs::remove_file(&stamp).unwrap();
         bash(&reload);
         assert!(!stamp.exists());
+        // caddy loaded the new file but the reload failed after it (here
+        // tailscaled's restart): the guard restores the old file and nothing
+        // reloads caddy, so the old stamp must not vouch for that file.
+        std::fs::write(&stamp, "old\n").unwrap();
+        let out = std::process::Command::new("bash")
+            .args(["-c", &format!(
+                "systemctl() {{ case \"$1\" in is-active) return 0 ;; --no-block) return 1 ;; esac; }}\n\
+                 __creates=({TAILSCALED_DROPIN}); __reverts=(); __caddy_ts_gone=1\nif {{ {reload}\n}}; then exit 0; else exit 1; fi"
+            )])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the guard fails");
+        assert!(!stamp.exists(), "a failed reload drops the stamp");
         // Only mixed mode needs it.
         for m in [module(|_| {}), module(tailnet)] {
             assert!(!m
