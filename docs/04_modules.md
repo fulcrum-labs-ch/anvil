@@ -20,7 +20,7 @@ Modules run in a topologically sorted order seeded by per-module waves:
 users → sudo → packages → sshd → ssh_crypto → kernel → kernel_modules → pam →
 process → dns → suid → filesystem → auditd → journald → crowdsec →
 firewall → docker / podman → apps_resources → tls → caddy → ci_resources → containers → forgejo → fail2ban → github_runner →
-forgejo_runner → headscale → tailscale → greptimedb → itsaplan → vector → beszel → restic → hetzner →
+forgejo_runner → headscale → openbao → tailscale → greptimedb → itsaplan → vector → beszel → restic → hetzner →
 netcup → coding_agents → lynis → updates
 ```
 
@@ -211,6 +211,10 @@ These constraints are **hard edges** that no `order_override` or
   optional ACL policy, systemd unit, pre-auth keys; optional Headplane UI.
   Headscale serves plain HTTP unless given a certificate or a Let's Encrypt
   hostname: otherwise put `[caddy]` (or `[tls]`) in front.
+- **openbao** — SHA-256-verified `.deb` at a pinned version, Raft storage, a
+  loopback-only listener for a `[caddy]` site on the tailnet. Started only
+  after its config validates; restarted (which seals it) only when something
+  changed. Init, unseal and PKI stay manual.
 - **tailscale** — install + `tailscale up` (login server, auth key, routes);
   optional `ssh = true` turns on Tailscale SSH (`tailscale set --ssh`).
   `tailnet_only_ssh` re-scopes the firewall's SSH allow to `tailscale0` only

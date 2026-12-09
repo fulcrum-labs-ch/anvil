@@ -8,7 +8,13 @@
 //!   holds no secrets. Basic-auth hashes live in per-site snippets computed on
 //!   the host (`0640 root:caddy`), imported by path.
 //! - ufw gets 80/tcp, 443/tcp and 443/udp (HTTP/3) when ufw is installed;
-//!   `listen = "tailnet"` allows only 443 tcp/udp, on `tailscale0`.
+//!   with every site on the tailnet (`listen = "tailnet"`, per site or for
+//!   all) it allows only 443 tcp/udp, on `tailscale0`. A tailnet site beside
+//!   a public one shares the public ports, so Caddy answers it with 403 for
+//!   any address outside [`TAILNET_RANGES`].
+//! - `client_auth` sites ask for client certificates signed by the embedded
+//!   CA; a request without one (or not in `allowed_fingerprints`) gets 403
+//!   unless its path is in `open_paths`.
 //! - `tls = "tailscale"` sites get their cert from tailscaled, which a
 //!   drop-in permits for the caddy user (`TS_PERMIT_CERT_UID`).
 //! - `tls = "dns"` sites need a DNS-provider module the packaged Caddy lacks:
@@ -26,7 +32,7 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 
-use crate::config::schema::{CaddySection, CaddySite, WallRule};
+use crate::config::schema::{CaddyClientAuth, CaddySection, CaddySite, WallRule};
 use crate::engine::{
     Declaration, ManagedCommand, ManagedFile, ReloadGuard, BACKUP_SUFFIX, MARK_FAILED,
 };
@@ -35,6 +41,103 @@ use crate::escape::{shell_escape, shell_escape_join};
 
 use super::{apt_install, Module};
 
+/// Tailscale's address ranges (IPv4 CGNAT and its IPv6 ULA prefix): the only
+/// clients a tailnet site answers when it shares the public ports.
+// shortcut: a provider network that routes 100.64.0.0/10 to this host could
+// pass the fence; bind tailnet sites to the node's own address if that matters.
+pub const TAILNET_RANGES: &str = "100.64.0.0/10 fd7a:115c:a1e0::/48";
+
+/// Caddy's `tls.client.fingerprint` without a client certificate: the
+/// SHA-256 of zero bytes, not an empty string (caddy#7530).
+pub const NO_CERT_FINGERPRINT: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+const CLIENT_FP: &str = "{http.request.tls.client.fingerprint}";
+
+/// Base64 DER of each certificate in `pem`; `None` unless it holds only
+/// well-formed CERTIFICATE blocks (at least one).
+fn pem_certs(pem: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut body: Option<String> = None;
+    for line in pem.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match (&mut body, line) {
+            (None, "-----BEGIN CERTIFICATE-----") => body = Some(String::new()),
+            (Some(b), "-----END CERTIFICATE-----") => {
+                B64.decode(b.as_bytes()).ok().filter(|d| !d.is_empty())?;
+                out.push(std::mem::take(b));
+                body = None;
+            }
+            // A stray `-----` line inside a block then fails to decode.
+            (Some(b), l) => b.push_str(l),
+            _ => return None,
+        }
+    }
+    (body.is_none() && !out.is_empty()).then_some(out)
+}
+
+/// `sha256:AB:CD…` or `sha256:abcd…` as Caddy prints it: lowercase hex.
+fn fingerprint_hex(f: &str) -> Option<String> {
+    let hex: String = f
+        .strip_prefix("sha256:")?
+        .chars()
+        .filter(|c| *c != ':')
+        .collect();
+    (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+        .filter(|h| h != NO_CERT_FINGERPRINT)
+}
+
+/// Checks a site's `client_auth`; every value lands in the Caddyfile.
+pub fn validate_client_auth(s: &CaddySite) -> Result<()> {
+    let Some(a) = &s.client_auth else {
+        return Ok(());
+    };
+    let err = |field: &str, m: String| {
+        Err(AnvilError::Validation(format!(
+            "caddy.site {:?}: client_auth.{field} {m}",
+            s.domain
+        )))
+    };
+    if pem_certs(&a.ca).is_none() {
+        return err("ca", "must be PEM CERTIFICATE block(s)".into());
+    }
+    for p in &a.open_paths {
+        let ok = p.starts_with('/')
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._~%/*-".contains(c))
+            // `%*` is Caddy's wildcard for an escaped span.
+            && p.chars().any(|c| !"/*%".contains(c));
+        if !ok {
+            return err(
+                "open_paths",
+                format!("{p:?}: a path starting with /, of [A-Za-z0-9._~%/*-], not only wildcards"),
+            );
+        }
+    }
+    for f in a.allowed_fingerprints.iter().flatten() {
+        if fingerprint_hex(f).is_none() {
+            return err(
+                "allowed_fingerprints",
+                format!("{f:?}: sha256: and 64 hex digits (colons allowed)"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A site's `listen`: its own, else `[caddy] listen`.
+pub fn site_listen<'a>(c: &'a CaddySection, site: &'a CaddySite) -> &'a str {
+    site.listen.as_deref().unwrap_or(&c.listen)
+}
+
+/// The public ports open when any site is public; with every site on the
+/// tailnet, ufw keeps them to `tailscale0`.
+pub fn opens_public_ports(c: &CaddySection) -> bool {
+    c.sites.iter().any(|s| site_listen(c, s) == "public")
+}
+
+/// sha256 of the Caddyfile caddy last (re)loaded, written by the guard.
+const LOADED_STAMP: &str = "/var/lib/anvil/caddy-loaded.sha256";
 /// The Caddyfile this module owns (Fixed Contract for drift/rollback).
 pub const CADDYFILE: &str = "/etc/caddy/Caddyfile";
 /// Admin API socket (CA1): a unix socket only root and the caddy user can
@@ -262,28 +365,56 @@ impl CaddyModule {
              \t\t?Referrer-Policy \"strict-origin-when-cross-origin\"\n\
              \t\t-Server\n\t}\n}\n",
         );
+        let public_ports = opens_public_ports(c);
         for site in &c.sites {
             s.push_str(&format!("\n{} {{\n\timport anvil_headers\n", site.domain));
+            // ufw fences the tailnet only while no site needs the public ports.
+            let fenced = public_ports && site_listen(c, site) == "tailnet";
+            if fenced {
+                s.push_str(&format!("\t@anvil_offnet not remote_ip {TAILNET_RANGES}\n"));
+            }
             if !site.allow.is_empty() {
                 s.push_str(&format!(
                     "\t@anvil_denied not remote_ip {}\n",
                     site.allow.join(" ")
                 ));
             }
+            if let Some(a) = &site.client_auth {
+                s.push_str(&Self::nocert_matcher(a));
+            }
             // `route` keeps written order: the 403 runs before basic_auth
             // (which Caddy would otherwise sort first) and the proxy.
+            let mut tls = String::new();
             if site.tls == "tailscale" {
-                s.push_str("\ttls {\n\t\tget_certificate tailscale\n\t}\n");
+                tls.push_str("\t\tget_certificate tailscale\n");
             }
             if let Some(p) = site.dns_provider.as_deref().and_then(dns_provider) {
-                s.push_str(&format!(
-                    "\ttls {{\n\t\tdns {} {{env.{}}}\n\t}}\n",
-                    p.name, p.env
+                tls.push_str(&format!("\t\tdns {} {{env.{}}}\n", p.name, p.env));
+            }
+            if let Some(a) = &site.client_auth {
+                let mode = if a.open_paths.is_empty() {
+                    "require_and_verify"
+                } else {
+                    "verify_if_given"
+                };
+                tls.push_str(&format!(
+                    "\t\tclient_auth {{\n\t\t\tmode {mode}\n\t\t\ttrust_pool inline {{\n\
+                     \t\t\t\ttrust_der {}\n\t\t\t}}\n\t\t}}\n",
+                    pem_certs(&a.ca).unwrap_or_default().join(" ")
                 ));
             }
+            if !tls.is_empty() {
+                s.push_str(&format!("\ttls {{\n{tls}\t}}\n"));
+            }
             s.push_str("\troute {\n");
+            if fenced {
+                s.push_str("\t\trespond @anvil_offnet 403\n");
+            }
             if !site.allow.is_empty() {
                 s.push_str("\t\trespond @anvil_denied 403\n");
+            }
+            if site.client_auth.is_some() {
+                s.push_str("\t\trespond @anvil_nocert 403\n");
             }
             if site.basic_auth.is_some() {
                 s.push_str(&format!("\t\timport {}\n", Self::auth_path(site)));
@@ -291,6 +422,37 @@ impl CaddyModule {
             s.push_str(&format!("\t\treverse_proxy {}\n\t}}\n}}\n", site.upstream));
         }
         s
+    }
+
+    /// Requests to refuse for want of an (allowed) client certificate: off
+    /// `open_paths`, with none, or with one not in `allowed_fingerprints`.
+    /// Checked per request even when the handshake requires a certificate:
+    /// the handshake is picked by SNI, the site by Host.
+    fn nocert_matcher(a: &CaddyClientAuth) -> String {
+        let mut m = String::from("\t@anvil_nocert {\n");
+        if !a.open_paths.is_empty() {
+            m.push_str(&format!("\t\tnot path {}\n", a.open_paths.join(" ")));
+        }
+        if a.allowed_fingerprints.as_ref().is_some_and(Vec::is_empty) {
+            m.push_str("\t\tpath *\n\t}\n");
+            return m;
+        }
+        let allowed: Vec<String> = a
+            .allowed_fingerprints
+            .iter()
+            .flatten()
+            .filter_map(|f| fingerprint_hex(f))
+            .collect();
+        if allowed.is_empty() {
+            m.push_str(&format!(
+                "\t\tnot {{\n\t\t\tvars_regexp {CLIENT_FP} .\n\
+                 \t\t\tnot vars {CLIENT_FP} {NO_CERT_FINGERPRINT}\n\t\t}}\n"
+            ));
+        } else {
+            m.push_str(&format!("\t\tnot vars {CLIENT_FP} {}\n", allowed.join(" ")));
+        }
+        m.push_str("\t}\n");
+        m
     }
 
     /// Prints the site's `basic_auth` block on the host, so the hash only
@@ -475,19 +637,24 @@ impl CaddyModule {
     /// ufw rules for HTTP, HTTPS and HTTP/3; aligned when ufw is absent.
     /// Needles match `ufw show added` exactly like the firewall module's.
     /// Tailnet: no ACME site is allowed there, so HTTP stays shut.
-    /// Switching `listen` deletes the other mode's rules.
+    /// Switching between the two deletes the other mode's rules.
     fn ufw_commands(&self) -> Vec<ManagedCommand> {
         let (add, stale) = self.ufw_rules();
-        let c = &self.cfg;
+        let mode = if opens_public_ports(&self.cfg) {
+            "a site is public"
+        } else {
+            "every site is on the tailnet"
+        };
+        let deferred = self.fences_tailnet_sites();
         let adds = add.iter().map(|(rule, comment)| {
             ManagedCommand::new(
                 format!("firewall {rule} (caddy)"),
-                format!(
-                    "! command -v ufw >/dev/null 2>&1 || \
-                     ufw show added 2>/dev/null | grep -wF {} >/dev/null",
-                    shell_escape(rule)
-                ),
-                format!("ufw {rule}{comment} >/dev/null"),
+                Self::ufw_has(rule),
+                if deferred {
+                    "__caddy_fence_pending=1 # opened after the guarded reload below".into()
+                } else {
+                    format!("ufw {rule}{comment} >/dev/null")
+                },
             )
         });
         // Only the exact line caddy added (`-x`: a user's commented rule on
@@ -500,19 +667,119 @@ impl CaddyModule {
             .filter(|(rule, _)| !self.firewall_allows.contains(rule))
             .map(|(rule, comment)| {
                 ManagedCommand::new(
-                    format!("firewall remove {rule} (caddy, listen = {:?})", c.listen),
+                    format!("firewall remove {rule} (caddy, {mode})"),
                     format!(
                         "! command -v ufw >/dev/null 2>&1 || \
                          ! ufw show added 2>/dev/null | grep -xF {} >/dev/null",
                         shell_escape(&format!("ufw {rule}{comment}"))
                     ),
-                    format!("ufw delete {rule} >/dev/null"),
+                    // Mixed mode: the tailnet rules stay until the fence is loaded.
+                    if deferred {
+                        "__caddy_fence_pending=1 # removed after the guarded reload below".into()
+                    } else {
+                        format!("ufw delete {rule} >/dev/null")
+                    },
                 )
             });
         adds.chain(deletes).collect()
     }
 
-    /// The ufw rules for the configured `listen` (rule, its comment clause),
+    /// True when `rule` is added, or there is no ufw.
+    fn ufw_has(rule: &str) -> String {
+        format!(
+            "! command -v ufw >/dev/null 2>&1 || \
+             ufw show added 2>/dev/null | grep -wF {} >/dev/null",
+            shell_escape(rule)
+        )
+    }
+
+    /// Public ports beside a tailnet site: the site's 403 fence lives in
+    /// the Caddyfile, so the ports may only open once it is loaded.
+    fn fences_tailnet_sites(&self) -> bool {
+        let c = &self.cfg;
+        opens_public_ports(c) && c.sites.iter().any(|s| site_listen(c, s) == "tailnet")
+    }
+
+    /// The public `ufw allow`s, for after the guarded reload (which exits
+    /// before this on a failed validation, leaving the ports closed).
+    fn deferred_ufw_adds(&self) -> String {
+        let mut s = String::from("\n# public ports, now that the tailnet fence is loaded\n");
+        for (rule, comment) in self.ufw_rules().0 {
+            s.push_str(&format!(
+                "if ! {{ {}; }}; then ufw {rule}{comment} >/dev/null; \
+                 printf 'CHANGED: %s\\n' {}; fi\n",
+                Self::ufw_has(&rule),
+                shell_escape(&format!("firewall {rule} (caddy)"))
+            ));
+        }
+        for (rule, comment) in self.ufw_rules().1 {
+            if self.firewall_allows.contains(&rule) {
+                continue;
+            }
+            s.push_str(&format!(
+                "if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -xF {} >/dev/null; \
+                 then ufw delete {rule} >/dev/null; printf 'CHANGED: %s\\n' {}; fi\n",
+                shell_escape(&format!("ufw {rule}{comment}")),
+                shell_escape(&format!("firewall remove {rule} (caddy)"))
+            ));
+        }
+        s
+    }
+
+    /// (public, tailnet) ufw rules, whichever mode is current.
+    fn public_and_tailnet_rules(&self) -> (Vec<UfwRule>, Vec<UfwRule>) {
+        let (a, b) = self.ufw_rules();
+        if opens_public_ports(&self.cfg) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// Rollback from mixed mode: the restored Caddyfile may have no fence,
+    /// so before it loads, the tailnet keeps 443 and the public ports close
+    /// (fail closed; the next apply reopens them). [firewall] ports stay.
+    fn rollback_to_tailnet(&self) -> String {
+        let (public, tailnet) = self.public_and_tailnet_rules();
+        let mut s = String::from(
+            "\n# public ports closed: the restored config may have no tailnet fence\n",
+        );
+        for (rule, comment) in tailnet {
+            s.push_str(&format!(
+                "if ! {{ {}; }}; then ufw {rule}{comment} >/dev/null; fi\n",
+                Self::ufw_has(&rule)
+            ));
+        }
+        for (rule, _) in public
+            .iter()
+            .filter(|(rule, _)| !self.firewall_allows.contains(rule))
+        {
+            s.push_str(&format!(
+                "if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -xF {} >/dev/null; \
+                 then ufw delete {rule} >/dev/null; printf 'CHANGED: %s\\n' {}; fi\n",
+                shell_escape(&format!("ufw {rule}")),
+                shell_escape(&format!("firewall closed {rule} (caddy rollback)"))
+            ));
+        }
+        s
+    }
+
+    /// Removal (no Caddyfile left after rollback): the tailscale0 rules
+    /// [`Self::rollback_to_tailnet`] may have added go too.
+    fn removal_drops_tailnet_rules(&self) -> String {
+        let mut s = format!("\nif ! [ -f {CADDYFILE} ]; then\n");
+        for (rule, comment) in self.public_and_tailnet_rules().1 {
+            s.push_str(&format!(
+                "  if command -v ufw >/dev/null 2>&1 && ufw show added 2>/dev/null | grep -xF {} >/dev/null; \
+                 then ufw delete {rule} >/dev/null; fi\n",
+                shell_escape(&format!("ufw {rule}{comment}"))
+            ));
+        }
+        s.push_str("fi\n");
+        s
+    }
+
+    /// The ufw rules for the sites' `listen` (rule, its comment clause),
     /// then the other mode's, which are stale.
     fn ufw_rules(&self) -> (Vec<UfwRule>, Vec<UfwRule>) {
         let c = &self.cfg;
@@ -534,10 +801,10 @@ impl CaddyModule {
                 " comment 'anvil caddy'",
             )
         });
-        if c.listen == "tailnet" {
-            (tailnet.to_vec(), public.to_vec())
-        } else {
+        if opens_public_ports(c) {
             (public.to_vec(), tailnet.to_vec())
+        } else {
+            (tailnet.to_vec(), public.to_vec())
         }
     }
 
@@ -605,11 +872,12 @@ impl CaddyModule {
                 // nothing after it runs.
                 + &format!("__caddy_fail=0; if [ -f {CADDYFILE} ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
                      if ! systemctl is-active --quiet caddy || [ \"${{__caddy_restart:-0}}\" = 1 ]; \
-                     then systemctl restart caddy || __caddy_fail=1; \
+                     then systemctl restart caddy && __caddy_did=1 || __caddy_fail=1; \
                      elif ! declare -p __creates >/dev/null 2>&1 \
-                     || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ]; \
-                     then systemctl reload caddy || systemctl restart caddy || __caddy_fail=1; fi; \
-                     else systemctl disable --now caddy >/dev/null 2>&1 || true; fi")
+                     || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ] \
+                     || [ \"${{__caddy_fence_pending:-0}}\" = 1 ]; \
+                     then {{ systemctl reload caddy || systemctl restart caddy; }} && __caddy_did=1 || __caddy_fail=1; fi; \
+                     else systemctl disable --now caddy >/dev/null 2>&1 || true; rm -f {LOADED_STAMP}; fi")
                 + &(if self.uses_tailscale_certs() {
                     Self::tailscaled_restart()
                 } else {
@@ -618,6 +886,11 @@ impl CaddyModule {
                      || __caddy_fail=1; fi"
                         .to_string()
                 })
+                // Record what caddy now runs (the probe compares it).
+                // A failure drops it: caddy may run a file the guard reverts.
+                + &format!("; if [ \"$__caddy_fail\" = 0 ] && [ \"${{__caddy_did:-0}}\" = 1 ]; then \
+                     __s={LOADED_STAMP}; {{ mkdir -p \"${{__s%/*}}\" && sha256sum < {CADDYFILE} | cut -d' ' -f1 > \"$__s\"; }} || true; \
+                     elif [ \"$__caddy_fail\" = 1 ]; then rm -f {LOADED_STAMP}; fi")
                 + "; [ \"$__caddy_fail\" = 0 ]",
         }
     }
@@ -635,6 +908,31 @@ impl Module for CaddyModule {
         }
         for c in self.ufw_commands() {
             decl = decl.command(c);
+        }
+        // An apply stopped between the write and the reload leaves the new
+        // policy (a tailnet fence, a revoked certificate) on disk only: drift
+        // until caddy has loaded it.
+        decl = decl.command(ManagedCommand::new(
+            "caddy runs the Caddyfile on disk",
+            format!(
+                "! [ -f {CADDYFILE} ] || [ \"$(sha256sum < {CADDYFILE} | cut -d' ' -f1)\" = \"$(cat {LOADED_STAMP} 2>/dev/null)\" ]"
+            ),
+            "__caddy_fence_pending=1 # reloaded by the guarded reload below",
+        ));
+        if self.fences_tailnet_sites() {
+            decl = decl.after_apply(self.deferred_ufw_adds());
+        }
+        // Any tailnet site (the host may still run mixed mode's public rules,
+        // which the configured mode no longer declares).
+        if self
+            .cfg
+            .sites
+            .iter()
+            .any(|s| site_listen(&self.cfg, s) == "tailnet")
+        {
+            decl = decl
+                .rollback_first(self.rollback_to_tailnet())
+                .rollback_script(self.removal_drops_tailnet_rules());
         }
         // Its ports are caddy's in the host's record too (#51): a dropped
         // `[[firewall.allow]]` for the same port is then not deleted.
@@ -772,6 +1070,8 @@ mod tests {
             tls: "acme".into(),
             dns_provider: None,
             dns_token: None,
+            listen: None,
+            client_auth: None,
         }
     }
 
@@ -1156,9 +1456,13 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         );
         for c in m.ufw_commands() {
             script.push_str(&format!(
-                "if ! {{ {}; }}; then {}; fi\n",
+                "if ! {{ {}; }}; then\n{}\nfi\n",
                 c.detect, c.converge
             ));
+        }
+        if m.fences_tailnet_sites() {
+            // Its CHANGED lines to /dev/null; the stub reports on fd 3.
+            script.push_str(&format!("{{ {}\n}} >/dev/null\n", m.deferred_ufw_adds()));
         }
         let out = std::process::Command::new("bash")
             .args(["-euo", "pipefail", "-c", &script])
@@ -1432,6 +1736,568 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         c.listen = "tailnet".into();
         c.sites[0].domain = "n1.tail1.ts.net".into();
         c.sites[0].tls = "tailscale".into();
+    }
+
+    /// A tailnet site beside the default (public) one.
+    fn mixed(c: &mut CaddySection) {
+        let mut t = site("n1.tail1.ts.net", "127.0.0.1:5555");
+        t.tls = "tailscale".into();
+        t.listen = Some("tailnet".into());
+        c.sites.push(t);
+    }
+
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBAgME\nBQYH\n-----END CERTIFICATE-----\n";
+    const FP: &str = "3f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8";
+
+    fn gated(open: &[&str], fingerprints: &[&str]) -> impl FnOnce(&mut CaddySection) {
+        let open: Vec<String> = open.iter().map(|p| p.to_string()).collect();
+        let fps: Vec<String> = fingerprints.iter().map(|p| p.to_string()).collect();
+        move |c| {
+            c.sites[0].client_auth = Some(CaddyClientAuth {
+                ca: PEM.into(),
+                open_paths: open,
+                allowed_fingerprints: (!fps.is_empty()).then_some(fps),
+            });
+        }
+    }
+
+    /// The site's block in the Caddyfile.
+    fn site_block(f: &str, domain: &str) -> String {
+        let start = f.find(&format!("\n{domain} {{\n")).expect("site");
+        let rest = &f[start + 1..];
+        rest[..rest.find("\n}\n").expect("end") + 3].to_string()
+    }
+
+    #[test]
+    fn open_paths_ask_for_a_cert_and_refuse_certless_requests_elsewhere() {
+        let f = module(gated(
+            &["/realms/*/protocol/openid-connect/certs", "/health"],
+            &[],
+        ))
+        .caddyfile();
+        let b = site_block(&f, "git.example.com");
+        assert!(
+            b.contains(
+                "\ttls {\n\t\tclient_auth {\n\t\t\tmode verify_if_given\n\
+                 \t\t\ttrust_pool inline {\n\t\t\t\ttrust_der MIIBAgMEBQYH\n\t\t\t}\n\t\t}\n\t}\n"
+            ),
+            "{b}"
+        );
+        // No certificate leaves Caddy's fingerprint at the hash of zero bytes,
+        // never empty: presence means a value that is not that hash.
+        assert!(
+            b.contains(&format!(
+                "\t@anvil_nocert {{\n\
+                 \t\tnot path /realms/*/protocol/openid-connect/certs /health\n\
+                 \t\tnot {{\n\
+                 \t\t\tvars_regexp {{http.request.tls.client.fingerprint}} .\n\
+                 \t\t\tnot vars {{http.request.tls.client.fingerprint}} {NO_CERT_FINGERPRINT}\n\
+                 \t\t}}\n\t}}\n"
+            )),
+            "{b}"
+        );
+        let Some((_, route)) = b.split_once("\troute {\n") else {
+            panic!("{b}");
+        };
+        assert!(
+            route.starts_with("\t\trespond @anvil_nocert 403\n\t\treverse_proxy "),
+            "{b}"
+        );
+        assert_eq!(
+            NO_CERT_FINGERPRINT,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn without_open_paths_the_handshake_requires_a_cert() {
+        let b = site_block(&module(gated(&[], &[])).caddyfile(), "git.example.com");
+        assert!(b.contains("\t\t\tmode require_and_verify\n"), "{b}");
+        // Still checked per request: the handshake is chosen by SNI, the
+        // site by Host, and the two need not name the same site.
+        assert!(b.contains("\t@anvil_nocert {\n\t\tnot {\n"), "{b}");
+        assert!(!b.contains("not path"), "{b}");
+        assert!(b.contains("\t\trespond @anvil_nocert 403\n"), "{b}");
+    }
+
+    #[test]
+    fn the_cert_check_runs_after_the_ip_fences_and_before_auth() {
+        let b = site_block(
+            &module(|c| {
+                gated(&["/health"], &[])(c);
+                c.sites[0].allow = vec!["192.0.2.0/24".into()];
+                c.sites[0].basic_auth = Some(CaddyBasicAuth {
+                    user: "u".into(),
+                    password_hash: HASH.into(),
+                });
+            })
+            .caddyfile(),
+            "git.example.com",
+        );
+        let at = |n: &str| b.find(n).unwrap_or_else(|| panic!("{n}: {b}"));
+        assert!(at("respond @anvil_denied 403") < at("respond @anvil_nocert 403"));
+        assert!(at("respond @anvil_nocert 403") < at("\t\timport /etc/caddy/anvil-auth/"));
+    }
+
+    #[test]
+    fn every_certificate_in_ca_is_trusted() {
+        let two = format!("{PEM}{}", PEM.replace("MIIBAgME\nBQYH", "MIIC"));
+        let b = site_block(
+            &module(|c| {
+                gated(&[], &[])(c);
+                c.sites[0].client_auth.as_mut().expect("set").ca = two;
+            })
+            .caddyfile(),
+            "git.example.com",
+        );
+        assert!(b.contains("\t\t\t\ttrust_der MIIBAgMEBQYH MIIC\n"), "{b}");
+    }
+
+    #[test]
+    fn allowed_fingerprints_replace_the_presence_check() {
+        let upper = FP.to_ascii_uppercase();
+        let colons: Vec<String> = upper
+            .as_bytes()
+            .chunks(2)
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        let listed = format!("sha256:{}", colons.join(":"));
+        for open in [&["/health"][..], &[]] {
+            let b = site_block(
+                &module(gated(open, &[listed.as_str()])).caddyfile(),
+                "git.example.com",
+            );
+            assert!(
+                b.contains(&format!(
+                    "\t\tnot vars {{http.request.tls.client.fingerprint}} {FP}\n"
+                )),
+                "normalized to lowercase hex: {b}"
+            );
+            assert!(!b.contains("vars_regexp"), "{b}");
+            assert!(b.contains("\t\trespond @anvil_nocert 403\n"), "{b}");
+        }
+    }
+
+    #[test]
+    fn an_empty_fingerprint_list_admits_no_certificate() {
+        // Deleting the last line revokes the last device; it must not fall
+        // back to "any certificate the CA signed" (an omitted list).
+        for (open, path) in [
+            (vec!["/health".to_string()], "\t\tnot path /health\n"),
+            (vec![], ""),
+        ] {
+            let b = site_block(
+                &module(|c| {
+                    c.sites[0].client_auth = Some(CaddyClientAuth {
+                        ca: PEM.into(),
+                        open_paths: open,
+                        allowed_fingerprints: Some(vec![]),
+                    });
+                })
+                .caddyfile(),
+                "git.example.com",
+            );
+            assert!(
+                b.contains(&format!("\t@anvil_nocert {{\n{path}\t\tpath *\n\t}}\n")),
+                "{b}"
+            );
+            assert!(!b.contains("vars"), "{b}");
+        }
+    }
+
+    #[test]
+    fn public_ports_open_only_after_the_fence_is_loaded() {
+        let m = module(mixed);
+        let d = m.declaration();
+        let apply = d.render_apply();
+        let reload = apply.find("caddy validate").expect("guarded reload");
+        for rule in ["allow 80/tcp", "allow 443/tcp", "allow 443/udp"] {
+            let add = format!("ufw {rule} >/dev/null");
+            let at = apply.find(&add).unwrap_or_else(|| panic!("{add}"));
+            assert!(at > reload, "{rule} opened before the fence: {apply}");
+        }
+        // Still drift in the probe while closed.
+        assert!(d.render_probe().contains("allow 443/tcp"));
+        // All public: nothing to fence, the order stays as it was.
+        let apply = module(|_| {}).declaration().render_apply();
+        assert!(
+            apply.find("ufw allow 443/tcp >/dev/null").expect("add")
+                < apply.find("caddy validate").expect("reload")
+        );
+    }
+
+    #[test]
+    fn a_retry_after_an_interrupted_mixed_apply_reloads_before_opening() {
+        // The fenced Caddyfile is on disk but was never loaded: this run
+        // changes no file, caddy is active, the public rules are missing.
+        let m = module(mixed);
+        let d = m.declaration();
+        let add = d
+            .commands
+            .iter()
+            .find(|c| c.describe == "firewall allow 443/tcp (caddy)")
+            .expect("public add");
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("Caddyfile");
+        std::fs::write(&f, "x").unwrap();
+        let reload = m
+            .reload_guard()
+            .reload
+            .replace(CADDYFILE, &f.to_string_lossy());
+        let run = |pre: &str| {
+            let script = format!(
+                "exec 3>&1\nsystemctl() {{ case \"$1\" in is-active) return 0 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n\
+                 __creates=(); __reverts=()\n{pre}\n{reload}\n"
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(run(&add.converge).contains("systemctl reload caddy\n"));
+        assert!(!run(":").contains("systemctl reload caddy"));
+    }
+
+    #[test]
+    fn rollback_of_a_mixed_config_leaves_caddy_on_the_tailnet() {
+        // The restored Caddyfile may predate the fence: the shared ports close
+        // first, and the tailnet keeps 443 until the next apply.
+        let m = module(mixed);
+        let rb = m.declaration().render_rollback();
+        let close = rb.find("ufw delete allow 443/tcp").expect("close");
+        assert!(
+            close
+                < rb.find("# rollback: /etc/caddy/Caddyfile")
+                    .expect("restore")
+        );
+        let public = ["ufw allow 80/tcp", "ufw allow 443/tcp", "ufw allow 443/udp"];
+        let run = |m: &CaddyModule| {
+            let script = format!(
+                "ufw() {{ if [ \"$1 $2\" = 'show added' ]; then printf '%s\\n' {}; else echo \"ufw $*\" >&3; fi; }}\n\
+                 exec 3>&1\n{{ {}\n}} >/dev/null\n",
+                public.map(shell_escape).join(" "),
+                m.declaration().rollback_first.expect("rollback_first")
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(
+            run(&m),
+            "ufw allow in on tailscale0 to any port 443 proto tcp comment anvil caddy\n\
+             ufw allow in on tailscale0 to any port 443 proto udp comment anvil caddy\n\
+             ufw delete allow 80/tcp\nufw delete allow 443/tcp\nufw delete allow 443/udp\n"
+        );
+        // A port [firewall] declares stays open.
+        let kept = module(mixed).firewall_allows(&[WallRule {
+            port: "443".into(),
+            proto: Some("tcp".into()),
+            from: None,
+            comment: None,
+        }]);
+        assert!(!run(&kept).contains("ufw delete allow 443/tcp"));
+        // All on the tailnet now (the host may still have mixed mode's rules):
+        // the same close. All public: rollback leaves ufw alone.
+        assert!(run(&module(tailnet)).contains("ufw delete allow 443/tcp\n"));
+        assert!(module(|_| {}).declaration().rollback_first.is_none());
+    }
+
+    #[test]
+    fn a_caddyfile_caddy_has_not_loaded_is_drift() {
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, stamp) = (dir.join("Caddyfile"), dir.join("loaded"));
+        let paths = |s: &str| {
+            s.replace(CADDYFILE, &file.to_string_lossy())
+                .replace(LOADED_STAMP, &stamp.to_string_lossy())
+        };
+        let bash = |s: &str| {
+            std::process::Command::new("bash")
+                .args(["-c", &format!("exec 3>&1\nsystemctl() {{ case \"$1\" in is-active) return 0 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n__creates=(); __reverts=()\n{s}\n")])
+                .output()
+                .unwrap()
+        };
+        let m = module(mixed);
+        let d = m.declaration();
+        let loaded = d
+            .commands
+            .iter()
+            .find(|c| c.describe == "caddy runs the Caddyfile on disk")
+            .expect("probe-visible");
+        std::fs::write(&file, "new").unwrap();
+        std::fs::write(&stamp, "old\n").unwrap();
+        assert!(
+            !bash(&paths(&loaded.detect)).status.success(),
+            "never loaded: drift"
+        );
+        // The retry: the converge forces the reload, which records the load.
+        let reload = paths(&m.reload_guard().reload);
+        let out = bash(&format!("{}\n{reload}", loaded.converge));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("systemctl reload caddy\n"));
+        assert!(
+            bash(&paths(&loaded.detect)).status.success(),
+            "loaded: aligned"
+        );
+        // No reload, no record.
+        std::fs::remove_file(&stamp).unwrap();
+        bash(&reload);
+        assert!(!stamp.exists());
+        // caddy loaded the new file but the reload failed after it (here
+        // tailscaled's restart): the guard restores the old file and nothing
+        // reloads caddy, so the old stamp must not vouch for that file.
+        std::fs::write(&stamp, "old\n").unwrap();
+        let out = std::process::Command::new("bash")
+            .args(["-c", &format!(
+                "systemctl() {{ case \"$1\" in is-active) return 0 ;; --no-block) return 1 ;; esac; }}\n\
+                 __creates=({TAILSCALED_DROPIN}); __reverts=(); __caddy_ts_gone=1\nif {{ {reload}\n}}; then exit 0; else exit 1; fi"
+            )])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the guard fails");
+        assert!(!stamp.exists(), "a failed reload drops the stamp");
+        // Every mode has it: a certificate dropped from a site's list is
+        // revoked only once caddy loads the file.
+        for m in [module(|_| {}), module(tailnet)] {
+            let d = m.declaration();
+            let c = d.commands.iter().find(|c| c.describe.contains("on disk"));
+            assert!(!bash(&paths(&c.expect("every mode").detect))
+                .status
+                .success());
+        }
+    }
+
+    #[test]
+    fn removing_a_mixed_caddy_takes_its_tailnet_rules_too() {
+        let tail = module(mixed)
+            .declaration()
+            .rollback
+            .expect("rollback script");
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-rm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Caddyfile");
+        let mine = [
+            "ufw allow in on tailscale0 to any port 443 proto tcp comment 'anvil caddy'",
+            "ufw allow in on tailscale0 to any port 443 proto udp comment 'anvil caddy'",
+        ];
+        let run = || {
+            let s = format!(
+                "ufw() {{ if [ \"$1 $2\" = 'show added' ]; then printf '%s\\n' {}; else echo \"ufw $*\" >&3; fi; }}\n\
+                 exec 3>&1\n{{ {}\n}} >/dev/null\n",
+                mine.map(shell_escape).join(" "),
+                tail.replace(CADDYFILE, &file.to_string_lossy())
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &s])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(
+            run(),
+            "ufw delete allow in on tailscale0 to any port 443 proto tcp\n\
+             ufw delete allow in on tailscale0 to any port 443 proto udp\n"
+        );
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(run(), "", "a rollback that restored a Caddyfile keeps them");
+    }
+
+    #[test]
+    fn entering_mixed_mode_keeps_the_tailnet_rules_until_the_fence_loads() {
+        let m = module(mixed);
+        let apply = m.declaration().render_apply();
+        let reload = apply.find("caddy validate").expect("guard");
+        let del = apply
+            .find("ufw delete allow in on tailscale0 to any port 443 proto tcp")
+            .expect("tailnet rule removed");
+        assert!(del > reload, "removed before the fence loaded");
+        let mine = "ufw allow in on tailscale0 to any port 443 proto tcp comment 'anvil caddy'";
+        assert!(run_ufw(&m, &[mine])
+            .contains("ufw delete allow in on tailscale0 to any port 443 proto tcp\n"));
+    }
+
+    #[test]
+    fn client_auth_shares_the_site_tls_block() {
+        let f = module(|c| {
+            tailnet(c);
+            gated(&["/health"], &[])(c);
+        })
+        .caddyfile();
+        let b = site_block(&f, "n1.tail1.ts.net");
+        assert_eq!(b.matches("\ttls {").count(), 1, "{b}");
+        assert!(
+            b.contains("\ttls {\n\t\tget_certificate tailscale\n\t\tclient_auth {\n"),
+            "{b}"
+        );
+        let dns = site_block(
+            &module(|c| {
+                c.sites[0].tls = "dns".into();
+                c.sites[0].dns_provider = Some("infomaniak".into());
+                c.sites[0].dns_token = Some("t".into());
+                gated(&["/health"], &[])(c);
+            })
+            .caddyfile(),
+            "git.example.com",
+        );
+        assert_eq!(dns.matches("\ttls {").count(), 1, "{dns}");
+        assert!(
+            dns.contains("\t\tdns infomaniak {env.INFOMANIAK_API_TOKEN}\n\t\tclient_auth {\n"),
+            "{dns}"
+        );
+        // Sites without client_auth render as before.
+        for m in [module(|_| {}), module(tailnet)] {
+            assert!(!m.caddyfile().contains("client_auth"));
+        }
+    }
+
+    #[test]
+    fn client_auth_is_validated() {
+        let check = |ca: &str, open: &[&str], fps: &[&str]| {
+            let mut s = site("id.example.com", "127.0.0.1:1");
+            s.client_auth = Some(CaddyClientAuth {
+                ca: ca.into(),
+                open_paths: open.iter().map(|p| p.to_string()).collect(),
+                allowed_fingerprints: Some(fps.iter().map(|p| p.to_string()).collect()),
+            });
+            validate_client_auth(&s).map_err(|e| e.to_string())
+        };
+        let fp = format!("sha256:{FP}");
+        check(PEM, &["/realms/*/protocol/openid-connect/token"], &[&fp]).unwrap();
+        let rejects = |r: std::result::Result<(), String>, needle: &str| {
+            let e = r.expect_err(needle);
+            assert!(e.contains(needle), "{needle}: {e}");
+        };
+        for bad in [
+            "",
+            "not a pem",
+            "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+            "-----BEGIN PRIVATE KEY-----\nMIIBAgME\n-----END PRIVATE KEY-----\n",
+        ] {
+            rejects(check(bad, &[], &[]), "client_auth.ca");
+        }
+        for bad in [
+            "realms/x", "/*", "*", "/%*", "/*/%*/", "/a b", "/a\"b", "/{x}", "/a;b",
+        ] {
+            rejects(check(PEM, &[bad], &[]), "client_auth.open_paths");
+        }
+        let empty_hash = format!("sha256:{NO_CERT_FINGERPRINT}");
+        for bad in [
+            FP,
+            "sha256:abc",
+            "sha1:00",
+            &format!("sha256:{}", "z".repeat(64)),
+            empty_hash.as_str(),
+        ] {
+            rejects(check(PEM, &[], &[bad]), "client_auth.allowed_fingerprints");
+        }
+    }
+
+    fn public_site(domain: &str) -> CaddySite {
+        let mut s = site(domain, "127.0.0.1:8080");
+        s.listen = Some("public".into());
+        s
+    }
+
+    #[test]
+    fn a_tailnet_site_beside_a_public_one_is_fenced_in_caddy() {
+        // ufw cannot tell two sites on one port apart: the public ports open,
+        // and caddy itself refuses the tailnet site to every other address.
+        let m = module(|c| {
+            mixed(c);
+            c.sites[1].allow = vec!["100.101.102.103".into()];
+        });
+        let apply = m.declaration().render_apply();
+        assert!(
+            apply.contains("ufw allow 443/tcp >/dev/null"),
+            "public ports open"
+        );
+        assert!(
+            !apply.contains(
+                "ufw allow in on tailscale0 to any port 443 proto tcp comment 'anvil caddy' >"
+            ),
+            "no tailnet-only rule is added"
+        );
+        assert_eq!(
+            m.declaration().owns,
+            ["ufw:allow 80/tcp", "ufw:allow 443/tcp", "ufw:allow 443/udp"]
+        );
+        let f = m.caddyfile();
+        let Some((public, tail)) = f.split_once("\nn1.tail1.ts.net {\n") else {
+            panic!("{f}");
+        };
+        assert!(
+            !public.contains("anvil_offnet"),
+            "the public site is open: {f}"
+        );
+        assert!(
+            tail.contains(&format!("\t@anvil_offnet not remote_ip {TAILNET_RANGES}\n")),
+            "{f}"
+        );
+        // The fence is the route's first handler: before allow, auth and proxy.
+        let Some((_, route)) = tail.split_once("\troute {\n") else {
+            panic!("{f}");
+        };
+        assert!(
+            route.starts_with("\t\trespond @anvil_offnet 403\n\t\trespond @anvil_denied 403\n"),
+            "{f}"
+        );
+    }
+
+    #[test]
+    fn sites_all_on_the_tailnet_keep_ufw_as_the_fence() {
+        // [caddy] public, but its only site is on the tailnet: exactly what
+        // listen = "tailnet" renders (no public port, no caddy-side fence).
+        let per_site = module(|c| {
+            tailnet(c);
+            c.listen = "public".into();
+            c.sites[0].listen = Some("tailnet".into());
+        });
+        let whole = module(tailnet);
+        assert_eq!(per_site.declaration().owns, whole.declaration().owns);
+        assert_eq!(per_site.caddyfile(), whole.caddyfile());
+        // Configs without a per-site listen render as before: no fence.
+        for m in [whole, module(|_| {})] {
+            assert!(!m.caddyfile().contains("anvil_offnet"));
+        }
+    }
+
+    #[test]
+    fn a_public_site_opens_the_public_ports_under_a_tailnet_default() {
+        let m = module(|c| {
+            tailnet(c);
+            c.sites.push(public_site("www.example.com"));
+        });
+        assert_eq!(
+            m.declaration().owns,
+            ["ufw:allow 80/tcp", "ufw:allow 443/tcp", "ufw:allow 443/udp"]
+        );
+        let f = m.caddyfile();
+        let Some((tail, public)) = f.split_once("\nwww.example.com {\n") else {
+            panic!("{f}");
+        };
+        assert!(tail.contains("respond @anvil_offnet 403"), "{f}");
+        assert!(!public.contains("anvil_offnet"), "{f}");
+    }
+
+    #[test]
+    fn a_public_site_removes_the_tailscale0_rules() {
+        let added = [
+            "ufw allow in on tailscale0 to any port 443 proto tcp comment 'anvil caddy'",
+            "ufw allow in on tailscale0 to any port 443 proto udp comment 'anvil caddy'",
+        ];
+        let m = module(|c| {
+            tailnet(c);
+            c.sites.push(public_site("www.example.com"));
+        });
+        let calls = run_ufw(&m, &added);
+        for proto in ["tcp", "udp"] {
+            let rule = format!("ufw delete allow in on tailscale0 to any port 443 proto {proto}\n");
+            assert!(calls.contains(&rule), "{rule}: {calls}");
+        }
     }
 
     #[test]

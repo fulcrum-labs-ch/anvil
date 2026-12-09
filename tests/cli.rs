@@ -64,10 +64,20 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
         &shim,
         format!(
             "#!/usr/bin/env bash\n__in=$(cat)\n\
+             __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __lk=locked; case \"$(printf '%s\\n' \"$__in\" | sed -n 3p)\" in 'flock -w '*) __lk=bounded ;; esac; __in=$(printf '%s\\n' \"$__in\" | sed 1,3d) ;; esac\n\
              __reg=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil registry: //p' | head -n 1)\n\
-             if [ -n \"$__reg\" ]; then\n\
+             __k=$__reg; [ -n \"$__k\" ] || case \"$__in\" in 'set +e'*) __k=rollback ;; *__manifest=*) __k=apply ;; *) __k=probe ;; esac\n\
+             __full=$__in; __combined=; case \"$__in\" in *'# anvil registry: record'*__manifest=*) __combined=1; __in=$(printf '%s\\n' \"$__in\" | sed '1,/^)$/d') ;; esac\n\
+             if [ -n \"$__combined\" ]; then\n\
+             {{ printf 'record %s\\n' \"$__lk\"; printf 'apply %s\\n' \"$__lk\"; }} >> \"$(dirname \"$0\")/locks\"\n\
+             printf 'record\\n' >> \"$(dirname \"$0\")/registry\"\n\
+             [ \"${{FAKE_REGISTRY:-}}\" = body ] || {{ echo 'anvil-registry: done'; __reg=; }}\n\
+             elif [ -n \"$__reg\" ]; then\n\
+             printf '%s %s\\n' \"$__k\" \"$__lk\" >> \"$(dirname \"$0\")/locks\"\n\
              printf '%s\\n' \"$__reg\" >> \"$(dirname \"$0\")/registry\"\n\
              [ \"${{FAKE_REGISTRY:-}}\" = body ] || {{ echo 'anvil-registry: done'; exit 0; }}\n\
+             else\n\
+             printf '%s %s\\n' \"$__k\" \"$__lk\" >> \"$(dirname \"$0\")/locks\"\n\
              fi\n{body}\n"
         ),
     )
@@ -2255,6 +2265,10 @@ fn every_example_config_validates() {
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             )
             .env("FORGEJO_ADMIN_PASSWORD", "test-only")
+            .env("FK_DB_PASSWORD", "test-only") // examples/ferriskey.toml
+            .env("FK_ADMIN_PASSWORD", "test-only")
+            .env("FK_SECRETS_KEY", "test-only")
+            .env("INFOMANIAK_API_TOKEN", "test-only")
             .env(
                 "GITHUB_APP_KEY", // examples/github-runner-ephemeral.toml
                 "-----BEGIN RSA PRIVATE KEY-----\ntest-only\n-----END RSA PRIVATE KEY-----",
@@ -2810,7 +2824,7 @@ fn listing_shim(
         &format!(
             "log=\"$(dirname \"$0\")/log\"\n\
              case \"$__reg\" in\n\
-             record) echo record >> \"$log\"; {record} ;;\n\
+             record) echo record >> \"$log\"; {record}; if [ -n \"$__combined\" ]; then echo apply >> \"$log\"; {module}; fi ;;\n\
              hashes) echo hashes >> \"$log\"; {hashes} ;;\n\
              list) echo list >> \"$log\"; {list} ;;\n\
              delete) echo \"delete $(printf '%s\\n' \"$__in\" | sed -n \"s/.* = '\\([0-9a-f]*\\)' ].*/\\1/p\")\" >> \"$log\"; \
@@ -2866,6 +2880,9 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
     for (test, record) in [
         ("rec-fail-exit", "echo 'read-only file system' >&2; exit 1"),
         ("rec-fail-nodone", "exit 0"),
+        // Stdout without the done line is still a failed record: output
+        // alone must not be read as the record half having finished.
+        ("rec-fail-stdout", "echo 'half-written'; exit 1"),
     ] {
         let (code, v, log) = run(test, "echo 'DRIFTED: x'", record, &[]);
         assert_eq!(code, Some(1), "{test}");
@@ -2880,6 +2897,33 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
             "{reason}"
         );
     }
+    // Record and apply go as one script: a timeout cannot tell whether the
+    // host recorded and applied it, so the reason must not claim it did not.
+    let (code, v, _) = run(
+        "rec-timeout",
+        "echo 'DRIFTED: x'",
+        "sleep 5",
+        &["--timeout", "2"],
+    );
+    assert_eq!(code, Some(1));
+    let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("outcome unknown") && !reason.contains("could not record it"),
+        "{reason}"
+    );
+    assert_eq!(
+        reason.matches("ssh transport failed").count(),
+        1,
+        "{reason}"
+    );
+    // ssh's own transport failure (exit 255) is no answer from the host either.
+    let (code, v, _) = run("rec-ssh-255", "echo 'DRIFTED: x'", "exit 255", &[]);
+    assert_eq!(code, Some(1));
+    let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("outcome unknown") && !reason.contains("could not record it"),
+        "{reason}"
+    );
     let (_, v, _) = run("rec-nodone-reason", "echo 'DRIFTED: x'", "exit 0", &[]);
     let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
     assert!(
@@ -3371,7 +3415,7 @@ fn left_rollback_shim_v(
              run) echo run >> \"$log\"; {run} ;;\n\
              forget) echo forget >> \"$log\"; [ -z \"${{FAKE_FORGET:-}}\" ] || {{ eval \"$FAKE_FORGET\"; exit; }}; echo 'anvil-registry: done' ;;\n\
              delete) echo delete >> \"$log\"; echo 'anvil-registry: done' ;;\n\
-             record) echo record >> \"$log\"; echo 'anvil-registry: done' ;;\n\
+             record) echo record >> \"$log\"; echo 'anvil-registry: done'; if [ -n \"$__combined\" ]; then echo apply >> \"$log\"; echo 'OK: x'; fi ;;\n\
              *) echo \"rollback $(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\" >> \"$log\"; \
              echo 'CHANGED: x'; echo; echo 'anvil-registry: done' ;;\n\
              esac",
@@ -4450,7 +4494,7 @@ forget) say forget; answer "${FAKE_FORGET:-}"; echo "$ok" ;;
 forget-items)
   item=$(printf '%s\n' "$__in" | sed -n 's|^__i="\$__m/items"/\([0-9a-f]*\)$|\1|p' | tr '\n' ' ' | sed 's/ $//')
   say forget-items; answer "${FAKE_FORGET_ITEMS:-}"; echo "$ok" ;;
-delete|record) say "$__reg"; echo "$ok" ;;
+delete|record) say "$__reg"; echo "$ok"; if [ -n "$__combined" ]; then say apply; echo 'OK: x'; fi ;;
 *) case "$__in" in
    'set +e'*)
      m=$(printf '%s\n' "$__in" | sed -n 's/^# anvil module: //p' | head -n 1)
@@ -4608,6 +4652,52 @@ fn every_connecting_command_lists_an_item_the_config_dropped() {
 
 fn v_str() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+#[test]
+fn only_steps_that_change_the_host_take_its_run_lock() {
+    // #89: apply and every rollback (stored or rendered) wait for another
+    // run's lock; reads and registry bookkeeping do not.
+    let check = |t: &str, want: &[&str]| {
+        let l = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("locks"))
+            .unwrap_or_default();
+        for k in want {
+            assert!(
+                l.lines().any(|x| x.starts_with(&format!("{k} "))),
+                "{t}: {l}"
+            );
+        }
+        // Record and apply go in one script under one bounded lock wait:
+        // a refusal precedes both, and a transport timeout cannot strand
+        // the record (the remote shell outlives a killed ssh) (#89).
+        for x in l.lines() {
+            let (k, s) = x.split_once(' ').unwrap();
+            let want = match k {
+                "record" | "apply" | "run" | "rollback" => "bounded",
+                _ => "open",
+            };
+            assert_eq!(s, want, "{t}: {l}");
+        }
+    };
+    let cfg = compose_cfg("items-lock.toml");
+    let list = items_listing(
+        &[("containers", true)],
+        &[("containers", GIT, true), ("containers", OLD, true)],
+        v_str(),
+    );
+    let env = [("FAKE_LIST", list.as_str())];
+    let args = ["apply", "--remove-apps", "--no-check"];
+    let (code, out, _, _) = items_run("lock-apply", &cfg, &args, &env);
+    assert_eq!(code, Some(0), "{out}");
+    check("lock-apply", &["run", "record", "apply"]);
+    let args = ["rollback", "--only", "containers", "--item", GIT];
+    let (code, out, _, _) = items_run("lock-item", &cfg, &args, &env);
+    assert_eq!(code, Some(0), "{out}");
+    check("lock-item", &["rollback"]);
+    let sshd = one_host_cfg(&tmpdir(), "items-lock-plain.toml");
+    let (code, out, _, _) = items_run("lock-module", &sshd, &["rollback"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    check("lock-module", &["rollback"]);
 }
 
 #[test]
@@ -5425,7 +5515,7 @@ fn real_registry_shim(test: &str) -> (std::ffi::OsString, PathBuf) {
     let body = r#"dir="$(dirname "$0")"
 case "$__reg" in
 run) echo run >> "$dir/log"; echo 'CHANGED: undone'; echo; echo 'anvil-registry: done' ;;
-?*) echo "$__reg" >> "$dir/log"; printf '%s\n' "$__in" | ANVIL_STATE_DIR="$dir/state" bash ;;
+?*) echo "$__reg" >> "$dir/log"; if [ -n "$__combined" ]; then printf '%s\n' "$__full" | sed -n '1,/^)$/p' | ANVIL_STATE_DIR="$dir/state" bash; echo apply >> "$dir/log"; echo 'CHANGED: x'; else printf '%s\n' "$__in" | ANVIL_STATE_DIR="$dir/state" bash; fi ;;
 *) case "$__in" in
    'set +e'*) echo rollback >> "$dir/log"; echo 'CHANGED: x'; echo; echo 'anvil-registry: done' ;;
    *__manifest=*) echo apply >> "$dir/log"; echo 'CHANGED: x' ;;

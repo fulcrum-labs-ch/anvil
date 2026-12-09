@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>FerrisKey, mTLS and OpenBao</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Geist',system-ui,sans-serif;background:#f5f5f5;color:#2d3142;display:flex;justify-content:center;padding:3rem 16px}
+.frame{max-width:1320px;width:100%}
+.eyebrow{font-family:'Geist Mono',monospace;font-size:.66rem;font-weight:500;letter-spacing:.18em;text-transform:uppercase;color:#4f5d75;margin-bottom:.5rem}
+h1{font-family:'Instrument Serif',serif;font-size:2rem;font-weight:400;letter-spacing:-.02em;line-height:1.15;margin-bottom:1.5rem}
+svg{width:100%;min-width:1280px;display:block}
+</style>
+</head>
+<body>
+<div class="frame">
+<p class="eyebrow">target design · PKI first · not implemented</p>
+<h1>FerrisKey behind an mTLS gate; OpenBao issues the device certificates</h1>
+<svg data-diagram="architecture" viewBox="0 0 1280 810" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="idp-title idp-desc">
+<title id="idp-title">FerrisKey behind an mTLS gate; OpenBao issues the device certificates</title>
+<desc id="idp-desc">Your devices reach Caddy on the public IdP host with a client certificate; outside OIDC apps reach only discovery, JWKS and the client-authenticated token endpoints; the internet gets 403 everywhere else. Caddy proxies to FerrisKey on loopback. A tailnet-only OpenBao host runs the PKI engine, whose intermediate is signed by an offline root. Two OpenBao logins reach it: OIDC via FerrisKey for everyday renewal, and userpass with TOTP or a recovery certificate that never depends on FerrisKey, for enrolling new devices and break-glass. The public CA certificate is pasted into the anvil config and deployed as Caddy's trust. KV and SSH engines are optional later additions.</desc>
+<defs>
+<marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+<marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+<marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+<marker id="arrow-green" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2f7d4f"/></marker>
+</defs>
+<rect width="1280" height="810" fill="#f5f5f5"/>
+<rect x="336" y="84" width="520" height="452" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.22)" stroke-dasharray="6,4"/>
+<rect x="350" y="76" width="251.6" height="16" rx="2" fill="#f5f5f5"/>
+<text x="358" y="88" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" letter-spacing="0.14em">IDP HOST · PUBLIC 443 · id.example.com</text>
+<rect x="876" y="84" width="372" height="452" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.22)" stroke-dasharray="6,4"/>
+<rect x="890" y="76" width="183.4" height="16" rx="2" fill="#f5f5f5"/>
+<text x="898" y="88" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" letter-spacing="0.14em">OPENBAO HOST · TAILNET ONLY</text>
+<rect x="616" y="128" width="228" height="352" rx="6" fill="none" stroke="#5a6580" stroke-opacity="0.5" stroke-width="0.8" stroke-dasharray="4,3"/>
+<rect x="630" y="122" width="150" height="12" rx="2" fill="#f5f5f5"/>
+<text x="638" y="131" fill="#5a6580" font-size="7.5" font-family="'Geist Mono',monospace" letter-spacing="0.14em">COMPOSE · 127.0.0.1 ONLY</text>
+<path d="M224 166 H300 Q306 166 306 172 V186 Q306 192 312 192 H384" fill="none" stroke="#2e5aa8" stroke-width="1.3"  marker-end="url(#arrow-link)"/>
+<text x="232" y="158" fill="#2e5aa8" font-size="9" font-family="'Geist Mono',monospace" text-anchor="start" letter-spacing="0.04em">443 + client cert</text>
+<path d="M224 272 H300 Q306 272 306 268 V268 H384" fill="none" stroke="#2f7d4f" stroke-width="1.3"  marker-end="url(#arrow-green)"/>
+<path d="M224 300 H300 Q306 300 306 306 V330 Q306 336 312 336 H384" fill="none" stroke="#2f7d4f" stroke-width="1.3"  marker-end="url(#arrow-green)"/>
+<text x="232" y="264" fill="#2f7d4f" font-size="9" font-family="'Geist Mono',monospace" text-anchor="start" letter-spacing="0.04em">JWKS · /token + secret</text>
+<path d="M224 418 H300 Q306 418 306 414 V408 H384" fill="none" stroke="#bf4520" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arrow-accent)"/>
+<text x="232" y="410" fill="#bf4520" font-size="9" font-family="'Geist Mono',monospace" text-anchor="start" letter-spacing="0.04em">no cert → 403</text>
+<path d="M580 192 H604 Q610 192 610 198 V202 H630" fill="none" stroke="#4f5d75" stroke-width="1.3"  marker-end="url(#arrow)"/>
+<path d="M580 264 H600 Q606 264 606 256 V220 Q606 214 612 214 H630" fill="none" stroke="#4f5d75" stroke-width="1.3"  marker-end="url(#arrow)"/>
+<path d="M580 336 H596 Q602 336 602 328 V236 Q602 230 608 230 H630" fill="none" stroke="#4f5d75" stroke-width="1.3"  marker-end="url(#arrow)"/>
+<path d="M580 408 H604 Q610 408 610 400 V308 Q610 302 616 302 H630" fill="none" stroke="#4f5d75" stroke-width="1.3"  marker-end="url(#arrow)"/>
+<path d="M732 246 V270" fill="none" stroke="#4f5d75" stroke-width="1.3"  marker-end="url(#arrow)"/>
+<path d="M760 332 V370" fill="none" stroke="#4f5d75" stroke-width="1.3"  marker-end="url(#arrow)"/>
+<path d="M1162 312 H1234 Q1240 312 1240 306 V60 Q1240 54 1234 54 H130 Q124 54 124 60 V112" fill="none" stroke="#2e5aa8" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arrow-link)"/>
+<text x="684" y="48" fill="#2e5aa8" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.04em">ENROLL A NEW DEVICE: its CSR is signed by the PKI engine, through the login that does not need FerrisKey</text>
+<path d="M978 290 V306" fill="none" stroke="#4f5d75" stroke-width="1.3"  marker-end="url(#arrow)"/>
+<path d="M1146 290 V306" fill="none" stroke="#bf4520" stroke-width="1.3"  marker-end="url(#arrow-accent)"/>
+<path d="M900 344 H866 Q860 344 860 350 V506 Q860 512 854 512 H488 Q482 512 482 506 V476" fill="none" stroke="#4f5d75" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+<text x="670" y="528" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.04em">PUBLIC CA CERT → PASTED INTO THE ANVIL CONFIG → CADDY TRUST</text>
+<path d="M124 676 V712 Q124 718 130 718 H330" fill="none" stroke="#4f5d75" stroke-width="1.3"  marker-end="url(#arrow)"/>
+<text x="140" y="710" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="start" letter-spacing="0.04em">anvil apply over SSH</text>
+<path d="M1230 640 V352 Q1230 346 1224 346 H1166" fill="none" stroke="#bf4520" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arrow-accent)"/>
+<text x="1222" y="610" fill="#bf4520" font-size="9" font-family="'Geist Mono',monospace" text-anchor="end" letter-spacing="0.04em">signs the</text>
+<text x="1222" y="622" fill="#bf4520" font-size="9" font-family="'Geist Mono',monospace" text-anchor="end" letter-spacing="0.04em">intermediate</text>
+<g opacity="0.45"></g>
+<rect x="24" y="112" width="200" height="92" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="36" y="128" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">PEOPLE</text><text x="36" y="146" fill="#2d3142" font-size="13" font-weight="600">Your devices</text><text x="36" y="163" fill="#4f5d75" font-size="10.5">browser · client cert in</text><text x="36" y="177" fill="#4f5d75" font-size="10.5">YubiKey or Secure Enclave</text>
+<rect x="24" y="238" width="200" height="92" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="36" y="254" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">MACHINES</text><text x="36" y="272" fill="#2d3142" font-size="13" font-weight="600">Outside OIDC apps</text><text x="36" y="289" fill="#4f5d75" font-size="10.5">SaaS, AWS IAM OIDC roles,</text><text x="36" y="303" fill="#4f5d75" font-size="10.5">partners · no client cert</text>
+<rect x="24" y="372" width="200" height="92" rx="6" fill="#ffffff" stroke="rgba(191,69,32,0.5)" stroke-width="1"/>
+<text x="36" y="388" fill="#bf4520" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">UNTRUSTED</text><text x="36" y="406" fill="#2d3142" font-size="13" font-weight="600">The internet</text><text x="36" y="423" fill="#4f5d75" font-size="10.5">scanners, credential stuffing,</text><text x="36" y="437" fill="#4f5d75" font-size="10.5">exploit attempts</text>
+<rect x="24" y="594" width="200" height="82" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="36" y="610" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">YOU</text><text x="36" y="628" fill="#2d3142" font-size="13" font-weight="600">Operator laptop</text><text x="36" y="645" fill="#4f5d75" font-size="10.5">anvil · needs no OpenBao access</text>
+<rect x="372" y="112" width="220" height="400" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)"/>
+<text x="384" y="130" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">REVERSE PROXY · DEFAULT DENY</text>
+<text x="384" y="148" fill="#2d3142" font-size="13" font-weight="600">Caddy</text>
+<text x="436" y="148" fill="#4f5d75" font-size="10">client_auth verify_if_given</text>
+<rect x="384" y="160" width="196" height="64" rx="4" fill="#2e5aa8" fill-opacity="0.07" stroke="#2e5aa8" stroke-opacity="0.6"/>
+<text x="394" y="176" fill="#2e5aa8" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.12em">mTLS · PEOPLE</text>
+<text x="394" y="194" fill="#2d3142" font-size="10.5">/auth, login, /device</text>
+<text x="394" y="209" fill="#4f5d75" font-size="10">+ passkeys in FerrisKey</text>
+<rect x="384" y="232" width="196" height="64" rx="4" fill="#2f7d4f" fill-opacity="0.07" stroke="#2f7d4f" stroke-opacity="0.6"/>
+<text x="394" y="248" fill="#2f7d4f" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.12em">OPEN</text>
+<text x="394" y="266" fill="#2d3142" font-size="10.5">discovery, JWKS</text>
+<text x="394" y="281" fill="#4f5d75" font-size="10">public keys, no secrets</text>
+<rect x="384" y="304" width="196" height="64" rx="4" fill="#2f7d4f" fill-opacity="0.07" stroke="#2f7d4f" stroke-opacity="0.6"/>
+<text x="394" y="320" fill="#2f7d4f" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.12em">CLIENT AUTH · MACHINES</text>
+<text x="394" y="338" fill="#2d3142" font-size="10.5">/token /userinfo /revoke</text>
+<text x="394" y="353" fill="#4f5d75" font-size="10">client secret or signed JWT</text>
+<rect x="384" y="376" width="196" height="64" rx="4" fill="#2e5aa8" fill-opacity="0.07" stroke="#2e5aa8" stroke-opacity="0.6"/>
+<text x="394" y="392" fill="#2e5aa8" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.12em">mTLS + TAILNET · ADMIN</text>
+<text x="394" y="410" fill="#2d3142" font-size="10.5">console, admin API, /metrics</text>
+<text x="394" y="425" fill="#4f5d75" font-size="10">and every unlisted path</text>
+<text x="384" y="466" fill="#4f5d75" font-size="10">without a cert, only OPEN and</text><text x="384" y="480" fill="#4f5d75" font-size="10">CLIENT AUTH answer; the rest → 403</text>
+<rect x="630" y="176" width="204" height="70" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="642" y="192" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">IDP</text><text x="642" y="210" fill="#2d3142" font-size="13" font-weight="600">FerrisKey API</text><text x="642" y="227" fill="#4f5d75" font-size="10.5">127.0.0.1:3333 · OIDC + SAML</text>
+<rect x="630" y="270" width="204" height="62" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="642" y="294" fill="#2d3142" font-size="13" font-weight="600">Admin console</text><text x="642" y="311" fill="#4f5d75" font-size="10.5">127.0.0.1:5555</text>
+<rect x="630" y="370" width="204" height="70" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="642" y="386" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">DATA</text><text x="642" y="404" fill="#2d3142" font-size="13" font-weight="600">PostgreSQL</text><text x="642" y="421" fill="#4f5d75" font-size="10.5">no published port</text>
+<rect x="900" y="108" width="324" height="64" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="912" y="124" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">CERTIFICATE AUTHORITY</text><text x="912" y="142" fill="#2d3142" font-size="13" font-weight="600">OpenBao</text><text x="912" y="159" fill="#4f5d75" font-size="10.5">PKI first · sealed after restart</text>
+<rect x="900" y="186" width="156" height="104" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="912" y="202" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">LOGIN · EVERYDAY</text><text x="912" y="220" fill="#2d3142" font-size="13" font-weight="600">OIDC</text><text x="912" y="237" fill="#4f5d75" font-size="10.5">via FerrisKey</text><text x="912" y="251" fill="#4f5d75" font-size="10.5">renew your own cert</text><text x="912" y="265" fill="#4f5d75" font-size="10.5">OpenBao calls its</text><text x="912" y="279" fill="#4f5d75" font-size="10.5">/token and JWKS</text>
+<rect x="1068" y="186" width="156" height="104" rx="6" fill="#ffffff" stroke="rgba(191,69,32,0.6)" stroke-width="1.4"/>
+<text x="1080" y="202" fill="#bf4520" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">LOGIN · NO FERRISKEY</text><text x="1080" y="220" fill="#2d3142" font-size="13" font-weight="600">userpass + TOTP</text><text x="1080" y="237" fill="#4f5d75" font-size="10.5">or a recovery cert</text><text x="1080" y="251" fill="#4f5d75" font-size="10.5">on a spare YubiKey</text><text x="1080" y="265" fill="#4f5d75" font-size="10.5">enroll · break-glass</text>
+<rect x="900" y="306" width="262" height="62" rx="6" fill="#ffffff" stroke="rgba(46,90,168,0.7)" stroke-width="1.4"/>
+<text x="912" y="330" fill="#2d3142" font-size="13" font-weight="600">PKI engine</text><text x="912" y="347" fill="#4f5d75" font-size="10.5">intermediate CA → device certs</text>
+<g opacity="0.45"><rect x="900" y="384" width="324" height="50" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="912" y="408" fill="#2d3142" font-size="13" font-weight="600">KV engine · optional, later</text><rect x="900" y="444" width="324" height="50" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="912" y="468" fill="#2d3142" font-size="13" font-weight="600">SSH engine · optional, later</text></g>
+<text x="900" y="512" fill="#bf4520" font-size="10.5" font-weight="500">Rule: a login that can issue device certs</text><text x="900" y="526" fill="#bf4520" font-size="10.5" font-weight="500">never depends on FerrisKey.</text>
+<rect x="1060" y="640" width="188" height="62" rx="6" fill="#ffffff" stroke="rgba(191,69,32,0.5)" stroke-width="1"/>
+<text x="1072" y="664" fill="#2d3142" font-size="13" font-weight="600">Offline root CA</text><text x="1072" y="681" fill="#4f5d75" font-size="10.5">YubiKey or air-gapped</text>
+<rect x="330" y="690" width="290" height="62" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.35)" stroke-width="1"/>
+<text x="342" y="714" fill="#2d3142" font-size="13" font-weight="600">Every server anvil hardens</text><text x="342" y="731" fill="#4f5d75" font-size="10.5">the IdP and OpenBao hosts too</text>
+<text x="24" y="790" fill="#4f5d75" font-size="10.5">AWS IAM Identity Center uses SAML through the user's browser (the "Your devices" path): AWS never connects to the IdP. FerrisKey's issuer follows the Host header, so the IdP has exactly one name.</text>
+</svg>
+</div>
+</body>
+</html>

@@ -84,6 +84,15 @@ ssh admin@host 'sudo ls /var/lib/anvil/; sudo find /etc -name "*.anvil.bak"'
 `/var/lib/anvil/runs/` keeps a manifest per module and run: every file it
 created or modified and every command it ran, with a timestamp.
 
+`/var/lib/anvil/run.lock` (root-only) lets one record-and-apply or rollback
+script run on the host at a time. A second run waits up to 240 s (half of
+`--timeout`, if shorter), then fails naming the file. A module's record
+and its apply travel in one script under that one wait, so a refusal — or
+a transport timeout, which the host shell outlives — strands neither
+half: the host records and converges, or does neither. When the answer is
+lost that way, anvil reports the module as `outcome unknown`: check the
+host before a re-run.
+
 `/var/lib/anvil/applied/<module>/` (root-only) records which modules `apply`
 reached on this host: `meta` (anvil version, time, class, config file name,
 a fingerprint of the module's rollback) and that rollback as `rollback.sh`.
