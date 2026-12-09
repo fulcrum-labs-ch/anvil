@@ -624,15 +624,6 @@ impl Verdict {
     }
 }
 
-/// Per-item change classification (R16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Created,
-    Modified,
-    Removed,
-    NoOp,
-}
-
 /// Aggregate status vocabulary for a module apply (R98).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyStatus {

@@ -1736,7 +1736,10 @@ fn left_config(cfg: &InConfig, listing: &registry::Listing, target: &str) -> Vec
                 _ if !valid => (
                     "unreadable",
                     "clean-up",
-                    "unreadable registry entry; inspect /var/lib/anvil/applied on the host".into(),
+                    format!(
+                        "unreadable registry entry; inspect {} on the host",
+                        registry::APPLIED_DIR
+                    ),
                 ),
                 None => (
                     "unknown",
@@ -1816,7 +1819,7 @@ fn left_config(cfg: &InConfig, listing: &registry::Listing, target: &str) -> Vec
             // Its module's row already says the entry is unreadable; a line
             // that names no module at all gets a row of its own.
             if id.is_empty() {
-                left.push(unreadable_item("", "", "/var/lib/anvil/applied"));
+                left.push(unreadable_item("", "", registry::APPLIED_DIR));
             }
             continue;
         }
@@ -1828,7 +1831,7 @@ fn left_config(cfg: &InConfig, listing: &registry::Listing, target: &str) -> Vec
             left.push(unreadable_item(
                 id,
                 key,
-                &format!("/var/lib/anvil/applied/{id}/items"),
+                &format!("{}/{id}/items", registry::APPLIED_DIR),
             ));
             continue;
         }

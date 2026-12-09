@@ -75,11 +75,7 @@ pub fn validate_pins(o: &OrcaServer) -> Result<()> {
         ("sha256_arm64", &o.sha256_arm64),
     ] {
         match v {
-            Some(v) if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                return Err(AnvilError::Validation(format!(
-                    "coding_agents.orca_server.{f} = {v:?} must be 64 hex characters"
-                )))
-            }
+            Some(v) => super::validate_sha64(&format!("coding_agents.orca_server.{f}"), v)?,
             None if o.version != ORCA_VERSION => {
                 return Err(AnvilError::Validation(format!(
                     "coding_agents.orca_server.version = {:?} needs {f} (the release \

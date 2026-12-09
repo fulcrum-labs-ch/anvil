@@ -148,10 +148,9 @@ impl OpenbaoModule {
     }
 
     fn checksums(&self) -> (String, String) {
-        let pick = |o: &Option<String>, d: &str| o.clone().unwrap_or_else(|| d.into());
         (
-            pick(&self.cfg.sha256_amd64, DEFAULT_SHA256_AMD64),
-            pick(&self.cfg.sha256_arm64, DEFAULT_SHA256_ARM64),
+            super::pinned_checksum(&self.cfg.sha256_amd64, DEFAULT_SHA256_AMD64, true),
+            super::pinned_checksum(&self.cfg.sha256_arm64, DEFAULT_SHA256_ARM64, true),
         )
     }
 

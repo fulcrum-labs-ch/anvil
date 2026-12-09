@@ -93,11 +93,7 @@ pub fn validate_pins(c: &BeszelSection) -> Result<()> {
                  or beszel_linux_<amd64|arm64>.tar.gz"
             )));
         }
-        if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(AnvilError::Validation(format!(
-                "beszel.sha256.{k:?} must be 64 hex characters"
-            )));
-        }
+        super::validate_sha64(&format!("beszel.sha256.{k:?}"), v)?;
     }
     if c.version == DEFAULT_VERSION {
         return Ok(());

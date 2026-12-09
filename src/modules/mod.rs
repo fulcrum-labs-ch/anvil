@@ -189,6 +189,24 @@ const DOCKER_SIGNING_KEY_FPR: &str = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88";
 /// when it matches the pin, so a compromised mirror cannot plant a new
 /// key. On mismatch the key file is removed and the command fails.
 /// `what` is a static caller-supplied label.
+/// A configured sha256 pin, else the built-in default when
+/// `use_builtin` (only the default version has built-ins), else empty
+/// (the caller then relies on signature verification).
+pub fn pinned_checksum(o: &Option<String>, d: &str, use_builtin: bool) -> String {
+    o.clone()
+        .unwrap_or_else(|| if use_builtin { d.into() } else { String::new() })
+}
+
+/// A sha256 pin must be exactly 64 hex characters.
+pub fn validate_sha64(field: &str, v: &str) -> crate::error::Result<()> {
+    if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::error::AnvilError::Validation(format!(
+            "{field} = {v:?} must be 64 hex characters"
+        )));
+    }
+    Ok(())
+}
+
 pub fn apt_key_fingerprint_check(key_path: &str, fingerprint: &str, what: &str) -> String {
     // Exactly one primary key may be present: apt's `signed-by=` trusts
     // every key in the file, so an appended second key would ride along
