@@ -4409,7 +4409,8 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
         !text.contains("[y/N]") && text.contains("  sshd           ok"),
         "{text}"
     );
-    assert_eq!(log, "list\nprobe\nprobe\nrecord\n");
+    // Plan probe + apply probe + flush re-probe (#90.12).
+    assert_eq!(log, "list\nprobe\nprobe\nprobe\nrecord\n");
 
     // --yes: no plan, no question, no second probe pass.
     let (code, text, log) = run("plan-tty-yes", drifted, "--yes", "n").unwrap();
