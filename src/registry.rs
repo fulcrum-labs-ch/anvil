@@ -820,11 +820,15 @@ pub const RUN_LOCK_WAIT: u32 = 240;
 /// shell exits: a killed run leaves nothing to clean up.
 /// shortcut: a background child that inherits fd 8 holds the lock on; the
 /// bounded wait and the file named in the message are the way out.
-pub fn run_locked(script: &str, wait: u32) -> String {
+pub fn run_locked(script: &str, wait: Option<u32>) -> String {
+    let (w, said) = match wait {
+        Some(s) => (format!("-w {s} "), format!(" (waited {s}s)")),
+        None => (String::new(), String::new()),
+    };
     format!(
         "__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"\n\
          {{ mkdir -p \"${{__l%/*}}\" && (umask 077 && : >> \"$__l\") && chmod 600 \"$__l\" && exec 8>>\"$__l\"; }} || {{ printf 'FAILED: cannot open %s\\n' \"$__l\"; exit 1; }}\n\
-         flock -w {wait} 8 || {{ printf 'FAILED: another anvil run holds %s (waited {wait}s)\\n' \"$__l\"; exit 1; }}\n\
+         flock {w}8 || {{ printf 'FAILED: another anvil run holds %s{said}\\n' \"$__l\"; exit 1; }}\n\
          {script}"
     )
 }
@@ -858,11 +862,15 @@ mod tests {
 
     #[test]
     fn a_mutating_script_runs_under_the_host_run_lock() {
-        let s = run_locked("echo ran\n", 7);
+        let s = run_locked("echo ran\n", Some(7));
         let lock = s.find("flock -w 7 8").expect("bounded wait on fd 8");
         assert!(s.find("exec 8>").unwrap() < lock);
         assert!(lock < s.find("echo ran").unwrap(), "lock before the script");
         assert!(s.contains("/var/lib/anvil}/run.lock"), "{s}");
+        assert!(
+            run_locked("x", None).contains("\nflock 8 ||"),
+            "no wait limit"
+        );
         // Root-only: anyone who can open it could hold it and stall every run.
         let dir = std::env::temp_dir().join(format!("anvil-runlock-mode-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -894,7 +902,7 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        let o = run(&run_locked("echo ran\n", 1));
+        let o = run(&run_locked("echo ran\n", Some(1)));
         assert_eq!(String::from_utf8_lossy(&o.stdout), "ran\n");
         // Another run holds it: wait, then fail loudly, never run.
         let mut holder = std::process::Command::new("bash")
@@ -914,7 +922,7 @@ mod tests {
             &mut line,
         )
         .unwrap();
-        let o = run(&run_locked("echo ran\n", 1));
+        let o = run(&run_locked("echo ran\n", Some(1)));
         holder.wait().unwrap();
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(!o.status.success() && !out.contains("ran\n"), "{out}");

@@ -64,7 +64,7 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
         &shim,
         format!(
             "#!/usr/bin/env bash\n__in=$(cat)\n\
-             __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __in=$(printf '%s\\n' \"$__in\" | sed 1,3d); __lk=locked ;; esac\n\
+             __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __lk=locked; case \"$(printf '%s\\n' \"$__in\" | sed -n 3p)\" in 'flock -w '*) __lk=bounded ;; esac; __in=$(printf '%s\\n' \"$__in\" | sed 1,3d) ;; esac\n\
              __reg=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil registry: //p' | head -n 1)\n\
              __k=$__reg; [ -n \"$__k\" ] || case \"$__in\" in 'set +e'*) __k=rollback ;; *__manifest=*) __k=apply ;; *) __k=probe ;; esac\n\
              printf '%s %s\\n' \"$__k\" \"$__lk\" >> \"$(dirname \"$0\")/locks\"\n\
@@ -4625,12 +4625,21 @@ fn only_steps_that_change_the_host_take_its_run_lock() {
         let l = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("locks"))
             .unwrap_or_default();
         for k in want {
-            assert!(l.lines().any(|x| x == format!("{k} locked")), "{t}: {l}");
+            assert!(
+                l.lines().any(|x| x.starts_with(&format!("{k} "))),
+                "{t}: {l}"
+            );
         }
+        // An apply waits as long as it takes (it follows its record); the
+        // rest give up after a bound and say so.
         for x in l.lines() {
             let (k, s) = x.split_once(' ').unwrap();
-            let changes = ["apply", "run", "rollback"].contains(&k);
-            assert_eq!(s == "locked", changes, "{t}: {l}");
+            let want = match k {
+                "apply" => "locked",
+                "record" | "run" | "rollback" => "bounded",
+                _ => "open",
+            };
+            assert_eq!(s, want, "{t}: {l}");
         }
     };
     let cfg = compose_cfg("items-lock.toml");
@@ -4643,7 +4652,7 @@ fn only_steps_that_change_the_host_take_its_run_lock() {
     let args = ["apply", "--remove-apps", "--no-check"];
     let (code, out, _, _) = items_run("lock-apply", &cfg, &args, &env);
     assert_eq!(code, Some(0), "{out}");
-    check("lock-apply", &["run", "apply"]);
+    check("lock-apply", &["run", "record", "apply"]);
     let args = ["rollback", "--only", "containers", "--item", GIT];
     let (code, out, _, _) = items_run("lock-item", &cfg, &args, &env);
     assert_eq!(code, Some(0), "{out}");

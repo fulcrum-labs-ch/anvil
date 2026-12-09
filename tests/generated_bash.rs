@@ -115,13 +115,10 @@ fn every_generated_script_parses_under_bash_n() {
             ("probe", decl.render_probe()),
             ("apply", decl.render_apply()),
             // As sent (#89): under the host run lock.
-            (
-                "locked apply",
-                run_locked(&decl.render_apply(), RUN_LOCK_WAIT),
-            ),
+            ("locked apply", run_locked(&decl.render_apply(), None)),
             (
                 "locked rollback",
-                run_locked(&wrap_rollback(&decl.render_rollback()), RUN_LOCK_WAIT),
+                run_locked(&wrap_rollback(&decl.render_rollback()), Some(RUN_LOCK_WAIT)),
             ),
         ] {
             if let Err(err) = bash_parse_ok(&script) {
