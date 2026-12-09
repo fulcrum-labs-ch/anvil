@@ -15,6 +15,24 @@ __anvil_remember() { __anvil_created "$1" || { mkdir -p "$(dirname "$__created_l
 __anvil_last_change() { __p="$1" awk -F '\t' '($1 == "Created" || $1 == "Modified" || $1 == "Restored") && $2 == ENVIRON["__p"] { print $3 "\t" $1 }' "${ANVIL_STATE_DIR:-/var/lib/anvil}"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }
 __anvil_restored() { { mkdir -p "${ANVIL_STATE_DIR:-/var/lib/anvil}/runs" && printf 'Restored\t%s\t%s\n' "$1" "$(date +%Y%m%dT%H%M%S)" >> "${ANVIL_STATE_DIR:-/var/lib/anvil}/runs/restored"; } 2>/dev/null; }
 __anvil_forget() { [ -f "$__created_list" ] || return 0; grep -vxF -- "$1" "$__created_list" > "$__created_list.tmp" 2>/dev/null || true; [ -f "$__created_list.tmp" ] && mv -f "$__created_list.tmp" "$__created_list" 2>/dev/null || true; }
+__path='/etc/golden-static'
+if [ -L "$__path" ]; then
+  printf 'FAILED: %s is a symlink; refusing to manage a symlinked path\n' "$__path"
+  exit 1
+fi
+if [ -e "$__path" ] && [ ! -f "$__path" ] && [ ! -L "$__path" ]; then
+  printf 'FAILED: %s is not a regular file; refusing to manage it\n' "$__path"
+  exit 1
+fi
+__path='/etc/golden-computed'
+if [ -L "$__path" ]; then
+  printf 'FAILED: %s is a symlink; refusing to manage a symlinked path\n' "$__path"
+  exit 1
+fi
+if [ -e "$__path" ] && [ ! -f "$__path" ] && [ ! -L "$__path" ]; then
+  printf 'FAILED: %s is not a regular file; refusing to manage it\n' "$__path"
+  exit 1
+fi
 
 # converge: do a thing
 if true; then
@@ -23,16 +41,6 @@ else
 echo done
   printf '%s\t%s\n' cmd 'do a thing' >> "$__manifest"
   printf 'CHANGED: %s\n' 'do a thing'
-fi
-__path='/etc/golden-static'
-if [ -L "$__path" ]; then
-  printf 'FAILED: %s is a symlink; refusing to manage a symlinked path\n' "$__path"
-  exit 1
-fi
-__path='/etc/golden-computed'
-if [ -L "$__path" ]; then
-  printf 'FAILED: %s is a symlink; refusing to manage a symlinked path\n' "$__path"
-  exit 1
 fi
 
 # file: /etc/golden-static
@@ -55,7 +63,6 @@ else
    __verb=Modified
   else
    __creates+=("$__path")
-   __anvil_remember "$__path"
    __verb=Created
   fi
   __tmp=$(mktemp "$(dirname "$__path")/.anvil.XXXXXX")
@@ -63,6 +70,7 @@ else
   chown 'root:root' "$__tmp"
   chmod '0640' "$__tmp"
   mv -f "$__tmp" "$__path"
+  if [ "$__verb" = Created ]; then __anvil_remember "$__path"; fi
 fi
 if [ "$(stat -c '%a' "$__path")" != '640' ] || ! [ "$(stat -c '%U:%G' "$__path")" = 'root:root' ]; then
   if [ -z "$__verb" ]; then
@@ -107,7 +115,6 @@ else
    __verb=Modified
   else
    __creates+=("$__path")
-   __anvil_remember "$__path"
    __verb=Created
   fi
   __tmp=$(mktemp "$(dirname "$__path")/.anvil.XXXXXX")
@@ -115,6 +122,7 @@ else
   chown 'root:root' "$__tmp"
   chmod '0644' "$__tmp"
   mv -f "$__tmp" "$__path"
+  if [ "$__verb" = Created ]; then __anvil_remember "$__path"; fi
 fi
 if [ "$(stat -c '%a' "$__path")" != '644' ] || ! [ "$(stat -c '%U:%G' "$__path")" = 'root:root' ]; then
   if [ -z "$__verb" ]; then

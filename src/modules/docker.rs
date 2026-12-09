@@ -375,7 +375,7 @@ mod tests {
             let apply = d.render_apply();
             let install = apply.find(want).expect(want);
             assert!(
-                install < apply.find(DAEMON_JSON).unwrap(),
+                install < apply.find(&format!("# file: {DAEMON_JSON}")).unwrap(),
                 "install, then daemon.json"
             );
         }
@@ -500,7 +500,7 @@ mod tests {
         let apply = module(|_| {}).declaration().render_apply();
         assert!(
             apply.find("userns-remap by default").unwrap()
-                < apply.find("__path='/etc/docker/daemon.json'").unwrap()
+                < apply.find("# file: /etc/docker/daemon.json").unwrap()
         );
         assert!(
             module(|c| *c = set(Some(true), Some(true)))

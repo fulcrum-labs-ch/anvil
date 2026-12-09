@@ -2023,9 +2023,9 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         assert!(pos("refusing to start the Orca server") < rule);
         assert!(pos("ufw status verbose 2>/dev/null | grep -F 'allow (incoming)'") < rule);
         assert!(pos("ufw default incoming is allow") < rule);
-        assert!(rule < pos(&format!("__path='{ORCA_UNIT_PATH}'")));
+        assert!(rule < pos(&format!("# file: {ORCA_UNIT_PATH}")));
         assert!(rule < pos("systemctl --user -M 'agent@' restart orca-server.service"));
-        assert!(pos("no tailnet IPv4") < pos(&format!("__path='{ORCA_UNIT_PATH}'")));
+        assert!(pos("no tailnet IPv4") < pos(&format!("# file: {ORCA_UNIT_PATH}")));
         assert!(!apply.contains("ufw allow 7000") && !apply.contains("ufw allow '7000'"));
         // anvil never starts a pairing itself: the link stays out of its output.
         for script in [&apply, &d.render_probe(), &d.render_rollback()] {

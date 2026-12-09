@@ -855,16 +855,25 @@ impl Declaration {
             module = self.module_id,
             created_fns = created_list_fns(),
         ));
+        // Refuse symlinked / non-regular static paths before any command
+        // mutates the host (#90.2): a refusal after installs or useradd
+        // would leave the host changed by a failed apply.
+        for f in self.files.iter().filter(|f| f.path_resolver.is_none()) {
+            s.push_str(&path_line(f));
+            s.push_str(&refuse_symlink());
+            s.push_str(&refuse_non_regular());
+        }
         // Prerequisite commands (package installs, user creation, …) run before
         // any managed file is written, so file ownership/validation succeeds.
         for c in &self.commands {
             s.push_str(&render_command_apply(c));
         }
-        // Refuse a symlinked path before any file is written. After the
-        // commands, so a resolver can find e.g. a just-created user's home.
-        for f in &self.files {
+        // Resolver paths refuse here instead: the resolver may need e.g. a
+        // just-created user's home to exist first.
+        for f in self.files.iter().filter(|f| f.path_resolver.is_some()) {
             s.push_str(&path_line(f));
             s.push_str(&refuse_symlink());
+            s.push_str(&refuse_non_regular());
         }
         for f in &self.files {
             s.push_str(&render_file_apply(f));
@@ -1004,7 +1013,6 @@ fn render_file_apply(f: &ManagedFile) -> String {
          \x20\x20 __verb=Modified\n\
          \x20 else\n\
          \x20\x20 __creates+=(\"$__path\")\n\
-         \x20\x20 __anvil_remember \"$__path\"\n\
          \x20\x20 __verb=Created\n\
          \x20 fi\n\
          \x20 __tmp=$(mktemp \"$(dirname \"$__path\")/.anvil.XXXXXX\")\n\
@@ -1012,6 +1020,7 @@ fn render_file_apply(f: &ManagedFile) -> String {
          \x20 chown {owner} \"$__tmp\"\n\
          \x20 chmod {mode} \"$__tmp\"\n\
          \x20 mv -f \"$__tmp\" \"$__path\"\n\
+         \x20 if [ \"$__verb\" = Created ]; then __anvil_remember \"$__path\"; fi\n\
          fi\n\
          if [ \"$(stat -c '%a' \"$__path\")\" != {mode_norm} ] || ! {owner_check}; then\n\
          \x20 if [ -z \"$__verb\" ]; then\n\
@@ -1053,6 +1062,19 @@ fn render_file_apply(f: &ManagedFile) -> String {
 /// follows the link but `cp -a` backs up the link itself, so the target's
 /// bytes could never be restored; resolving the link instead would key
 /// backup, drift and rollback on a path the declaration does not name.
+/// An existing non-regular path (directory, FIFO, device) is refused: the
+/// write would fail mid-module after the created-list claimed the path, and
+/// rollback's `rm -f` on a directory would abort every later restore (#90.4).
+fn refuse_non_regular() -> String {
+    format!(
+        "if [ -e \"$__path\" ] && [ ! -f \"$__path\" ] && [ ! -L \"$__path\" ]; then\n\
+         \x20 printf '{failed} %s is not a regular file; refusing to manage it\\n' \"$__path\"\n\
+         \x20 exit 1\n\
+         fi\n",
+        failed = MARK_FAILED,
+    )
+}
+
 fn refuse_symlink() -> String {
     format!(
         "if [ -L \"$__path\" ]; then\n\
@@ -1630,6 +1652,56 @@ mod tests {
                 && !s.contains("printf '%s\\n' \"$__desired\" > \"$__path\""),
             "no direct truncation of the live path:\n{s}"
         );
+    }
+
+    #[test]
+    fn static_symlink_and_non_regular_refusals_precede_commands() {
+        // #90.2/#90.4: a symlinked or non-regular static path must fail the
+        // apply before any command (installs, useradd) has mutated the host.
+        // Resolver paths keep the post-command refusal (the resolver may
+        // need a just-created user), and creation is recorded only after
+        // the write lands, so a failed write cannot poison rollback.
+        let cmd = ManagedCommand::new("setup", "true", "echo converged");
+        let at = |s: &str, n: &str| s.find(n).unwrap_or_else(|| panic!("{n}:\n{s}"));
+
+        let s = Declaration::new("demo")
+            .command(cmd.clone())
+            .file(ManagedFile::new(
+                "/etc/demo.conf",
+                "x\n",
+                "0644",
+                "root:root",
+            ))
+            .render_apply();
+        let refuse = at(&s, "is a symlink; refusing");
+        let nonreg = at(&s, "is not a regular file");
+        let converge = at(&s, "echo converged");
+        assert!(refuse < converge, "symlink refusal before commands:\n{s}");
+        assert!(
+            nonreg < converge,
+            "non-regular refusal before commands:\n{s}"
+        );
+
+        let resolved = Declaration::new("demo")
+            .command(cmd)
+            .file(
+                ManagedFile::new(
+                    "/home/acct/.ssh/authorized_keys",
+                    "x\n",
+                    "0600",
+                    "root:root",
+                )
+                .with_path_resolver("printf '%s' /home/acct/.ssh/authorized_keys"),
+            )
+            .render_apply();
+        assert!(
+            at(&resolved, "echo converged") < at(&resolved, "is a symlink; refusing"),
+            "resolver refusal stays post-command:\n{resolved}"
+        );
+
+        let mv = at(&s, "mv -f \"$__tmp\" \"$__path\"");
+        let remember = at(&s, "__anvil_remember \"$__path\"");
+        assert!(mv < remember, "created recorded after the write:\n{s}");
     }
 
     #[test]
