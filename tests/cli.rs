@@ -2911,6 +2911,14 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
         reason.contains("outcome unknown") && !reason.contains("could not record it"),
         "{reason}"
     );
+    // ssh's own transport failure (exit 255) is no answer from the host either.
+    let (code, v, _) = run("rec-ssh-255", "echo 'DRIFTED: x'", "exit 255", &[]);
+    assert_eq!(code, Some(1));
+    let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("outcome unknown") && !reason.contains("could not record it"),
+        "{reason}"
+    );
     let (_, v, _) = run("rec-nodone-reason", "echo 'DRIFTED: x'", "exit 0", &[]);
     let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
     assert!(

@@ -1162,12 +1162,14 @@ fn apply_host(
                     unrecorded.clear();
                     applied = Some(Ok(out));
                 }
-                Ok(out) => {
+                // Exit 255 is ssh's own failure, no answer from the host.
+                Ok(out) if out.exit_code != Some(255) => {
                     unrecorded.pop();
                     record_error = Some(record_reason(&out));
                 }
-                Err(e) => {
+                r => {
                     // One script: the host may have recorded and applied it.
+                    let e = r.map_or_else(|e| e.to_string(), |out| remote_error(&out));
                     unrecorded.pop();
                     let e = format!("outcome unknown, check the host before a re-run: {e}");
                     record_error = Some(e.clone());
