@@ -2183,6 +2183,21 @@ fn validate_github_runner(g: &GithubRunnerSection, engine: Engine) -> Result<()>
             "an http(s):// URL",
         ));
     }
+    // Credentials in the proxy URL would land verbatim in the runner unit
+    // (world-readable): reject userinfo (#90.14).
+    let proxy_authority = g
+        .proxy
+        .split("://")
+        .nth(1)
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(rest));
+    if proxy_authority.is_some_and(|a| a.contains('@')) {
+        return Err(AnvilError::Validation(
+            "github_runner.proxy carries credentials (userinfo); use a \
+             credential-less proxy URL — credentials in this value would be \
+             written to the world-readable runner unit"
+                .into(),
+        ));
+    }
     validate_runner_limits(
         "github_runner",
         (g.version.as_deref(), g.sha256.as_deref()),
@@ -3919,6 +3934,14 @@ mod tests {
             "[github_runner]\ndocker = \"group\"\nproxy = \"http://p:3128\"\n{r}"
         ))
         .unwrap();
+        // Credentials in the proxy URL would be written to the
+        // world-readable runner unit (#90.14).
+        let err = validate_body(&format!(
+            "[github_runner]\nproxy = \"http://user:pass@p:3128\"\n{r}"
+        ))
+        .expect_err("userinfo proxy")
+        .to_string();
+        assert!(err.contains("carries credentials"), "{err}");
         validate_body(&format!(
             "[github_runner]\nversion = \"2.400.0\"\nsha256 = \"{}\"\n{r}",
             "a".repeat(64)

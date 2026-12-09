@@ -906,6 +906,13 @@ impl Module for CaddyModule {
         for t in self.cfg.sites.iter().filter_map(|s| s.dns_token.as_ref()) {
             decl = decl.secret(t);
         }
+        // The basic-auth hash is embedded in the generator: mask it in
+        // dry-run like the DNS tokens (#90.14).
+        for s in &self.cfg.sites {
+            if let Some(b) = &s.basic_auth {
+                decl = decl.secret(b.password_hash.clone());
+            }
+        }
         for c in self.ufw_commands() {
             decl = decl.command(c);
         }
@@ -1251,7 +1258,14 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         // stay; and the Caddyfile imports the file, so it goes only after
         // the reload of a Caddyfile without the import.
         let decl = module(with_auth).declaration();
+        // #90.14: the basic-auth hash is a registered secret, so dry-run
+        // masks it (the raw script still carries it for the host).
+        assert!(decl.secrets.iter().any(|s| s == HASH), "{:?}", decl.secrets);
         let apply = decl.render_apply();
+        assert!(
+            !decl.redact(&apply).contains(HASH),
+            "hash masked in dry-run"
+        );
         let at = |needle: &str| apply.find(needle).unwrap_or_else(|| panic!("{needle}"));
         assert!(at("# guarded reload: ") < at("# basic-auth files no site uses any more"));
         // The configured site's file is kept, by its exact path.

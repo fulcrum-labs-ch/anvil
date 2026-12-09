@@ -375,6 +375,13 @@ fn load_plugin(
 
 /// Render a scalar TOML value for substitution. Arrays/tables have no single
 /// shell-word representation and are rejected.
+/// Default dry-run masking (#90.14): a section key whose name looks like
+/// a credential is masked even when the manifest does not list it.
+fn is_secret_key_name(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.contains("token") || key.contains("password") || key.contains("secret")
+}
+
 fn scalar_str(context: &str, name: &str, v: &Value) -> Result<String> {
     Ok(match v {
         Value::String(s) => s.clone(),
@@ -512,7 +519,10 @@ impl Plugin {
 
         let mut declaration =
             Declaration::new(id.clone()).command(ManagedCommand::new(describe, detect, converge));
-        for (name, v) in values.iter().filter(|(k, _)| self.secrets.contains(k)) {
+        for (name, v) in values
+            .iter()
+            .filter(|(k, _)| self.secrets.contains(k) || is_secret_key_name(k))
+        {
             declaration = declaration.secret(scalar_str(&self.name, name, v)?);
         }
         Ok(EnabledPlugin {
@@ -1000,6 +1010,22 @@ mod tests {
             assert!(shown.contains("<redacted>"), "{shown}");
         }
         assert!(d.redact(&d.render_apply()).contains("'/srv/data'"));
+    }
+
+    #[test]
+    fn credential_named_keys_are_masked_without_listing() {
+        // #90.14: names containing token/password/secret mask by default.
+        let mut p = sample_plugin(Some("probe {{api_token}} {{other}}\n"));
+        p.apply_sh = "login {{api_token}} --to {{other}}\n".into();
+        let e = p
+            .enable(&values(&[
+                ("api_token", "SENTINELtok"),
+                ("other", "/srv/data"),
+            ]))
+            .unwrap();
+        let shown = e.declaration.redact(&e.declaration.render_apply());
+        assert!(!shown.contains("SENTINELtok"), "{shown}");
+        assert!(shown.contains("'/srv/data'"), "{shown}");
     }
 
     #[test]
