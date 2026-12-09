@@ -178,6 +178,29 @@ pub(crate) fn sysctl_snapshot(
 /// with the variables *inside* it shipped `$ID` literally).
 const DOCKER_APT_SOURCE_PRINTF: &str = "printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\\n' \"$(dpkg --print-architecture)\" \"$ID\" \"$VERSION_CODENAME\"";
 
+/// Primary fingerprint of Docker's apt signing key (published at
+/// <https://download.docker.com/linux/debian/gpg>). The key is fetched at
+/// install time and verified against this pin (#90.8).
+const DOCKER_SIGNING_KEY_FPR: &str = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88";
+
+/// Shell check that the apt signing key at `key_path` carries primary
+/// fingerprint `fingerprint` (#90.8): a downloaded key is trusted only
+/// when it matches the pin, so a compromised mirror cannot plant a new
+/// key. On mismatch the key file is removed and the command fails.
+/// `what` is a static caller-supplied label.
+pub fn apt_key_fingerprint_check(key_path: &str, fingerprint: &str, what: &str) -> String {
+    format!(
+        "if [ \"$(gpg --show-keys --with-fingerprint --with-colons {path} 2>/dev/null | awk -F: '$1 == \"fpr\" {{ print $10; exit }}')\" != {fpr} ]; then\n\
+         \x20 rm -f {path}\n\
+         \x20 printf 'FAILED: {what} signing key fingerprint mismatch; refusing to trust it\\n'\n\
+         \x20 exit 1\n\
+         fi\n",
+        path = crate::escape::shell_escape(key_path),
+        fpr = crate::escape::shell_escape(fingerprint),
+        what = what,
+    )
+}
+
 /// `0` when dpkg has `pkg` installed (read-only; used by the no-switch check).
 fn dpkg_installed(pkg: &str) -> String {
     format!(
@@ -261,10 +284,16 @@ pub(crate) fn ensure_engine(engine: Engine, distro: bool) -> ManagedCommand {
              . /etc/os-release\n\
              install -d -m 0755 /etc/apt/keyrings\n\
              curl -fsSL \"https://download.docker.com/linux/$ID/gpg\" -o /etc/apt/keyrings/docker.asc\n\
+             {key_check}\
              chmod a+r /etc/apt/keyrings/docker.asc\n\
              {DOCKER_APT_SOURCE_PRINTF} > /etc/apt/sources.list.d/docker.list\n\
              {install}",
             bootstrap = apt_install(&["curl", "gnupg", "ca-certificates"]),
+            key_check = apt_key_fingerprint_check(
+                "/etc/apt/keyrings/docker.asc",
+                DOCKER_SIGNING_KEY_FPR,
+                "docker",
+            ),
             install = apt_install(&[
                 "docker-ce",
                 "docker-ce-cli",
@@ -1449,6 +1478,16 @@ mod tests {
             "no expansion inside the format string: {fmt}"
         );
         assert!(line.contains("\"$ID\" \"$VERSION_CODENAME\""), "{line}");
+        // #90.8: the fetched key's fingerprint is pinned and checked
+        // before any apt install trusts the repo.
+        let fpr = apply
+            .find("9DC858229FC7DD38854AE2D88D81803C0EBFCD88")
+            .expect("pinned docker key fingerprint");
+        let install = apply.find("docker-ce").expect("install");
+        assert!(
+            apply[..fpr].contains("--show-keys") && fpr < install,
+            "fingerprint check before install:\n{apply}"
+        );
     }
 
     /// Runs the gate with stub `podman`/`apt-cache` printing the given lines

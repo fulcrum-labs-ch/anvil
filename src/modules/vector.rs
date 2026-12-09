@@ -18,7 +18,7 @@
 use crate::config::schema::VectorSection;
 use crate::engine::{Declaration, ManagedCommand, ManagedFile, ReloadGuard};
 
-use super::{apt_install, Module};
+use super::{apt_install, apt_key_fingerprint_check, Module};
 use base64::Engine as _;
 
 /// Vector config this module owns (Fixed Contract for drift/rollback).
@@ -32,6 +32,9 @@ const KEYRING_PATH: &str = "/usr/share/keyrings/vector-archive-keyring.gpg";
 const APT_LIST_PATH: &str = "/etc/apt/sources.list.d/vector.list";
 /// Official Vector (Datadog) apt signing key.
 const SIGNING_KEY_URL: &str = "https://keys.datadoghq.com/DATADOG_APT_KEY_CURRENT.public";
+/// Primary fingerprint of that key. The dearmored key is verified against
+/// this pin before the source is trusted (#90.8).
+const SIGNING_KEY_FPR: &str = "5F1E256061D813B125E156E8E6266D4AC0962C7D";
 /// Official Vector apt repository layout: `<url> <suite> <component>`.
 const APT_REPO: &str = "https://apt.vector.dev/ stable vector-0";
 
@@ -316,10 +319,12 @@ impl VectorModule {
                 "command -v curl >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 || {{ {bootstrap}; }}\n\
                  install -d -m 0755 /usr/share/keyrings\n\
                  curl -fsSL {SIGNING_KEY_URL} | gpg --dearmor --yes -o {KEYRING_PATH}\n\
+                 {key_check}\
                  printf 'deb [signed-by={KEYRING_PATH}] {APT_REPO}\\n' > {APT_LIST_PATH}\n\
                  chmod 0644 {KEYRING_PATH} {APT_LIST_PATH}\n\
                  {install}",
                 bootstrap = apt_install(&["curl", "gnupg"]),
+                key_check = apt_key_fingerprint_check(KEYRING_PATH, SIGNING_KEY_FPR, "vector"),
                 install = apt_install(&["vector"]),
             ),
         )
@@ -661,6 +666,15 @@ mod tests {
             .expect("source write");
         let install = apply.find("install -y -- 'vector'").expect("install");
         assert!(list < chmod && chmod < install);
+        // #90.8: the dearmored key must match the pinned fingerprint
+        // before the source or install run.
+        let fpr = apply
+            .find("5F1E256061D813B125E156E8E6266D4AC0962C7D")
+            .expect("pinned vector key fingerprint");
+        assert!(
+            apply[..fpr].contains("--show-keys") && fpr < install,
+            "fingerprint check before install:\n{apply}"
+        );
         // curl/gnupg bootstrap and dpkg lock-wait on every apt call.
         assert!(
             apply.contains("command -v curl >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 ||")
