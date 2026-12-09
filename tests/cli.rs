@@ -2903,12 +2903,17 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
         "rec-timeout",
         "echo 'DRIFTED: x'",
         "sleep 5",
-        &["--timeout", "1"],
+        &["--timeout", "2"],
     );
     assert_eq!(code, Some(1));
     let reason = v[0]["modules"][0]["reason"].as_str().unwrap();
     assert!(
         reason.contains("outcome unknown") && !reason.contains("could not record it"),
+        "{reason}"
+    );
+    assert_eq!(
+        reason.matches("ssh transport failed").count(),
+        1,
         "{reason}"
     );
     // ssh's own transport failure (exit 255) is no answer from the host either.
