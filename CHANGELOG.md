@@ -54,6 +54,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   `[[firewall.allow]]` rules before the next apply.
 - `[tailscale]`: `tailnet_only_ssh = true` without `[firewall]` is now a
   validation error; it was a silent no-op that left public SSH open.
+- `[caddy]`: a tailnet site (`listen = "tailnet"`, or `site[].listen`) with
+  `firewall.default_incoming = "allow"` is now a validation error; under
+  that policy ufw kept nothing off the public interfaces, so the site was
+  open to everyone. Set `default_incoming` to `"deny"` or `"reject"`.
 - `[beszel]`: downloads are checked against SHA-256s compiled in for the
   default version (0.21.1) instead of the release's own checksums file; an
   overridden `version` now needs a `sha256` table with each tarball's hash
@@ -423,7 +427,9 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   that unbounded wait could converge the host after the run had already
   reported the step `failed` on `--timeout`; and a refusal in between
   would have left the new rollback recorded for the old config. A refusal
-  or timeout now precedes both halves, or neither happens.
+  or timeout now precedes both halves, or neither happens. When the answer
+  to that script is lost (a timeout, or ssh's own exit 255) the module is
+  reported as `outcome unknown` rather than as not recorded.
 - `[containers]`, `[greptimedb]`: when a reload fails after the containers
   were already recreated (for example a GreptimeDB dashboard import), anvil
   restored the old compose file or Quadlet but left the containers on the
