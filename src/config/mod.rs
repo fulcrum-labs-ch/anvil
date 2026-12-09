@@ -2453,11 +2453,14 @@ fn validate_host(h: &HostSpec, index: usize) -> Result<()> {
     // a leading `-` would be parsed as ssh's own option (ProxyCommand =
     // local command execution), and `@`/whitespace would smuggle a second
     // user or host. Reject anything outside the plain name charsets.
-    let user_ok = h.user.bytes().enumerate().all(|(i, b)| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'.' | b'_' | b'-') && i > 0
-            || i == 0 && (b.is_ascii_alphabetic() || b == b'_')
-    }) && !h.user.starts_with('-');
+    let user_ok =
+        h.user
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && h.user.bytes().enumerate().all(|(i, b)| {
+                i == 0 || b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+            });
     if !user_ok {
         return Err(AnvilError::Validation(format!(
             "host[{index}].user {:?} is not a valid user name",
@@ -4118,6 +4121,9 @@ mod tests {
         };
         for (user, address) in [
             ("-oProxyCommand=evil", "h"),
+            ("-abc", "h"),
+            (".abc", "h"),
+            ("9abc", "h"),
             ("a b", "h"),
             ("a@b", "h"),
             ("u", "-oProxyCommand=evil"),

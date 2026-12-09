@@ -1014,17 +1014,23 @@ mod tests {
 
     #[test]
     fn credential_named_keys_are_masked_without_listing() {
-        // #90.14: names containing token/password/secret mask by default.
+        // #90.14: names containing token/password/secret mask by default —
+        // each marker pinned separately.
         let mut p = sample_plugin(Some("probe {{api_token}} {{other}}\n"));
-        p.apply_sh = "login {{api_token}} --to {{other}}\n".into();
+        p.apply_sh =
+            "login {{api_token}} {{db_password}} {{client_secret}} --to {{other}}\n".into();
         let e = p
             .enable(&values(&[
                 ("api_token", "SENTINELtok"),
+                ("db_password", "SENTINELpw"),
+                ("client_secret", "SENTINELsec"),
                 ("other", "/srv/data"),
             ]))
             .unwrap();
         let shown = e.declaration.redact(&e.declaration.render_apply());
-        assert!(!shown.contains("SENTINELtok"), "{shown}");
+        for sentinel in ["SENTINELtok", "SENTINELpw", "SENTINELsec"] {
+            assert!(!shown.contains(sentinel), "{sentinel} unmasked: {shown}");
+        }
         assert!(shown.contains("'/srv/data'"), "{shown}");
     }
 
