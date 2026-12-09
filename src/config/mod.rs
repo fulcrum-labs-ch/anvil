@@ -1917,9 +1917,7 @@ fn validate_caddy(
                 .into(),
         ));
     }
-    if (c.listen == "tailnet" || c.sites.iter().any(on_tailnet))
-        && firewall.is_some_and(|f| f.default_incoming == "allow")
-    {
+    if c.sites.iter().any(on_tailnet) && firewall.is_some_and(|f| f.default_incoming == "allow") {
         return Err(AnvilError::Validation(
             "a tailnet [caddy] site needs firewall.default_incoming = \"deny\" (or \"reject\"); \
              with \"allow\" ufw keeps nothing off the public interfaces"
@@ -4307,6 +4305,13 @@ mod tests {
         rejects(
             &format!(
                 "[tailscale]\n[firewall]\ndefault_incoming = \"allow\"\n[caddy]\nlisten = \"tailnet\"\n{ts_site}"
+            ),
+            "default_incoming",
+        );
+        // So does a mixed host, before caddy loads its fence.
+        rejects(
+            &format!(
+                "[tailscale]\n[firewall]\ndefault_incoming = \"allow\"\n[caddy]\n{ts_site}listen = \"tailnet\"\n{acme_site}"
             ),
             "default_incoming",
         );
