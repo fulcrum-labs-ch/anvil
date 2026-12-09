@@ -243,12 +243,13 @@ impl Module for OpenbaoModule {
             // A revert that put the package's config back: never run on it.
             // Restarted on the rejected config: run the restored one instead.
             .after_revert(format!(
-                "  rm -f {LOADED_STAMP}; if [ \"$(head -n1 {} 2>/dev/null)\" != {} ]; then {}; \
-                 elif [ \"${{__bao_r:-0}}\" = 1 ]; then systemctl restart openbao \
+                "  if [ \"$(head -n1 {} 2>/dev/null)\" != {} ]; then rm -f {LOADED_STAMP}; {}; \
+                 elif [ \"${{__bao_r:-0}}\" = 1 ]; then rm -f {LOADED_STAMP}; systemctl restart openbao && {record} \
                  || printf '{MARK_FAILED} openbao did not restart on the restored config\\n'; fi",
                 shell_escape(CONFIG_PATH),
                 shell_escape(MARKER),
-                stop()
+                stop(),
+                record = record_config(),
             ))
             // Rollback and removal restore the package's config: stop first.
             .rollback_first(format!("{}\n", stop()))
@@ -372,26 +373,35 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let f = dir.join("openbao.hcl");
             std::fs::write(&f, format!("{first}\nui = true\n")).unwrap();
+            let rec = dir.join("loaded");
+            std::fs::write(&rec, "old\n").unwrap();
             let script = format!(
                 "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo loaded ;; is-active) echo inactive; return 3 ;; is-enabled) echo disabled; return 1 ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n{pre}\n{}\n",
                 check
                     .replace(CONFIG_PATH, &f.to_string_lossy())
-                    .replace(LOADED_STAMP, &dir.join("loaded").to_string_lossy())
+                    .replace(LOADED_STAMP, &rec.to_string_lossy())
             );
             let out = std::process::Command::new("bash")
                 .args(["-c", &script])
                 .output()
                 .unwrap();
-            String::from_utf8_lossy(&out.stdout).into_owned()
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                std::fs::read_to_string(&rec).ok(),
+            )
         };
-        assert_eq!(run(MARKER, ""), "");
+        // No restart: the record of what runs still holds.
+        assert_eq!(run(MARKER, ""), ("".into(), Some("old\n".into())));
         assert_eq!(
             run("# Full configuration options can be found at", ""),
-            "systemctl disable --now openbao\n"
+            ("systemctl disable --now openbao\n".into(), None)
         );
         // Restarted on the rejected config (enable failed after it): the
-        // process must follow the restored file.
-        assert_eq!(run(MARKER, "__bao_r=1"), "systemctl restart openbao\n");
+        // process must follow the restored file, and is recorded on it.
+        let (out, rec) = run(MARKER, "__bao_r=1");
+        assert_eq!(out, "systemctl restart openbao\n");
+        let rec = rec.expect("recorded");
+        assert!(rec.len() == 65 && rec != "old\n", "{rec}");
     }
 
     #[test]
@@ -507,10 +517,17 @@ mod tests {
         let sum = std::process::Command::new("bash")
             .args([
                 "-c",
-                &format!("sha256sum < '{}' | cut -d' ' -f1", cfg.display()),
+                &format!(
+                    "set -o pipefail; sha256sum < '{}' | cut -d' ' -f1",
+                    cfg.display()
+                ),
             ])
             .output()
             .unwrap();
+        assert!(
+            sum.status.success() && sum.stdout.len() == 65,
+            "these tests need coreutils sha256sum"
+        );
         std::fs::write(
             &rec,
             if loaded {
