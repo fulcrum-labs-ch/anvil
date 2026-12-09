@@ -8,7 +8,7 @@ mkdir -p '/var/lib/anvil/runs' 2>/dev/null || true
 __reverts=()
 __creates=()
 __rundir=$(mktemp -d /var/lib/anvil/revert.XXXXXX 2>/dev/null || mktemp -d)
-trap 'rm -rf "$__rundir"; [ "$__manifest" = /dev/null ] || [ -s "$__manifest" ] || rm -f "$__manifest"' EXIT
+trap '[ -n "${__tmp:-}" ] && rm -f "$__tmp"; rm -rf "$__rundir"; [ "$__manifest" = /dev/null ] || [ -s "$__manifest" ] || rm -f "$__manifest"' EXIT
 __created_list=${ANVIL_STATE_DIR:-'/var/lib/anvil'}/created
 __anvil_created() { grep -qsxF -- "$1" "$__created_list"; }
 __anvil_remember() { __anvil_created "$1" || { mkdir -p "$(dirname "$__created_list")" && printf '%s\n' "$1" >> "$__created_list"; } || true; }
@@ -58,7 +58,11 @@ else
    __anvil_remember "$__path"
    __verb=Created
   fi
-  printf '%s' 'a2V5ID0gdmFsdWUK' | base64 -d > "$__path"
+  __tmp=$(mktemp "$(dirname "$__path")/.anvil.XXXXXX")
+  printf '%s' 'a2V5ID0gdmFsdWUK' | base64 -d > "$__tmp"
+  chown 'root:root' "$__tmp"
+  chmod '0640' "$__tmp"
+  mv -f "$__tmp" "$__path"
 fi
 if [ "$(stat -c '%a' "$__path")" != '640' ] || ! [ "$(stat -c '%U:%G' "$__path")" = 'root:root' ]; then
   if [ -z "$__verb" ]; then
@@ -106,7 +110,11 @@ else
    __anvil_remember "$__path"
    __verb=Created
   fi
-  printf '%s\n' "$__desired" > "$__path"
+  __tmp=$(mktemp "$(dirname "$__path")/.anvil.XXXXXX")
+  printf '%s\n' "$__desired" > "$__tmp"
+  chown 'root:root' "$__tmp"
+  chmod '0644' "$__tmp"
+  mv -f "$__tmp" "$__path"
 fi
 if [ "$(stat -c '%a' "$__path")" != '644' ] || ! [ "$(stat -c '%U:%G' "$__path")" = 'root:root' ]; then
   if [ -z "$__verb" ]; then

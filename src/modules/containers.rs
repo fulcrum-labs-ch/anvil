@@ -1222,7 +1222,7 @@ mod tests {
         // Gate precedes the install, which precedes any file write.
         let gate = apply.find("a Podman host needs Podman >= 4.4").unwrap();
         let install = apply.find(&apt_install(&["podman"])).unwrap();
-        let write = apply.find("base64 -d > \"$__path\"").unwrap();
+        let write = apply.find("base64 -d > \"$__tmp\"").unwrap();
         assert!(gate < install && install < write);
         // No Quadlets: only the iptables drop-in, nothing installed.
         let bare = podman(&[]);

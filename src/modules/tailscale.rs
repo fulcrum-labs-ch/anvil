@@ -499,7 +499,7 @@ mod tests {
         let rm = apply
             .find("rm -f \"$__rundir/tailscale-authkey\"")
             .expect("rm");
-        let trap = apply.find("trap 'rm -rf \"$__rundir\";").expect("trap");
+        let trap = apply.find("trap '").expect("trap");
         assert!(trap < write && write < up_at && up_at < rm);
         // The wide gate config sets no auth_key, so parse this script here, and
         // run the write line for real: the file lands 0600 with the key.

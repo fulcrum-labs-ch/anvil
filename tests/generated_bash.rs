@@ -189,10 +189,17 @@ fn apply_temp_files_live_under_the_run_dir() {
             let own_trap = lines
                 .get(i + 1)
                 .is_some_and(|n| n.trim_start().starts_with("trap ") && n.ends_with(" EXIT"));
+            // The engine's own write temp lives beside its target (rename
+            // must stay on one filesystem) and is removed by the apply
+            // EXIT trap's `$__tmp` cleanup.
+            let engine_tmp = line.contains(".anvil.XXXXXX")
+                && apply.contains("trap '")
+                && apply.contains("rm -f \"$__tmp\"");
             assert!(
                 line.contains("-p \"$__rundir\"")
                     || line.starts_with("__rundir=$(mktemp -d ")
-                    || own_trap,
+                    || own_trap
+                    || engine_tmp,
                 "module {}: temp file outside $__rundir: {line}",
                 m.id()
             );

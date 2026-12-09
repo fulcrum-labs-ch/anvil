@@ -796,7 +796,7 @@ fn apply_content_parts(f: &ManagedFile) -> (String, String, String) {
             (
                 String::new(),
                 format!("cmp -s \"$__path\" <(printf '%s' {b} | base64 -d)"),
-                format!("printf '%s' {b} | base64 -d > \"$__path\""),
+                format!("printf '%s' {b} | base64 -d > \"$__tmp\""),
             )
         }
         FileContent::Computed { generator } => (
@@ -804,7 +804,7 @@ fn apply_content_parts(f: &ManagedFile) -> (String, String, String) {
             "[ \"$(cat \"$__path\")\" = \"$__desired\" ]".to_string(),
             // `$(...)` dropped the generator's final newline; a config file
             // without one gets glued to the next file (augenrules).
-            "printf '%s\\n' \"$__desired\" > \"$__path\"".to_string(),
+            "printf '%s\\n' \"$__desired\" > \"$__tmp\"".to_string(),
         ),
     }
 }
@@ -849,7 +849,7 @@ impl Declaration {
              __reverts=()\n\
              __creates=()\n\
              __rundir=$(mktemp -d /var/lib/anvil/revert.XXXXXX 2>/dev/null || mktemp -d)\n\
-             trap 'rm -rf \"$__rundir\"; [ \"$__manifest\" = /dev/null ] || [ -s \"$__manifest\" ] || rm -f \"$__manifest\"' EXIT\n\
+             trap '[ -n \"${{__tmp:-}}\" ] && rm -f \"$__tmp\"; rm -rf \"$__rundir\"; [ \"$__manifest\" = /dev/null ] || [ -s \"$__manifest\" ] || rm -f \"$__manifest\"' EXIT\n\
              {created_fns}",
             manifest_dir = shell_escape(MANIFEST_DIR),
             module = self.module_id,
@@ -1007,7 +1007,11 @@ fn render_file_apply(f: &ManagedFile) -> String {
          \x20\x20 __anvil_remember \"$__path\"\n\
          \x20\x20 __verb=Created\n\
          \x20 fi\n\
+         \x20 __tmp=$(mktemp \"$(dirname \"$__path\")/.anvil.XXXXXX\")\n\
          \x20 {write}\n\
+         \x20 chown {owner} \"$__tmp\"\n\
+         \x20 chmod {mode} \"$__tmp\"\n\
+         \x20 mv -f \"$__tmp\" \"$__path\"\n\
          fi\n\
          if [ \"$(stat -c '%a' \"$__path\")\" != {mode_norm} ] || ! {owner_check}; then\n\
          \x20 if [ -z \"$__verb\" ]; then\n\
@@ -1567,16 +1571,18 @@ mod tests {
             s.contains("stat -c '%a'") && s.contains("stat -c '%U:%G'"),
             "apply must detect mode/owner drift:\n{s}"
         );
-        // chmod/chown land after the mode/owner drift check (i.e. outside the
-        // content `if`/`fi`), so they run regardless of whether content matched.
+        // The final chmod/chown on `$__path` land after the mode/owner drift
+        // check (i.e. outside the content `if`/`fi`), so they run regardless
+        // of whether content matched. (An earlier chmod/chown on the temp
+        // file, inside the write branch, does not count.)
         let mode_check = s.find("stat -c '%a'").expect("mode check");
         assert!(
-            s.find("chmod").unwrap() > mode_check,
-            "chmod after drift check:\n{s}"
+            s.rfind("chmod").unwrap() > mode_check,
+            "final chmod after drift check:\n{s}"
         );
         assert!(
-            s.find("chown").unwrap() > mode_check,
-            "chown after drift check:\n{s}"
+            s.rfind("chown").unwrap() > mode_check,
+            "final chown after drift check:\n{s}"
         );
     }
 
@@ -1591,8 +1597,8 @@ mod tests {
             "byte-exact compare via cmp + process sub:\n{s}"
         );
         assert!(
-            s.contains("| base64 -d > \"$__path\""),
-            "byte-exact write via inline decode:\n{s}"
+            s.contains("| base64 -d > \"$__tmp\""),
+            "byte-exact write via inline decode to temp:\n{s}"
         );
         assert!(
             !s.contains("__desired="),
@@ -1601,11 +1607,37 @@ mod tests {
     }
 
     #[test]
+    fn apply_writes_via_temp_file_then_renames_with_final_mode() {
+        // A session that dies mid-write must not leave a truncated live
+        // file, and a secret file must never sit at the umask mode between
+        // write and chmod (#90.1): write to a 0600 temp in the same dir,
+        // set owner/mode on the temp, then rename over the target.
+        let s = sample().render_apply();
+        let tmp = s
+            .find("mktemp \"$(dirname \"$__path\")/.anvil.XXXXXX\"")
+            .expect("temp file in target dir");
+        let write = s.find("> \"$__tmp\"").expect("write goes to temp");
+        let chmod = s.find("chmod").expect("chmod present");
+        let chown = s.find("chown").expect("chown present");
+        let mv = s.find("mv -f \"$__tmp\" \"$__path\"").expect("rename over");
+        assert!(
+            tmp < write && write < chmod && chmod < mv,
+            "temp order:\n{s}"
+        );
+        assert!(chown < mv, "chown on temp before rename:\n{s}");
+        assert!(
+            !s.contains("| base64 -d > \"$__path\"")
+                && !s.contains("printf '%s\\n' \"$__desired\" > \"$__path\""),
+            "no direct truncation of the live path:\n{s}"
+        );
+    }
+
+    #[test]
     fn apply_backs_up_before_overwrite() {
         let s = sample().render_apply();
         // Backup precedes the write in source order.
         let bak = s.find("cp -a").expect("backup present");
-        let write = s.find("base64 -d > \"$__path\"").expect("write present");
+        let write = s.find("base64 -d > \"$__tmp\"").expect("write present");
         assert!(bak < write, "must back up before writing");
         assert!(s.contains(BACKUP_SUFFIX));
         assert!(s.contains(MANIFEST_DIR));
@@ -1837,7 +1869,7 @@ mod tests {
         }
         // Apply still shares the compare/backup/write/chmod/chown logic.
         assert!(apply.contains("cp -a \"$__path\" \"$__path"));
-        assert!(apply.contains("printf '%s\\n' \"$__desired\" > \"$__path\""));
+        assert!(apply.contains("printf '%s\\n' \"$__desired\" > \"$__tmp\""));
         assert!(apply.contains("chmod"));
         assert!(apply.contains("chown"));
     }
