@@ -741,6 +741,29 @@ impl ApplyStep {
 
 /// Write `entries` to the host's registry in one remote step (always over
 /// ssh: a local module's entry lives on the host too). `Err` is the reason.
+/// The pending batch with stale aligned entries dropped (#90.12): an
+/// entry probed aligned earlier in this run is re-probed right before it
+/// is recorded, and kept only if still aligned. Converging entries
+/// (`None` probe) were probed this iteration and pass through. A dropped
+/// entry is simply not recorded; the next run re-probes and converges it.
+fn reprobe_aligned<'a>(
+    batch: &[(&'a registry::Entry, Option<(&str, bool)>)],
+    host: &HostSpec,
+    timeout: Option<Duration>,
+) -> Vec<&'a registry::Entry> {
+    batch
+        .iter()
+        .filter(|(_, probe)| match probe {
+            None => true,
+            Some((script, local)) => matches!(
+                exec_script(host, script, *local, timeout),
+                Ok(out) if out.success() && matches!(parse_probe(&out.stdout), Verdict::Aligned)
+            ),
+        })
+        .map(|(entry, _)| *entry)
+        .collect()
+}
+
 fn record(
     host: &HostSpec,
     entries: &[&registry::Entry],
@@ -1076,7 +1099,10 @@ fn apply_host(
             reason,
         });
     }
-    let mut unrecorded: Vec<&registry::Entry> = Vec::new();
+    // Aligned entries carry their probe script: before any flush they are
+    // re-probed (#90.12), so a concurrent run's later change is not
+    // recorded as converged under this run's config.
+    let mut unrecorded: Vec<(&registry::Entry, Option<(&str, bool)>)> = Vec::new();
     let mut record_error: Option<String> = None;
 
     for step in steps {
@@ -1096,7 +1122,7 @@ fn apply_host(
             match exec_script(host, &step.probe, step.local, timeout) {
                 Ok(out) if out.success() => match parse_probe(&out.stdout) {
                     Verdict::Aligned => {
-                        unrecorded.push(&step.entry);
+                        unrecorded.push((&step.entry, Some((step.probe.as_str(), step.local))));
                         outcomes.push(ApplyOutcome {
                             id: step.id,
                             status: ApplyStatus::Ok,
@@ -1144,8 +1170,9 @@ fn apply_host(
         let mut applied = None;
         if step.local {
             if record_error.is_none() {
-                unrecorded.push(&step.entry);
-                match record(host, &unrecorded, config, timeout) {
+                unrecorded.push((&step.entry, None));
+                let entries = reprobe_aligned(&unrecorded, host, timeout);
+                match record(host, &entries, config, timeout) {
                     Ok(()) => unrecorded.clear(),
                     Err(e) => {
                         unrecorded.pop();
@@ -1157,9 +1184,10 @@ fn apply_host(
                 applied = Some(exec_script(host, &step.apply, true, timeout));
             }
         } else if record_error.is_none() {
-            unrecorded.push(&step.entry);
+            unrecorded.push((&step.entry, None));
+            let entries = reprobe_aligned(&unrecorded, host, timeout);
             let sent = mutating(
-                &registry::record_then_apply(&unrecorded, config, &step.apply),
+                &registry::record_then_apply(&entries, config, &step.apply),
                 false,
                 lock_wait(timeout),
             );
@@ -1247,7 +1275,8 @@ fn apply_host(
     }
 
     if record_error.is_none() && !unrecorded.is_empty() {
-        if let Err(e) = record(host, &unrecorded, config, timeout) {
+        let entries = reprobe_aligned(&unrecorded, host, timeout);
+        if let Err(e) = record(host, &entries, config, timeout) {
             outcomes.push(ApplyOutcome {
                 id: "record",
                 status: ApplyStatus::Failed,

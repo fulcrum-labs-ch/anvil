@@ -1521,6 +1521,49 @@ fn rollback_fences_firewall_after_failed_sshd_rollback() {
 }
 
 #[test]
+fn aligned_batch_is_reprobed_before_recording() {
+    // #90.12: sshd probes aligned, then drifts before the batch flush;
+    // the flush re-probes it and must not record it as converged.
+    let dir = tmpdir();
+    let cfg = dir.join("reprobe.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[dns]\n",
+    )
+    .unwrap();
+    let body = "d=$(dirname \"$0\")\n\
+         printf '%s\\n' \"$__in\" >> \"$d/calls\"\n\
+         case \"$__in\" in *registry:\\ record*|*registry:\\ list*|*registry:\\ hashes*) echo 'anvil-registry: done'; exit 0;; esac\n\
+         mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         case \"$__in\" in *__manifest=*) echo 'CHANGED: applied'; exit 0;; esac\n\
+         cf=\"$d/probes-$mod\"; n=$(cat \"$cf\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$cf\"\n\
+         if [ \"$mod\" = sshd ] && [ \"$n\" -ge 2 ]; then echo 'DRIFTED: sshd moved'; else echo 'OK: aligned'; fi\n\
+         exit 0";
+    let t = "reprobe-aligned";
+    let out = Command::new(bin())
+        .env("PATH", fake_ssh(t, body))
+        .env("FAKE_REGISTRY", "body")
+        .args(["apply", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let calls = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("calls")).unwrap();
+    // dns stayed aligned and was recorded; sshd drifted at re-probe and
+    // its record entry must not appear.
+    assert!(calls.contains("/'dns'"), "dns recorded:\n{calls}");
+    assert!(
+        !calls.contains("/'sshd'"),
+        "drifted sshd not recorded:\n{calls}"
+    );
+}
+
+#[test]
 fn report_check_probes_hosts_and_fails_on_probe_errors() {
     let cfg = one_host_cfg(&tmpdir(), "report-check.toml");
 
