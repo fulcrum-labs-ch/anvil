@@ -85,8 +85,8 @@ ssh admin@host 'sudo ls /var/lib/anvil/; sudo find /etc -name "*.anvil.bak"'
 created or modified and every command it ran, with a timestamp.
 
 `/var/lib/anvil/run.lock` lets one apply or rollback script run on the host
-at a time: a second run's script waits up to 240 s, then fails naming the
-file.
+at a time: a second run's script waits up to 240 s (half of `--timeout`, if
+shorter), then fails naming the file. The file is root-only (0600).
 
 `/var/lib/anvil/applied/<module>/` (root-only) records which modules `apply`
 reached on this host: `meta` (anvil version, time, class, config file name,

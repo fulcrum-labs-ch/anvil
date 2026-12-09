@@ -823,7 +823,7 @@ pub const RUN_LOCK_WAIT: u32 = 240;
 pub fn run_locked(script: &str, wait: u32) -> String {
     format!(
         "__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"\n\
-         {{ mkdir -p \"${{__l%/*}}\" && exec 8>\"$__l\"; }} || {{ printf 'FAILED: cannot open %s\\n' \"$__l\"; exit 1; }}\n\
+         {{ mkdir -p \"${{__l%/*}}\" && (umask 077 && : >> \"$__l\") && chmod 600 \"$__l\" && exec 8>>\"$__l\"; }} || {{ printf 'FAILED: cannot open %s\\n' \"$__l\"; exit 1; }}\n\
          flock -w {wait} 8 || {{ printf 'FAILED: another anvil run holds %s (waited {wait}s)\\n' \"$__l\"; exit 1; }}\n\
          {script}"
     )
@@ -863,6 +863,20 @@ mod tests {
         assert!(s.find("exec 8>").unwrap() < lock);
         assert!(lock < s.find("echo ran").unwrap(), "lock before the script");
         assert!(s.contains("/var/lib/anvil}/run.lock"), "{s}");
+        // Root-only: anyone who can open it could hold it and stall every run.
+        let dir = std::env::temp_dir().join(format!("anvil-runlock-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::process::Command::new("bash")
+            .args(["-c", &s])
+            .env("ANVIL_STATE_DIR", &dir)
+            .output()
+            .unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(dir.join("run.lock"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
         // Behaviour, where flock exists (util-linux; not on macOS).
         if std::process::Command::new("bash")
             .args(["-c", "command -v flock"])

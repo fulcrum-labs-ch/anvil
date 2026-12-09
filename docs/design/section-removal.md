@@ -315,7 +315,8 @@ probes are not recorded.
 - **Concurrent runs.** Registry steps take `flock` on
   `/var/lib/anvil/applied/.lock` so an entry is never half-written. Each
   apply and rollback script takes `flock` on `/var/lib/anvil/run.lock` for
-  as long as it runs (#89), waiting up to 240 s for another run's script, so
+  as long as it runs (#89), waiting up to 240 s (half of `--timeout`, if
+  shorter) for another run's script; the file is root-only. So
   no second run acts between one script's steps. Probes, listings and
   registry steps take no run lock, so two runs can still interleave between
   their ssh calls; a lock held across a whole apply is out of scope here.
