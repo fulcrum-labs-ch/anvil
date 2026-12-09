@@ -884,7 +884,7 @@ fn ask(question: &str) -> bool {
 /// an earlier failure into an SSH lockout (or a mid-run reboot after a broken
 /// run) is skipped — its scripts must not run at all. Returns the printed
 /// reason, or `None` to proceed.
-fn safety_skip_reason(id: &str, failed_earlier: &[&'static str]) -> Option<String> {
+fn safety_skip_reason(id: &str, failed_earlier: &[&str]) -> Option<String> {
     match id {
         // Fencing in a host whose sshd/crypto change — or tailnet join, which
         // `tailnet_only_ssh` relies on as the SSH path — just failed risks lockout.
@@ -955,6 +955,14 @@ fn step_skip_reason(
             .then(|| tailnet_gate_reason(&host_ips(host)))
             .flatten()
     })
+}
+
+/// Rollback runs the same safety fence as apply (#90.3): after sshd/
+/// ssh_crypto/tailscale fails to roll back, the firewall steps that assume
+/// the restored SSH listener are skipped, not run on a broken chain.
+fn rollback_skip_reason(id: &str, failed: &[String]) -> Option<String> {
+    let failed: Vec<&str> = failed.iter().map(String::as_str).collect();
+    safety_skip_reason(id, &failed)
 }
 
 /// Two-phase apply for one host (R50): probe first, converge only what
@@ -3283,12 +3291,21 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
         } else {
             read_listed(host, timeout)
         };
+        let mut failed: Vec<String> = Vec::new();
         let modules = order_ids
             .iter()
             .map(|id| {
                 let id = id.as_str();
+                // Same safety fence as apply (#90.3): a step whose safety
+                // precondition broke earlier in this rollback must not run.
+                if let Some(reason) = rollback_skip_reason(id, &failed) {
+                    return (id.to_string(), ApplyStatus::Skipped, Some(reason));
+                }
                 let Some(r) = rendered.get(id) else {
                     let (status, reason) = rollback_left(host, id, &listed, timeout);
+                    if status == ApplyStatus::Failed {
+                        failed.push(id.to_string());
+                    }
                     return (id.to_string(), status, reason);
                 };
                 let wrapped = registry::wrap_rollback(&r.sent);
@@ -3344,6 +3361,9 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     }
                     Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
                 };
+                if status == ApplyStatus::Failed {
+                    failed.push(id.to_string());
+                }
                 (id.to_string(), status, reason)
             })
             .collect();
@@ -5087,6 +5107,20 @@ mod tests {
             remote_error(&noisy),
             "FAILED: docker daemon validation or reload failed, reverting"
         );
+    }
+
+    #[test]
+    fn rollback_skip_fences_firewall_after_failed_sshd() {
+        // #90.3: rollback mirrors apply's fence — after sshd/ssh_crypto/
+        // tailscale rollback fails, firewall-family steps are skipped.
+        let failed = vec!["sshd".to_string()];
+        assert!(rollback_skip_reason("firewall", &failed).is_some());
+        assert!(rollback_skip_reason("hetzner", &failed).is_some());
+        assert!(rollback_skip_reason("netcup", &failed).is_some());
+        assert!(rollback_skip_reason("dns", &failed).is_none());
+        assert!(rollback_skip_reason("firewall", &[]).is_none());
+        // Updates rollback, like apply, only runs after a clean chain.
+        assert!(rollback_skip_reason("updates", &failed).is_some());
     }
 
     #[test]
