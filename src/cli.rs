@@ -2605,6 +2605,20 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
             }
         };
 
+        // A requested path with no read result is a failed read, not an
+        // absent file (#90.5): reporting it absent would fake a clean diff.
+        if let Some(missing) = paths.iter().find(|p| !remote.contains_key(p.as_str())) {
+            failures += 1;
+            diff_read_failed(
+                &mut docs,
+                args.output,
+                host,
+                left,
+                format!("no read result for {missing}"),
+            );
+            continue;
+        }
+
         if args.output == OutputFormat::Human {
             println!("== host {} ==", host.address);
             print!("{}", left_text(left));

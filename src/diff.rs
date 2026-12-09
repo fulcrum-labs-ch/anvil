@@ -32,6 +32,9 @@ pub enum RemoteFile {
     Binary,
     /// File does not exist on the host.
     Absent,
+    /// Path exists but apply would refuse it: a symlink, or a non-regular
+    /// file (directory, FIFO, device). Never clean (#90.5).
+    Refused,
 }
 
 /// The remote file's `stat -c '%a'` mode and `stat -c '%U:%G'` owner — what the
@@ -67,7 +70,7 @@ impl FileChange {
         match current {
             RemoteFile::Absent => FileChange::Create,
             RemoteFile::Present(c) if c == desired => FileChange::None,
-            RemoteFile::Present(_) | RemoteFile::Binary => FileChange::Modify,
+            RemoteFile::Present(_) | RemoteFile::Binary | RemoteFile::Refused => FileChange::Modify,
         }
     }
 }
@@ -121,8 +124,12 @@ pub fn read_files_script(paths: &[String]) -> String {
         let esc = shell_escape(p);
         let b64_path = B64.encode(p.as_bytes());
         s.push_str(&format!(
-            "if [ -f {esc} ]; then\n\
+            "if [ -L {esc} ]; then\n\
+             \x20 printf '{marker} %s symlink -\\n' {b64_path}\n\
+             elif [ -f {esc} ]; then\n\
              \x20 printf '{marker} %s present %s %s\\n' {b64_path} \"$(stat -c '%a %U:%G' {esc} | base64 | tr -d '\\n' || printf -)\" \"$(base64 {esc} | tr -d '\\n')\"\n\
+             elif [ -e {esc} ]; then\n\
+             \x20 printf '{marker} %s other -\\n' {b64_path}\n\
              else\n\
              \x20 printf '{marker} %s absent -\\n' {b64_path}\n\
              fi\n",
@@ -150,27 +157,31 @@ pub fn parse_remote_files(stdout: &str) -> Vec<(String, RemoteFile, Option<Remot
         let Some(path) = decode_utf8(b64_path) else {
             continue;
         };
-        let (file, stat) = if status == "present" {
-            let stat = parts.next().and_then(decode_utf8).and_then(|s| {
-                let (mode, owner) = s.trim_end().split_once(' ')?;
-                Some(RemoteStat {
-                    mode: mode.to_string(),
-                    owner: owner.to_string(),
-                })
-            });
-            // A missing content field is an empty file; undecodable base64 is
-            // a malformed line, and valid base64 that isn't UTF-8 is binary.
-            let file = match parts.next().map(|b| B64.decode(b)) {
-                None => RemoteFile::Present(String::new()),
-                Some(Err(_)) => continue,
-                Some(Ok(bytes)) => match String::from_utf8(bytes) {
-                    Ok(c) => RemoteFile::Present(c),
-                    Err(_) => RemoteFile::Binary,
-                },
-            };
-            (file, stat)
-        } else {
-            (RemoteFile::Absent, None)
+        let (file, stat) = match status {
+            "present" => {
+                let stat = parts.next().and_then(decode_utf8).and_then(|s| {
+                    let (mode, owner) = s.trim_end().split_once(' ')?;
+                    Some(RemoteStat {
+                        mode: mode.to_string(),
+                        owner: owner.to_string(),
+                    })
+                });
+                // A missing content field is an empty file; undecodable base64 is
+                // a malformed line, and valid base64 that isn't UTF-8 is binary.
+                let file = match parts.next().map(|b| B64.decode(b)) {
+                    None => RemoteFile::Present(String::new()),
+                    Some(Err(_)) => continue,
+                    Some(Ok(bytes)) => match String::from_utf8(bytes) {
+                        Ok(c) => RemoteFile::Present(c),
+                        Err(_) => RemoteFile::Binary,
+                    },
+                };
+                (file, stat)
+            }
+            "absent" => (RemoteFile::Absent, None),
+            "symlink" | "other" => (RemoteFile::Refused, None),
+            // An unknown status is a malformed line, never "absent" (#90.5).
+            _ => continue,
         };
         out.push((path, file, stat));
     }
@@ -239,10 +250,15 @@ pub fn unified_diff(path: &str, current: &RemoteFile, desired: &str) -> String {
         RemoteFile::Present(c) => (c.as_str(), "current"),
         RemoteFile::Binary => ("", "current"),
         RemoteFile::Absent => ("", "absent"),
+        RemoteFile::Refused => ("", "current"),
     };
     let mut out = String::new();
     out.push_str(&format!("--- a/{path} ({cur_label})\n"));
     out.push_str(&format!("+++ b/{path} (desired)\n"));
+    if *current == RemoteFile::Refused {
+        out.push_str("refuses to manage: path is a symlink or not a regular file\n");
+        return out;
+    }
     if *current == RemoteFile::Binary {
         out.push_str("binary content differs (current is not valid UTF-8)\n");
         return out;
@@ -404,6 +420,44 @@ mod tests {
             FileChange::classify(&RemoteFile::Binary, "text\n"),
             FileChange::Modify
         );
+    }
+
+    #[test]
+    fn symlink_or_non_regular_remote_is_refused_never_clean() {
+        // #90.5: `[ -f ]` follows symlinks, so a symlink to a file holding
+        // the desired bytes diffed as up to date while apply refuses it.
+        // The read script now reports symlink/other states distinctly.
+        let script = read_files_script(&["/etc/linked".into()]);
+        let link_at = script.find("[ -L").expect("symlink test");
+        let file_at = script.find("[ -f").expect("regular test");
+        assert!(link_at < file_at, "symlink checked before -f:\n{script}");
+        assert!(script.contains("symlink"), "{script}");
+        assert!(script.contains("other"), "{script}");
+
+        for status in ["symlink", "other"] {
+            let line = format!("{DIFF_MARKER} {} {status} -", B64.encode("/etc/linked"));
+            let parsed = parse_remote_files(&line);
+            assert_eq!(parsed.len(), 1, "{status}");
+            assert_eq!(parsed[0].1, RemoteFile::Refused, "{status}");
+            assert_eq!(
+                FileChange::classify(&RemoteFile::Refused, "desired\n"),
+                FileChange::Modify,
+                "{status} must never classify clean"
+            );
+            let (change, text) = file_diff(
+                "/etc/linked",
+                &RemoteFile::Refused,
+                None,
+                "desired\n",
+                "0644",
+                "root:root",
+            );
+            assert_eq!(change, FileChange::Modify);
+            assert!(text.contains("refuses to manage"), "{status}: {text}");
+        }
+        // An unknown status is malformed, not absent.
+        let line = format!("{DIFF_MARKER} {} garbled -", B64.encode("/etc/linked"));
+        assert!(parse_remote_files(&line).is_empty());
     }
 
     #[test]

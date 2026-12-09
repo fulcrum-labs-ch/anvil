@@ -68,7 +68,12 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
              if [ -n \"$__reg\" ]; then\n\
              printf '%s\\n' \"$__reg\" >> \"$(dirname \"$0\")/registry\"\n\
              [ \"${{FAKE_REGISTRY:-}}\" = body ] || {{ echo 'anvil-registry: done'; exit 0; }}\n\
-             fi\n{body}\n"
+             fi\n\
+             if [ \"${{FAKE_DIFF_ABSENT:-}}\" = 1 ]; then\n\
+             case \"$__in\" in *ANVIL_DIFF*)\n\
+             printf '%s\\n' \"$__in\" | sed -n \"s/.*%s absent .*'\\\\([A-Za-z0-9+/=]*\\\\)'.*/ANVIL_DIFF \\\\1 absent -/p\"; exit 0;; esac\n\
+             fi\n\
+             {body}\n"
         ),
     )
     .unwrap();
@@ -1201,13 +1206,14 @@ fn apply_verbose_human_indents_module_output_six_spaces() {
 
 #[test]
 fn diff_classifies_absent_files_as_create() {
-    // The shim answers the read-files script with nothing, so every managed
-    // path reads as absent: JSON classifies `create` with a real diff body,
+    // The shim answers the read-files script with an absent record per
+    // path, so JSON classifies `create` with a real diff body,
     // human mode prints the diff indented, and both exit 0.
     let cfg = one_host_cfg(&tmpdir(), "diff-create.toml");
 
     let out = Command::new(bin())
         .env("PATH", fake_ssh("diff-json", "exit 0"))
+        .env("FAKE_DIFF_ABSENT", "1")
         .args(["diff", "--output", "json", "-c"])
         .arg(&cfg)
         .output()
@@ -1226,6 +1232,7 @@ fn diff_classifies_absent_files_as_create() {
 
     let human = Command::new(bin())
         .env("PATH", fake_ssh("diff-human", "exit 0"))
+        .env("FAKE_DIFF_ABSENT", "1")
         .args(["diff", "-c"])
         .arg(&cfg)
         .output()
@@ -3098,6 +3105,7 @@ fn run_left(test: &str, cfg: &Path, ids: &[&str], args: &[&str]) -> (Option<i32>
     let out = Command::new(bin())
         .env("PATH", &path)
         .env("FAKE_REGISTRY", "body")
+        .env("FAKE_DIFF_ABSENT", "1")
         .args(args)
         .arg("-c")
         .arg(cfg)
@@ -4517,7 +4525,9 @@ fn items_run(
     env: &[(&str, &str)],
 ) -> (Option<i32>, String, String, String) {
     let mut c = Command::new(bin());
-    c.env("PATH", items_shim(test)).env("FAKE_REGISTRY", "body");
+    c.env("PATH", items_shim(test))
+        .env("FAKE_REGISTRY", "body")
+        .env("FAKE_DIFF_ABSENT", "1");
     for (k, v) in env {
         c.env(k, v);
     }
