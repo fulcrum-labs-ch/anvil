@@ -84,6 +84,10 @@ ssh admin@host 'sudo ls /var/lib/anvil/; sudo find /etc -name "*.anvil.bak"'
 `/var/lib/anvil/runs/` keeps a manifest per module and run: every file it
 created or modified and every command it ran, with a timestamp.
 
+`/var/lib/anvil/run.lock` lets one apply or rollback script run on the host
+at a time: a second run's script waits up to 240 s, then fails naming the
+file.
+
 `/var/lib/anvil/applied/<module>/` (root-only) records which modules `apply`
 reached on this host: `meta` (anvil version, time, class, config file name,
 a fingerprint of the module's rollback) and that rollback as `rollback.sh`.

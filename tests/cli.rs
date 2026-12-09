@@ -64,7 +64,10 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
         &shim,
         format!(
             "#!/usr/bin/env bash\n__in=$(cat)\n\
+             __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __in=$(printf '%s\\n' \"$__in\" | sed 1,3d); __lk=locked ;; esac\n\
              __reg=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil registry: //p' | head -n 1)\n\
+             __k=$__reg; [ -n \"$__k\" ] || case \"$__in\" in 'set +e'*) __k=rollback ;; *__manifest=*) __k=apply ;; *) __k=probe ;; esac\n\
+             printf '%s %s\\n' \"$__k\" \"$__lk\" >> \"$(dirname \"$0\")/locks\"\n\
              if [ -n \"$__reg\" ]; then\n\
              printf '%s\\n' \"$__reg\" >> \"$(dirname \"$0\")/registry\"\n\
              [ \"${{FAKE_REGISTRY:-}}\" = body ] || {{ echo 'anvil-registry: done'; exit 0; }}\n\
@@ -4612,6 +4615,43 @@ fn every_connecting_command_lists_an_item_the_config_dropped() {
 
 fn v_str() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+#[test]
+fn only_steps_that_change_the_host_take_its_run_lock() {
+    // #89: apply and every rollback (stored or rendered) wait for another
+    // run's lock; reads and registry bookkeeping do not.
+    let check = |t: &str, want: &[&str]| {
+        let l = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("locks"))
+            .unwrap_or_default();
+        for k in want {
+            assert!(l.lines().any(|x| x == format!("{k} locked")), "{t}: {l}");
+        }
+        for x in l.lines() {
+            let (k, s) = x.split_once(' ').unwrap();
+            let changes = ["apply", "run", "rollback"].contains(&k);
+            assert_eq!(s == "locked", changes, "{t}: {l}");
+        }
+    };
+    let cfg = compose_cfg("items-lock.toml");
+    let list = items_listing(
+        &[("containers", true)],
+        &[("containers", GIT, true), ("containers", OLD, true)],
+        v_str(),
+    );
+    let env = [("FAKE_LIST", list.as_str())];
+    let args = ["apply", "--remove-apps", "--no-check"];
+    let (code, out, _, _) = items_run("lock-apply", &cfg, &args, &env);
+    assert_eq!(code, Some(0), "{out}");
+    check("lock-apply", &["run", "apply"]);
+    let args = ["rollback", "--only", "containers", "--item", GIT];
+    let (code, out, _, _) = items_run("lock-item", &cfg, &args, &env);
+    assert_eq!(code, Some(0), "{out}");
+    check("lock-item", &["rollback"]);
+    let sshd = one_host_cfg(&tmpdir(), "items-lock-plain.toml");
+    let (code, out, _, _) = items_run("lock-module", &sshd, &["rollback"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    check("lock-module", &["rollback"]);
 }
 
 #[test]

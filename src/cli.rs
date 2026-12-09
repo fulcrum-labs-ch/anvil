@@ -64,6 +64,15 @@ fn exec_script(
         .map_err(AnvilError::Ssh)
 }
 
+/// What goes to the host for a step that changes it: under the host run
+/// lock (#89), unless it runs on the operator's machine.
+fn mutating(script: &str, local: bool) -> String {
+    if local {
+        return script.to_string();
+    }
+    registry::run_locked(script, registry::RUN_LOCK_WAIT)
+}
+
 const DEFAULT_CONFIG: &str = "harden.toml";
 
 #[derive(Debug, Parser)]
@@ -1117,7 +1126,8 @@ fn apply_host(
             });
             continue;
         }
-        match exec_script(host, &step.apply, step.local, timeout) {
+        let sent = mutating(&step.apply, step.local);
+        match exec_script(host, &sent, step.local, timeout) {
             Ok(out) => {
                 let status = if out.success() {
                     parse_apply(&out.stdout)
@@ -3103,7 +3113,7 @@ fn run_stored(
         Some(key) => registry::render_run_item(id, key, hash),
         None => registry::render_run(id, hash),
     };
-    match exec_script(host, &run, false, timeout) {
+    match exec_script(host, &mutating(&run, false), false, timeout) {
         Ok(out) => {
             if !registry::rollback_completed(out.success(), &out.stdout) {
                 return (
@@ -3292,7 +3302,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     let (status, reason) = rollback_left(host, id, &listed, timeout);
                     return (id.to_string(), status, reason);
                 };
-                let wrapped = registry::wrap_rollback(&r.sent);
+                let wrapped = mutating(&registry::wrap_rollback(&r.sent), r.local);
                 let (status, reason) = match exec_script(host, &wrapped, r.local, timeout) {
                     Ok(out) => {
                         let status = if out.success() {
@@ -3690,7 +3700,8 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
         let failed = |r: String| (ApplyStatus::Failed, Some(r));
         let (status, reason) = match &configured {
             Some((sent, _, _, stored)) => {
-                match exec_script(host, &registry::wrap_rollback(sent), local, timeout) {
+                let wrapped = mutating(&registry::wrap_rollback(sent), local);
+                match exec_script(host, &wrapped, local, timeout) {
                     Ok(out) if registry::rollback_completed(out.success(), &out.stdout) => {
                         let items = [(key.to_string(), stored.clone())];
                         match forget_items(host, id, &items, timeout) {
@@ -4271,6 +4282,15 @@ mod tests {
                 .collect(),
         };
         left_config(&cfg, &listing, target)
+    }
+
+    #[test]
+    fn steps_that_change_a_host_take_its_run_lock() {
+        let locked = registry::run_locked("echo x\n", registry::RUN_LOCK_WAIT);
+        assert_eq!(mutating("echo x\n", false), locked);
+        assert_ne!(locked, "echo x\n");
+        // hetzner/netcup run on the operator's machine: no host lock there.
+        assert_eq!(mutating("echo x\n", true), "echo x\n");
     }
 
     #[test]

@@ -312,11 +312,13 @@ probes are not recorded.
   a host clock that went back can defeat). Otherwise the backup stays and a
   retry restores again. So a path restored from a backup is never deleted
   by a later run.
-- **Concurrent runs.** anvil has no host lock today, and two applies against
-  one host at the same time are unsupported with or without this design.
-  Registry steps take `flock` on `/var/lib/anvil/applied/.lock` so an entry
-  is never half-written. A host-wide lock held across a whole apply is out of
-  scope here.
+- **Concurrent runs.** Registry steps take `flock` on
+  `/var/lib/anvil/applied/.lock` so an entry is never half-written. Each
+  apply and rollback script takes `flock` on `/var/lib/anvil/run.lock` for
+  as long as it runs (#89), waiting up to 240 s for another run's script, so
+  no second run acts between one script's steps. Probes, listings and
+  registry steps take no run lock, so two runs can still interleave between
+  their ssh calls; a lock held across a whole apply is out of scope here.
 - **What is stored.** The config and the apply script are never written to
   the host. `rollback.sh` is stored for every remote module, root-only, next
   to the files that already hold the same names (domains, accounts, project

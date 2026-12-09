@@ -811,6 +811,24 @@ fn listed(id: String, meta: &str, script: &str, hash: &str) -> Listed {
     e
 }
 
+/// Seconds a mutating script waits for another run's lock (#89).
+pub const RUN_LOCK_WAIT: u32 = 240;
+
+/// `script` under the host-wide run lock (#89): one apply or rollback at a
+/// time per host, so another run cannot act between a script's steps (a
+/// rollback's stop and its restore). The kernel drops it when the script's
+/// shell exits: a killed run leaves nothing to clean up.
+/// shortcut: a background child that inherits fd 8 holds the lock on; the
+/// bounded wait and the file named in the message are the way out.
+pub fn run_locked(script: &str, wait: u32) -> String {
+    format!(
+        "__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"\n\
+         {{ mkdir -p \"${{__l%/*}}\" && exec 8>\"$__l\"; }} || {{ printf 'FAILED: cannot open %s\\n' \"$__l\"; exit 1; }}\n\
+         flock -w {wait} 8 || {{ printf 'FAILED: another anvil run holds %s (waited {wait}s)\\n' \"$__l\"; exit 1; }}\n\
+         {script}"
+    )
+}
+
 /// Run a rollback script in a subshell and print [`DONE`] only after it
 /// returned 0, so a dropped connection or an early failure is never read as
 /// a finished rollback. Not `( … ) && printf`: bash ignores `set -e` inside
@@ -837,6 +855,57 @@ pub fn rollback_completed(exit_ok: bool, stdout: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_mutating_script_runs_under_the_host_run_lock() {
+        let s = run_locked("echo ran\n", 7);
+        let lock = s.find("flock -w 7 8").expect("bounded wait on fd 8");
+        assert!(s.find("exec 8>").unwrap() < lock);
+        assert!(lock < s.find("echo ran").unwrap(), "lock before the script");
+        assert!(s.contains("/var/lib/anvil}/run.lock"), "{s}");
+        // Behaviour, where flock exists (util-linux; not on macOS).
+        if std::process::Command::new("bash")
+            .args(["-c", "command -v flock"])
+            .output()
+            .map_or(true, |o| !o.status.success())
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("anvil-runlock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |script: &str| {
+            std::process::Command::new("bash")
+                .args(["-c", script])
+                .env("ANVIL_STATE_DIR", &dir)
+                .output()
+                .unwrap()
+        };
+        let o = run(&run_locked("echo ran\n", 1));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "ran\n");
+        // Another run holds it: wait, then fail loudly, never run.
+        let mut holder = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &format!(
+                    "exec 8>'{}/run.lock'; flock 8; echo held; sleep 3",
+                    dir.display()
+                ),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(holder.stdout.as_mut().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let o = run(&run_locked("echo ran\n", 1));
+        holder.wait().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(!o.status.success() && !out.contains("ran\n"), "{out}");
+        assert!(out.contains("FAILED: another anvil run holds"), "{out}");
+    }
 
     #[test]
     fn what_a_part_owns_is_kept_in_its_meta() {
