@@ -843,8 +843,9 @@ impl Declaration {
         let mut s = header(&self.module_id);
         s.push_str(&format!(
             "__ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)\n\
-             __manifest={manifest_dir}/{module}.$__ts\n\
+             __manifest={manifest_dir}/{module}.$__ts.$$\n\
              mkdir -p {manifest_dir} 2>/dev/null || true\n\
+             find {manifest_dir} -maxdepth 1 -name '{module}.????????T????????.*' -mtime +90 -delete 2>/dev/null || true\n\
              : > \"$__manifest\" 2>/dev/null || __manifest=/dev/null\n\
              __reverts=()\n\
              __creates=()\n\
@@ -1748,6 +1749,20 @@ mod tests {
         assert!(
             !s.contains("${__path//\\//%}") && !s.contains("${__r//\\//%}"),
             "old colliding transform gone:\n{s}"
+        );
+    }
+
+    #[test]
+    fn manifest_names_are_unique_and_old_ones_pruned() {
+        // #90.11: second-resolution names truncated a same-second earlier
+        // manifest; the pid suffix keeps both. Apply also prunes this
+        // module's manifests older than 90 days so the per-file
+        // last-change scan stays bounded.
+        let s = sample().render_apply();
+        assert!(s.contains(".$__ts.$$"), "pid-unique manifest name:\n{s}");
+        assert!(
+            s.contains("-mtime +90 -delete"),
+            "old manifests pruned on apply:\n{s}"
         );
     }
 

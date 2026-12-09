@@ -2,8 +2,9 @@
 set -euo pipefail
 # anvil module: golden
 __ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)
-__manifest='/var/lib/anvil/runs'/golden.$__ts
+__manifest='/var/lib/anvil/runs'/golden.$__ts.$$
 mkdir -p '/var/lib/anvil/runs' 2>/dev/null || true
+find '/var/lib/anvil/runs' -maxdepth 1 -name 'golden.????????T????????.*' -mtime +90 -delete 2>/dev/null || true
 : > "$__manifest" 2>/dev/null || __manifest=/dev/null
 __reverts=()
 __creates=()
