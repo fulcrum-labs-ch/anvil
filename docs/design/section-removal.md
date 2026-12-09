@@ -314,13 +314,15 @@ probes are not recorded.
   by a later run.
 - **Concurrent runs.** Registry steps take `flock` on
   `/var/lib/anvil/applied/.lock` so an entry is never half-written. Each
-  record, apply and rollback script takes `flock` on the root-only
+  record-and-apply script — the record in a subshell, then the apply, in
+  one ssh call — and each rollback script takes `flock` on the root-only
   `/var/lib/anvil/run.lock` for as long as it runs (#89), so no second run
-  acts between one script's steps. The record step waits up to 240 s (half
-  of `--timeout`, if shorter) and is refused before it records anything; the
-  apply that follows its record waits as long as it takes, since a refusal
-  there would leave the new rollback recorded for the old config. Rollbacks
-  wait up to the same bound. Probes, listings and
+  acts between one script's steps. The wait is bounded (up to 240 s, half
+  of `--timeout` if shorter), and a refusal precedes both halves. The two
+  sharing one script is load-bearing: the remote shell outlives a killed
+  ssh, so a separate apply waiting without a bound could run after its
+  timeout was reported failed, while one refused after its record would
+  leave the new rollback recorded for the old config. Probes, listings and
   registry steps take no run lock, so two runs can still interleave between
   their ssh calls; a lock held across a whole apply is out of scope here.
 - **What is stored.** The config and the apply script are never written to

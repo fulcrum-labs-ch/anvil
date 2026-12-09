@@ -417,6 +417,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- engine (#89): a module's record and its apply now travel in one script
+  under one bounded `run.lock` wait, instead of the apply waiting without
+  a bound after the record. The remote shell outlives a killed `ssh`, so
+  that unbounded wait could converge the host after the run had already
+  reported the step `failed` on `--timeout`; and a refusal in between
+  would have left the new rollback recorded for the old config. A refusal
+  or timeout now precedes both halves, or neither happens.
 - `[containers]`, `[greptimedb]`: when a reload fails after the containers
   were already recreated (for example a GreptimeDB dashboard import), anvil
   restored the old compose file or Quadlet but left the containers on the

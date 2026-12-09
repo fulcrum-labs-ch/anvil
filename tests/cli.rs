@@ -67,10 +67,17 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
              __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __lk=locked; case \"$(printf '%s\\n' \"$__in\" | sed -n 3p)\" in 'flock -w '*) __lk=bounded ;; esac; __in=$(printf '%s\\n' \"$__in\" | sed 1,3d) ;; esac\n\
              __reg=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil registry: //p' | head -n 1)\n\
              __k=$__reg; [ -n \"$__k\" ] || case \"$__in\" in 'set +e'*) __k=rollback ;; *__manifest=*) __k=apply ;; *) __k=probe ;; esac\n\
+             __full=$__in; __combined=; case \"$__in\" in *'# anvil registry: record'*__manifest=*) __combined=1; __in=$(printf '%s\\n' \"$__in\" | sed '1,/^)$/d') ;; esac\n\
+             if [ -n \"$__combined\" ]; then\n\
+             {{ printf 'record %s\\n' \"$__lk\"; printf 'apply %s\\n' \"$__lk\"; }} >> \"$(dirname \"$0\")/locks\"\n\
+             printf 'record\\n' >> \"$(dirname \"$0\")/registry\"\n\
+             [ \"${{FAKE_REGISTRY:-}}\" = body ] || {{ echo 'anvil-registry: done'; __reg=; }}\n\
+             elif [ -n \"$__reg\" ]; then\n\
              printf '%s %s\\n' \"$__k\" \"$__lk\" >> \"$(dirname \"$0\")/locks\"\n\
-             if [ -n \"$__reg\" ]; then\n\
              printf '%s\\n' \"$__reg\" >> \"$(dirname \"$0\")/registry\"\n\
              [ \"${{FAKE_REGISTRY:-}}\" = body ] || {{ echo 'anvil-registry: done'; exit 0; }}\n\
+             else\n\
+             printf '%s %s\\n' \"$__k\" \"$__lk\" >> \"$(dirname \"$0\")/locks\"\n\
              fi\n{body}\n"
         ),
     )
@@ -2817,7 +2824,7 @@ fn listing_shim(
         &format!(
             "log=\"$(dirname \"$0\")/log\"\n\
              case \"$__reg\" in\n\
-             record) echo record >> \"$log\"; {record} ;;\n\
+             record) echo record >> \"$log\"; {record}; if [ -n \"$__combined\" ]; then echo apply >> \"$log\"; {module}; fi ;;\n\
              hashes) echo hashes >> \"$log\"; {hashes} ;;\n\
              list) echo list >> \"$log\"; {list} ;;\n\
              delete) echo \"delete $(printf '%s\\n' \"$__in\" | sed -n \"s/.* = '\\([0-9a-f]*\\)' ].*/\\1/p\")\" >> \"$log\"; \
@@ -3378,7 +3385,7 @@ fn left_rollback_shim_v(
              run) echo run >> \"$log\"; {run} ;;\n\
              forget) echo forget >> \"$log\"; [ -z \"${{FAKE_FORGET:-}}\" ] || {{ eval \"$FAKE_FORGET\"; exit; }}; echo 'anvil-registry: done' ;;\n\
              delete) echo delete >> \"$log\"; echo 'anvil-registry: done' ;;\n\
-             record) echo record >> \"$log\"; echo 'anvil-registry: done' ;;\n\
+             record) echo record >> \"$log\"; echo 'anvil-registry: done'; if [ -n \"$__combined\" ]; then echo apply >> \"$log\"; echo 'OK: x'; fi ;;\n\
              *) echo \"rollback $(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\" >> \"$log\"; \
              echo 'CHANGED: x'; echo; echo 'anvil-registry: done' ;;\n\
              esac",
@@ -4457,7 +4464,7 @@ forget) say forget; answer "${FAKE_FORGET:-}"; echo "$ok" ;;
 forget-items)
   item=$(printf '%s\n' "$__in" | sed -n 's|^__i="\$__m/items"/\([0-9a-f]*\)$|\1|p' | tr '\n' ' ' | sed 's/ $//')
   say forget-items; answer "${FAKE_FORGET_ITEMS:-}"; echo "$ok" ;;
-delete|record) say "$__reg"; echo "$ok" ;;
+delete|record) say "$__reg"; echo "$ok"; if [ -n "$__combined" ]; then say apply; echo 'OK: x'; fi ;;
 *) case "$__in" in
    'set +e'*)
      m=$(printf '%s\n' "$__in" | sed -n 's/^# anvil module: //p' | head -n 1)
@@ -4630,13 +4637,13 @@ fn only_steps_that_change_the_host_take_its_run_lock() {
                 "{t}: {l}"
             );
         }
-        // An apply waits as long as it takes (it follows its record); the
-        // rest give up after a bound and say so.
+        // Record and apply go in one script under one bounded lock wait:
+        // a refusal precedes both, and a transport timeout cannot strand
+        // the record (the remote shell outlives a killed ssh) (#89).
         for x in l.lines() {
             let (k, s) = x.split_once(' ').unwrap();
             let want = match k {
-                "apply" => "locked",
-                "record" | "run" | "rollback" => "bounded",
+                "record" | "apply" | "run" | "rollback" => "bounded",
                 _ => "open",
             };
             assert_eq!(s, want, "{t}: {l}");
@@ -5478,7 +5485,7 @@ fn real_registry_shim(test: &str) -> (std::ffi::OsString, PathBuf) {
     let body = r#"dir="$(dirname "$0")"
 case "$__reg" in
 run) echo run >> "$dir/log"; echo 'CHANGED: undone'; echo; echo 'anvil-registry: done' ;;
-?*) echo "$__reg" >> "$dir/log"; printf '%s\n' "$__in" | ANVIL_STATE_DIR="$dir/state" bash ;;
+?*) echo "$__reg" >> "$dir/log"; if [ -n "$__combined" ]; then printf '%s\n' "$__full" | sed -n '1,/^)$/p' | ANVIL_STATE_DIR="$dir/state" bash; echo apply >> "$dir/log"; echo 'CHANGED: x'; else printf '%s\n' "$__in" | ANVIL_STATE_DIR="$dir/state" bash; fi ;;
 *) case "$__in" in
    'set +e'*) echo rollback >> "$dir/log"; echo 'CHANGED: x'; echo; echo 'anvil-registry: done' ;;
    *__manifest=*) echo apply >> "$dir/log"; echo 'CHANGED: x' ;;

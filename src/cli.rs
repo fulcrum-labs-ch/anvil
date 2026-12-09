@@ -65,9 +65,11 @@ fn exec_script(
 }
 
 /// What goes to the host for a step that changes it: under the host run
-/// lock (#89), waiting `wait` seconds at most (`None`: no limit), unless it
-/// runs on the operator's machine.
-fn mutating(script: &str, local: bool, wait: Option<u32>) -> String {
+/// lock (#89), waiting `wait` seconds at most, unless it runs on the
+/// operator's machine. The wait is always bounded: an unbounded `flock`
+/// outlives a timed-out ssh (the remote shell is not killed with it) and
+/// would run after the failure was reported.
+fn mutating(script: &str, local: bool, wait: u32) -> String {
     if local {
         return script.to_string();
     }
@@ -751,7 +753,7 @@ fn record(
         &mutating(
             &registry::render_record(entries, config),
             false,
-            Some(lock_wait(timeout)),
+            lock_wait(timeout),
         ),
         false,
         timeout,
@@ -760,6 +762,15 @@ fn record(
         Ok(out) if out.success() => Err("the record step did not complete".into()),
         Ok(out) => Err(remote_error(&out)),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Why a record step failed: the same reading `record` gives its result.
+fn record_reason(out: &ssh::RemoteOutput) -> String {
+    if out.success() {
+        "the record step did not complete".into()
+    } else {
+        remote_error(out)
     }
 }
 
@@ -1115,35 +1126,54 @@ fn apply_host(
         }
 
         // Phase 2: converge, only once the host has recorded the module.
+        // A remote step's record and apply are one script under one
+        // bounded lock wait (#89): a refusal precedes both, and a
+        // transport timeout cannot strand the record, because the
+        // remote shell would outlive it and run both or neither. A
+        // local step keeps the two calls: its apply runs here, where a
+        // timeout kill reaches it, and only its record travels.
         let drift = (!no_check).then_some("drifted");
-        if record_error.is_none() {
+        let mut applied = None;
+        if step.local {
+            if record_error.is_none() {
+                unrecorded.push(&step.entry);
+                match record(host, &unrecorded, config, timeout) {
+                    Ok(()) => unrecorded.clear(),
+                    Err(e) => {
+                        unrecorded.pop();
+                        record_error = Some(e);
+                    }
+                }
+            }
+            if record_error.is_none() {
+                applied = Some(exec_script(host, &step.apply, true, timeout));
+            }
+        } else if record_error.is_none() {
             unrecorded.push(&step.entry);
-            match record(host, &unrecorded, config, timeout) {
-                Ok(()) => unrecorded.clear(),
+            let sent = mutating(
+                &registry::record_then_apply(&unrecorded, config, &step.apply),
+                false,
+                lock_wait(timeout),
+            );
+            match exec_script(host, &sent, false, timeout) {
+                // `DONE` mid-output: the record half finished (its
+                // subshell succeeded); what follows is the apply's.
+                Ok(out) if out.stdout.lines().any(|l| l.trim() == registry::DONE) => {
+                    unrecorded.clear();
+                    applied = Some(Ok(out));
+                }
+                Ok(out) => {
+                    unrecorded.pop();
+                    record_error = Some(record_reason(&out));
+                }
                 Err(e) => {
                     unrecorded.pop();
-                    record_error = Some(e);
+                    record_error = Some(e.to_string());
                 }
             }
         }
-        if let Some(e) = &record_error {
-            failed.push(step.id);
-            outcomes.push(ApplyOutcome {
-                id: step.id,
-                status: ApplyStatus::Failed,
-                drift,
-                detail: Some(format!(
-                    "not converged: could not record it on the host: {e}"
-                )),
-                output: String::new(),
-            });
-            continue;
-        }
-        // Recorded already: a refusal now would leave the new rollback
-        // recorded for the old config, so wait as long as it takes.
-        let sent = mutating(&step.apply, step.local, None);
-        match exec_script(host, &sent, step.local, timeout) {
-            Ok(out) => {
+        match applied {
+            Some(Ok(out)) => {
                 let status = if out.success() {
                     parse_apply(&out.stdout)
                 } else {
@@ -1169,13 +1199,30 @@ fn apply_host(
                     output: out.stdout,
                 });
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 failed.push(step.id);
                 outcomes.push(ApplyOutcome {
                     id: step.id,
                     status: ApplyStatus::Failed,
                     drift,
                     detail: Some(e.to_string()),
+                    output: String::new(),
+                });
+            }
+            // No apply ran: the record was refused (or an earlier step's
+            // failure still stands in `record_error`).
+            None => {
+                let reason = record_error
+                    .clone()
+                    .unwrap_or_else(|| "could not record it".into());
+                failed.push(step.id);
+                outcomes.push(ApplyOutcome {
+                    id: step.id,
+                    status: ApplyStatus::Failed,
+                    drift,
+                    detail: Some(format!(
+                        "not converged: could not record it on the host: {reason}"
+                    )),
                     output: String::new(),
                 });
             }
@@ -3130,7 +3177,7 @@ fn run_stored(
     };
     match exec_script(
         host,
-        &mutating(&run, false, Some(lock_wait(timeout))),
+        &mutating(&run, false, lock_wait(timeout)),
         false,
         timeout,
     ) {
@@ -3325,7 +3372,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                 let wrapped = mutating(
                     &registry::wrap_rollback(&r.sent),
                     r.local,
-                    Some(lock_wait(timeout)),
+                    lock_wait(timeout),
                 );
                 let (status, reason) = match exec_script(host, &wrapped, r.local, timeout) {
                     Ok(out) => {
@@ -3724,11 +3771,7 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
         let failed = |r: String| (ApplyStatus::Failed, Some(r));
         let (status, reason) = match &configured {
             Some((sent, _, _, stored)) => {
-                let wrapped = mutating(
-                    &registry::wrap_rollback(sent),
-                    local,
-                    Some(lock_wait(timeout)),
-                );
+                let wrapped = mutating(&registry::wrap_rollback(sent), local, lock_wait(timeout));
                 match exec_script(host, &wrapped, local, timeout) {
                     Ok(out) if registry::rollback_completed(out.success(), &out.stdout) => {
                         let items = [(key.to_string(), stored.clone())];
@@ -4314,21 +4357,33 @@ mod tests {
 
     #[test]
     fn steps_that_change_a_host_take_its_run_lock() {
-        let locked = registry::run_locked("echo x\n", Some(registry::RUN_LOCK_WAIT));
-        assert_eq!(mutating("echo x\n", false, Some(lock_wait(None))), locked);
+        let locked = registry::run_locked("echo x\n", registry::RUN_LOCK_WAIT);
+        assert_eq!(mutating("echo x\n", false, lock_wait(None)), locked);
         assert_ne!(locked, "echo x\n");
         // hetzner/netcup run on the operator's machine: no host lock there.
-        assert_eq!(mutating("echo x\n", true, Some(9)), "echo x\n");
-        assert_eq!(mutating("echo x\n", true, None), "echo x\n");
-        // An apply after its record waits as long as it takes: refused,
-        // it would leave the new rollback recorded for the old config.
-        assert!(mutating("x", false, None).contains("\nflock 8 ||"));
+        assert_eq!(mutating("echo x\n", true, 9), "echo x\n");
         // Under --timeout the bounded wait ends first: the FAILED line.
         let secs = |t: u64| Some(Duration::from_secs(t));
         assert_eq!(lock_wait(secs(60)), 30);
         assert_eq!(lock_wait(secs(1)), 0);
         assert_eq!(lock_wait(secs(10_000)), registry::RUN_LOCK_WAIT);
         assert_eq!(lock_wait(None), registry::RUN_LOCK_WAIT);
+        // Record and apply are one script (#89): the record, in its
+        // subshell, precedes the apply, under a single bounded flock, so
+        // a refusal or a timeout strands neither half.
+        let entry = registry::Entry::new(&crate::engine::Declaration::new("demo"), "test");
+        let both =
+            registry::record_then_apply(&[&entry], Path::new("harden.toml"), "echo applied\n");
+        let sent = mutating(&both, false, lock_wait(None));
+        let rec = sent.find("# anvil registry: record").unwrap();
+        let app = sent.find("echo applied").unwrap();
+        assert!(rec < app, "{sent}");
+        assert!(
+            sent.contains(&format!("flock -w {} 8", registry::RUN_LOCK_WAIT)),
+            "{sent}"
+        );
+        let close = sent.find("\n)\n").unwrap();
+        assert!(rec < close && close < app, "{sent}");
     }
 
     #[test]
