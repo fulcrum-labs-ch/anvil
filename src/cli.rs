@@ -1091,6 +1091,17 @@ fn rollback_skip_reason(id: &str, failed: &[String]) -> Option<String> {
     safety_skip_reason(id, &failed)
 }
 
+/// Whether the listener is on its restored config after `id`'s rollback.
+/// Only sshd's own rollback says so: the port is its setting, and an
+/// ssh_crypto rollback reloads sshd with whatever is on disk (#92).
+fn listener_after(id: &str, exec_failed: bool, ready: bool) -> bool {
+    match id {
+        "sshd" => !exec_failed,
+        "ssh_crypto" if exec_failed => false,
+        _ => ready,
+    }
+}
+
 /// The failure list the rollback fence consults: once the listener is
 /// ready again, earlier sshd/ssh_crypto failures no longer fence (the
 /// listener is on the restored config); other failures still do.
@@ -3552,9 +3563,9 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
         };
         let mut failed: Vec<String> = Vec::new();
         // Listener readiness, tracked separately from reported failures:
-        // once an sshd/ssh_crypto rollback has executed (successfully, or
-        // past the listener-moved marker), a later firewall rollback is
-        // safe even if the other SSH step failed earlier.
+        // once the sshd rollback has executed (successfully, or past the
+        // listener-moved marker), a later firewall rollback is safe even
+        // if ssh_crypto failed earlier.
         let mut listener_ready = false;
         let modules = order_ids
             .iter()
@@ -3570,12 +3581,8 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     let (status, reason, exec_failed) = rollback_left(host, id, &listed, timeout);
                     if exec_failed {
                         failed.push(id.to_string());
-                        if matches!(id, "sshd" | "ssh_crypto") {
-                            listener_ready = false;
-                        }
-                    } else if matches!(id, "sshd" | "ssh_crypto") {
-                        listener_ready = true;
                     }
+                    listener_ready = listener_after(id, exec_failed, listener_ready);
                     return (id.to_string(), status, reason);
                 };
                 let wrapped = mutating(
@@ -3651,12 +3658,8 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                 };
                 if exec_failed {
                     failed.push(id.to_string());
-                    if matches!(id, "sshd" | "ssh_crypto") {
-                        listener_ready = false;
-                    }
-                } else if matches!(id, "sshd" | "ssh_crypto") {
-                    listener_ready = true;
                 }
+                listener_ready = listener_after(id, exec_failed, listener_ready);
                 (id.to_string(), status, reason)
             })
             .collect();
@@ -5181,6 +5184,20 @@ mod tests {
         assert!(any);
         assert_eq!(outcomes[0].status, ApplyStatus::Failed);
         assert_eq!(failed, vec!["sshd"], "no duplicate fence entry");
+    }
+
+    #[test]
+    fn only_an_sshd_rollback_vouches_for_the_listener() {
+        // #92: the port is sshd's. A rolled-back ssh_crypto reloads sshd
+        // with whatever a failed sshd rollback left on disk, so it never
+        // clears the fence; a failure of either sets it again.
+        assert!(listener_after("sshd", false, false));
+        assert!(!listener_after("sshd", true, true));
+        assert!(!listener_after("ssh_crypto", false, false));
+        assert!(listener_after("ssh_crypto", false, true));
+        assert!(!listener_after("ssh_crypto", true, true));
+        assert!(listener_after("dns", true, true));
+        assert!(!listener_after("dns", false, false));
     }
 
     #[test]

@@ -565,9 +565,9 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   umask mode (#90).
 
 - `rollback` skips the firewall steps after a failed `sshd`, `ssh_crypto` or
-  `tailscale` rollback, as `apply` does. One exception: when one of `sshd`
-  and `ssh_crypto` fails and the other is then rolled back, the firewall
-  steps run, because that rollback reloaded sshd (#90).
+  `tailscale` rollback, as `apply` does. One exception: when `ssh_crypto`
+  fails and `sshd` is then rolled back, the firewall steps run, because
+  sshd is back on its restored port (#90, #92).
 
 - `apply` probes an aligned module again right before recording it, so a
   change made by an overlapping run is not recorded as converged. A no-op
