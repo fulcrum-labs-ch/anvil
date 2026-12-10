@@ -4,7 +4,7 @@ set -euo pipefail
 __ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)
 __manifest='/var/lib/anvil/runs'/golden.$__ts.$$
 mkdir -p '/var/lib/anvil/runs' 2>/dev/null || true
-find '/var/lib/anvil/runs' -maxdepth 1 -name 'golden.????????T????????.*' -mtime +90 -delete 2>/dev/null || true
+find '/var/lib/anvil/runs' -maxdepth 1 -name 'golden.????????T??????.*' -mtime +90 -delete 2>/dev/null || true
 : > "$__manifest" 2>/dev/null || __manifest=/dev/null
 __reverts=()
 __creates=()
@@ -16,7 +16,7 @@ __anvil_remember() { __anvil_created "$1" || { mkdir -p "$(dirname "$__created_l
 __anvil_last_change() { __p="$1" awk -F '\t' '($1 == "Created" || $1 == "Modified" || $1 == "Restored") && $2 == ENVIRON["__p"] { print $3 "\t" $1 }' "${ANVIL_STATE_DIR:-/var/lib/anvil}"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }
 __anvil_restored() { { mkdir -p "${ANVIL_STATE_DIR:-/var/lib/anvil}/runs" && printf 'Restored\t%s\t%s\n' "$1" "$(date +%Y%m%dT%H%M%S)" >> "${ANVIL_STATE_DIR:-/var/lib/anvil}/runs/restored"; } 2>/dev/null; }
 __anvil_forget() { [ -f "$__created_list" ] || return 0; grep -vxF -- "$1" "$__created_list" > "$__created_list.tmp" 2>/dev/null || true; [ -f "$__created_list.tmp" ] && mv -f "$__created_list.tmp" "$__created_list" 2>/dev/null || true; }
-__anvil_key() { __k=${1//%/%25}; printf '%s' "${__k//\//%2F}"; }
+__anvil_key() { printf '%s' "$1" | sha256sum | cut -c1-32; }
 __path='/etc/golden-static'
 if [ -L "$__path" ]; then
   printf 'FAILED: %s is a symlink; refusing to manage a symlinked path\n' "$__path"

@@ -652,6 +652,11 @@ pub const MARK_CHANGED: &str = "CHANGED:";
 pub const MARK_DRIFTED: &str = "DRIFTED:";
 pub const MARK_OK: &str = "OK:";
 pub const MARK_FAILED: &str = "FAILED:";
+/// Progress marker (not a status): printed by a reload guard once the
+/// listening socket has moved to the restored/new config, before later
+/// reload steps that may still fail. Rollback fencing reads it to tell
+/// "listener moved, service reload failed" from "never moved".
+pub const MARK_LISTENER_MOVED: &str = "LISTENER-MOVED:";
 
 /// Interpret probe output. Any `DRIFTED:` line means drift; its text is a
 /// reason.
@@ -836,7 +841,7 @@ impl Declaration {
             "__ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)\n\
              __manifest={manifest_dir}/{module}.$__ts.$$\n\
              mkdir -p {manifest_dir} 2>/dev/null || true\n\
-             find {manifest_dir} -maxdepth 1 -name '{module}.????????T????????.*' -mtime +90 -delete 2>/dev/null || true\n\
+             find {manifest_dir} -maxdepth 1 -name '{module}.????????T??????.*' -mtime +90 -delete 2>/dev/null || true\n\
              : > \"$__manifest\" 2>/dev/null || __manifest=/dev/null\n\
              __reverts=()\n\
              __creates=()\n\
@@ -1122,8 +1127,9 @@ fn render_file_rollback(f: &ManagedFile) -> String {
 /// up and a rollback restored, also when that rollback is retried (#39).
 /// `__anvil_restored <path>` writes the `Restored` line a rollback records
 /// before it drops the backup it restored from. `__anvil_key <path>` is the
-/// rundir copy name for a path: `%`→`%25`, `/`→`%2F`, which is injective —
-/// the old `/`→`%` alone collided `/etc/a/b` with `/etc/a%b` (#90.10).
+/// rundir copy name for a path: a fixed-size digest of the path, so very
+/// long paths still fit a filename component and `/etc/a/b` never collides
+/// with `/etc/a%b` (#90.10).
 fn created_list_fns() -> String {
     format!(
         "__created_list=${{ANVIL_STATE_DIR:-{state}}}/created\n\
@@ -1132,7 +1138,7 @@ fn created_list_fns() -> String {
          __anvil_last_change() {{ __p=\"$1\" awk -F '\\t' '($1 == \"Created\" || $1 == \"Modified\" || $1 == \"Restored\") && $2 == ENVIRON[\"__p\"] {{ print $3 \"\\t\" $1 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }}\n\
          __anvil_restored() {{ {{ mkdir -p \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs\" && printf 'Restored\\t%s\\t%s\\n' \"$1\" \"$(date +%Y%m%dT%H%M%S)\" >> \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs/restored\"; }} 2>/dev/null; }}\n\
          __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n\
-         __anvil_key() {{ __k=${{1//%/%25}}; printf '%s' \"${{__k//\\//%2F}}\"; }}\n",
+         __anvil_key() {{ printf '%s' \"$1\" | sha256sum | cut -c1-32; }}\n",
         state = shell_escape(CREATED_LIST.trim_end_matches("/created")),
     )
 }
@@ -1741,6 +1747,11 @@ mod tests {
             !s.contains("${__path//\\//%}") && !s.contains("${__r//\\//%}"),
             "old colliding transform gone:\n{s}"
         );
+        // Fixed-size: a 248-byte path's key must fit a filename component.
+        assert!(
+            s.contains("sha256sum | cut -c1-32"),
+            "digest key, not expanding encoding:\n{s}"
+        );
     }
 
     #[test]
@@ -1751,9 +1762,11 @@ mod tests {
         // last-change scan stays bounded.
         let s = sample().render_apply();
         assert!(s.contains(".$__ts.$$"), "pid-unique manifest name:\n{s}");
+        // %Y%m%dT%H%M%S is 8 digits, T, 6 digits: the glob must match an
+        // actual generated name (demo.20260801T123456.1234).
         assert!(
-            s.contains("-mtime +90 -delete"),
-            "old manifests pruned on apply:\n{s}"
+            s.contains("-name 'demo.????????T??????.*' -mtime +90 -delete"),
+            "prune glob matches generated names:\n{s}"
         );
     }
 

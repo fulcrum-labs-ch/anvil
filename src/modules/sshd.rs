@@ -20,12 +20,15 @@ pub const DROP_IN: &str = "/etc/ssh/sshd_config.d/05-anvil.conf";
 /// (Ubuntu 22.10+) `ssh.socket` owns the listening port and only picks up a
 /// `Port` change on `daemon-reload` + socket restart; a running
 /// `ssh.service` is then reloaded for every other directive. Otherwise reload
-/// across the service names Debian/Ubuntu have used. In the socket branch
-/// that service reload is best-effort (`|| true`): the socket restart has
-/// already moved the listener, so its failure must not fail the reload.
+/// across the service names Debian/Ubuntu have used. The socket branch
+/// prints `LISTENER-MOVED:` after the socket restart: from there the
+/// listener is on the new config even if the service reload then fails,
+/// so rollback fencing must not treat the failure as "never moved"
+/// (while still reporting it, so a retry reloads the service).
 pub const RELOAD: &str = "if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then \
 systemctl daemon-reload && systemctl restart ssh.socket \
-&& { ! systemctl is-active --quiet ssh || systemctl reload ssh || true; }; \
+&& printf 'LISTENER-MOVED:\\n' \
+&& { ! systemctl is-active --quiet ssh || systemctl reload ssh; }; \
 else systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
 || service ssh reload; fi";
 
@@ -125,12 +128,19 @@ mod tests {
             apply.contains("service ssh reload"),
             "non-socket fallback kept"
         );
-        // Once ssh.socket restarted, the listener is on the new port, so a
-        // failing `reload ssh` must not fail the reload (rollback would
-        // then fence the firewall step that re-opens the restored port).
+        // After the socket restart the listener has moved: the marker
+        // lets rollback fencing tell that from a reload that never moved
+        // it, while a failed service reload still fails (and retries).
+        let restart = apply.find("systemctl restart ssh.socket").unwrap();
+        let marker = apply.find("LISTENER-MOVED:").unwrap();
+        let svc = apply.find("systemctl reload ssh").unwrap();
         assert!(
-            apply.contains("systemctl reload ssh || true"),
-            "socket-branch service reload is best-effort"
+            restart < marker && marker < svc,
+            "marker between restart and service reload"
+        );
+        assert!(
+            !apply.contains("systemctl reload ssh || true"),
+            "service reload failure is reported, not masked"
         );
     }
 

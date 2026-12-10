@@ -519,10 +519,13 @@ impl Plugin {
 
         let mut declaration =
             Declaration::new(id.clone()).command(ManagedCommand::new(describe, detect, converge));
-        for (name, v) in values
-            .iter()
-            .filter(|(k, _)| self.secrets.contains(k) || is_secret_key_name(k))
-        {
+        for (name, v) in values.iter().filter(|(k, v)| {
+            // The name heuristic applies to scalars only: selecting an
+            // unused array/table here would fail the whole plugin load
+            // in scalar_str. Explicitly listed keys keep the old check.
+            self.secrets.contains(k)
+                || (is_secret_key_name(k) && !matches!(v, Value::Array(_) | Value::Table(_)))
+        }) {
             declaration = declaration.secret(scalar_str(&self.name, name, v)?);
         }
         Ok(EnabledPlugin {
@@ -1032,6 +1035,17 @@ mod tests {
             assert!(!shown.contains(sentinel), "{sentinel} unmasked: {shown}");
         }
         assert!(shown.contains("'/srv/data'"), "{shown}");
+        // An unused composite whose name matches the heuristic must not
+        // fail the load (it is never substituted).
+        p.apply_sh = "install --target {{other}}\n".into();
+        p.check_sh = None;
+        let mut with_array = values(&[("other", "/srv/data")]);
+        with_array.insert(
+            "token_scopes".into(),
+            Value::Array(vec![Value::String("read".into())]),
+        );
+        p.enable(&with_array)
+            .expect("array value does not block enable");
     }
 
     #[test]

@@ -15,7 +15,9 @@ use serde_json::json;
 
 use crate::config::{load, Config, HostSpec};
 use crate::diff::{self, FileChange, RemoteFile, RemoteStat};
-use crate::engine::{parse_apply, parse_probe, ApplyStatus, Verdict, MARK_FAILED};
+use crate::engine::{
+    parse_apply, parse_probe, ApplyStatus, Verdict, MARK_FAILED, MARK_LISTENER_MOVED,
+};
 use crate::error::AnvilError;
 use crate::local;
 use crate::modules::{lynis, Module, Plan};
@@ -45,6 +47,25 @@ fn forget_local_runs() {
     LOCAL_RUNS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
+/// One execution with no caching. The cached path below exists so a
+/// fleet-wide probe of unchanged local state runs once (hetzner/netcup);
+/// a freshness re-probe must observe current state, so it comes here.
+fn exec_script_fresh(
+    host: &HostSpec,
+    script: &str,
+    local: bool,
+    timeout: Option<Duration>,
+) -> crate::error::Result<ssh::RemoteOutput> {
+    if !local {
+        return ssh::run(host, script, timeout);
+    }
+    // local::run only fails with AnvilError::Ssh; keep its message, rewrap.
+    local::run(script, timeout).map_err(|e| match e {
+        AnvilError::Ssh(m) => AnvilError::Ssh(m),
+        other => AnvilError::Ssh(other.to_string()),
+    })
+}
+
 fn exec_script(
     host: &HostSpec,
     script: &str,
@@ -56,9 +77,8 @@ fn exec_script(
     }
     let mut runs = LOCAL_RUNS.lock().unwrap_or_else(|p| p.into_inner());
     runs.entry(script.to_string())
-        // local::run only fails with AnvilError::Ssh; keep its message, rewrap below.
         .or_insert_with(|| {
-            local::run(script, timeout).map_err(|e| match e {
+            exec_script_fresh(host, script, true, timeout).map_err(|e| match e {
                 AnvilError::Ssh(m) => m,
                 other => other.to_string(),
             })
@@ -759,7 +779,7 @@ fn reprobe_aligned<'a>(
         .filter(|(_, probe)| match probe {
             None => true,
             Some((script, local)) => matches!(
-                exec_script(host, script, *local, timeout),
+                exec_script_fresh(host, script, *local, timeout),
                 Ok(out) if out.success() && matches!(parse_probe(&out.stdout), Verdict::Aligned)
             ),
         })
@@ -3261,7 +3281,7 @@ fn run_stored(
                 return (
                     ApplyStatus::Failed,
                     Some(format!("{}{skew}", remote_error(&out))),
-                    true,
+                    !out.stdout.contains(MARK_LISTENER_MOVED),
                 );
             }
             match forget_hash(host, id, item, hash, timeout) {
@@ -3480,7 +3500,13 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                         } else {
                             ApplyStatus::Failed
                         };
-                        exec_failed = status == ApplyStatus::Failed;
+                        // A listener-moved marker (sshd socket restart)
+                        // means the restored port is live even when a
+                        // later reload step failed: executed for fencing,
+                        // still reported Failed above.
+                        exec_failed = status == ApplyStatus::Failed
+                            && !(matches!(id, "sshd" | "ssh_crypto")
+                                && out.stdout.contains(MARK_LISTENER_MOVED));
                         let reason = (status == ApplyStatus::Failed).then(|| remote_error(&out));
                         // Forget the module only on proof the rollback completed.
                         // A no-rollback entry undid nothing: it waits for the
