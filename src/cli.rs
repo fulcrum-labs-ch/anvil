@@ -1091,6 +1091,17 @@ fn rollback_skip_reason(id: &str, failed: &[String]) -> Option<String> {
     safety_skip_reason(id, &failed)
 }
 
+/// Whether the listener is on its restored config after `id`'s rollback.
+/// Only sshd's own rollback says so: the port is its setting, and an
+/// ssh_crypto rollback reloads sshd with whatever is on disk (#92).
+fn listener_after(id: &str, exec_failed: bool, ready: bool) -> bool {
+    match id {
+        "sshd" => !exec_failed,
+        "ssh_crypto" if exec_failed => false,
+        _ => ready,
+    }
+}
+
 /// The failure list the rollback fence consults: once the listener is
 /// ready again, earlier sshd/ssh_crypto failures no longer fence (the
 /// listener is on the restored config); other failures still do.
@@ -1103,6 +1114,22 @@ fn effective_failed(failed: &[String], listener_ready: bool) -> Vec<String> {
             .collect()
     } else {
         failed.to_vec()
+    }
+}
+
+/// The outcome of a step the fence skipped. A skipped `firewall` is as
+/// unconverged as a failed one, so it joins `failed` for the steps that
+/// must not follow it (#92).
+fn skipped(id: &'static str, reason: String, failed: &mut Vec<&'static str>) -> ApplyOutcome {
+    if id == "firewall" {
+        failed.push(id);
+    }
+    ApplyOutcome {
+        id,
+        status: ApplyStatus::Skipped,
+        drift: None,
+        detail: Some(reason),
+        output: String::new(),
     }
 }
 
@@ -1192,13 +1219,7 @@ fn apply_host(
 
     for step in steps {
         if let Some(reason) = step_skip_reason(step.id, &failed, closes_public_ssh, host) {
-            outcomes.push(ApplyOutcome {
-                id: step.id,
-                status: ApplyStatus::Skipped,
-                drift: None,
-                detail: Some(reason),
-                output: String::new(),
-            });
+            outcomes.push(skipped(step.id, reason, &mut failed));
             continue;
         }
 
@@ -1264,13 +1285,7 @@ fn apply_host(
                 // that fence covers stops here.
                 if let Some(reason) = step_skip_reason(step.id, &failed, closes_public_ssh, host) {
                     unrecorded.pop();
-                    outcomes.push(ApplyOutcome {
-                        id: step.id,
-                        status: ApplyStatus::Skipped,
-                        drift: None,
-                        detail: Some(reason),
-                        output: String::new(),
-                    });
+                    outcomes.push(skipped(step.id, reason, &mut failed));
                     continue;
                 }
             }
@@ -3548,9 +3563,9 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
         };
         let mut failed: Vec<String> = Vec::new();
         // Listener readiness, tracked separately from reported failures:
-        // once an sshd/ssh_crypto rollback has executed (successfully, or
-        // past the listener-moved marker), a later firewall rollback is
-        // safe even if the other SSH step failed earlier.
+        // once the sshd rollback has executed (successfully, or past the
+        // listener-moved marker), a later firewall rollback is safe even
+        // if ssh_crypto failed earlier.
         let mut listener_ready = false;
         let modules = order_ids
             .iter()
@@ -3566,12 +3581,8 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     let (status, reason, exec_failed) = rollback_left(host, id, &listed, timeout);
                     if exec_failed {
                         failed.push(id.to_string());
-                        if matches!(id, "sshd" | "ssh_crypto") {
-                            listener_ready = false;
-                        }
-                    } else if matches!(id, "sshd" | "ssh_crypto") {
-                        listener_ready = true;
                     }
+                    listener_ready = listener_after(id, exec_failed, listener_ready);
                     return (id.to_string(), status, reason);
                 };
                 let wrapped = mutating(
@@ -3608,7 +3619,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                         let cleared = match hashes.iter().find(|(e, _)| e == id).filter(|_| done) {
                             Some((_, hash)) => forget_items(host, id, &r.items, timeout)
                                 .and_then(|()| forget(host, id, hash, &r.stored, timeout)),
-                            None => Ok(()),
+                            None => Ok(false),
                         };
                         // Items the config no longer names were not touched:
                         // name them, or say that they could not be listed.
@@ -3637,7 +3648,20 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                                     note.map_or(String::new(), |n| format!("; {n}"))
                                 )),
                             ),
-                            Ok(()) => (status, note.or(reason)),
+                            // Rolled back, and the host kept the record (#92).
+                            Ok(true) => {
+                                let kept = "its record on the host was kept: it is not the \
+                                            record this rollback read, or it was written for \
+                                            another rollback (a wider config, or another \
+                                            anvil version)";
+                                let all: Vec<String> = reason
+                                    .into_iter()
+                                    .chain(note)
+                                    .chain([kept.to_string()])
+                                    .collect();
+                                (status, Some(all.join("; ")))
+                            }
+                            Ok(false) => (status, note.or(reason)),
                         }
                     }
                     Err(e) => {
@@ -3647,12 +3671,8 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                 };
                 if exec_failed {
                     failed.push(id.to_string());
-                    if matches!(id, "sshd" | "ssh_crypto") {
-                        listener_ready = false;
-                    }
-                } else if matches!(id, "sshd" | "ssh_crypto") {
-                    listener_ready = true;
                 }
+                listener_ready = listener_after(id, exec_failed, listener_ready);
                 (id.to_string(), status, reason)
             })
             .collect();
@@ -3832,14 +3852,15 @@ fn rollback_clears_entry(id: &str) -> bool {
 }
 
 /// Delete `id`'s registry entry if it still has `hash` and was recorded for
-/// the rollback `stored` (#39).
+/// the rollback `stored` (#39). `Ok(true)`: the host kept it as another
+/// record than that one.
 fn forget(
     host: &HostSpec,
     id: &str,
     hash: &str,
     stored: &str,
     timeout: Option<Duration>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     match exec_script(
         host,
         &mutating(
@@ -3850,7 +3871,9 @@ fn forget(
         false,
         timeout,
     ) {
-        Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(()),
+        Ok(out) if registry::completed(out.success(), &out.stdout) => {
+            Ok(out.stdout.lines().any(|l| l.trim() == registry::KEPT))
+        }
         Ok(out) if out.success() => Err("the delete step did not complete".into()),
         Ok(out) => Err(remote_error(&out)),
         Err(e) => Err(e.to_string()),
@@ -5177,6 +5200,20 @@ mod tests {
         assert!(any);
         assert_eq!(outcomes[0].status, ApplyStatus::Failed);
         assert_eq!(failed, vec!["sshd"], "no duplicate fence entry");
+    }
+
+    #[test]
+    fn only_an_sshd_rollback_vouches_for_the_listener() {
+        // #92: the port is sshd's. A rolled-back ssh_crypto reloads sshd
+        // with whatever a failed sshd rollback left on disk, so it never
+        // clears the fence; a failure of either sets it again.
+        assert!(listener_after("sshd", false, false));
+        assert!(!listener_after("sshd", true, true));
+        assert!(!listener_after("ssh_crypto", false, false));
+        assert!(listener_after("ssh_crypto", false, true));
+        assert!(!listener_after("ssh_crypto", true, true));
+        assert!(listener_after("dns", true, true));
+        assert!(!listener_after("dns", false, false));
     }
 
     #[test]

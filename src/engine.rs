@@ -187,6 +187,12 @@ pub struct Declaration {
     /// succeeded (never in rollback), e.g. images a restart just released.
     /// Must not fail the apply.
     pub after_apply: Option<String>,
+    /// Run in apply after a guarded reload failed, before any file is put
+    /// back: for what must happen while the new files are still in place.
+    /// `__anvil_reverts_to <path>` prints the file the revert will put back
+    /// for `path` (nothing: it removes it). An `exit` here leaves the new
+    /// files in place.
+    pub before_revert: Option<String>,
     /// Run in apply after a failed guarded reload restored the files, just
     /// before the exit: puts a service the reload already changed (a
     /// recreated container) back on the restored files. Must not fail.
@@ -304,6 +310,12 @@ impl Declaration {
 
     pub fn guarded_reload(mut self, r: ReloadGuard) -> Self {
         self.reload = Some(r);
+        self
+    }
+
+    /// See [`Declaration::before_revert`].
+    pub fn before_revert(mut self, script: impl Into<String>) -> Self {
+        self.before_revert = Some(script.into());
         self
     }
 
@@ -470,6 +482,7 @@ impl Declaration {
             if p.reload.is_some()
                 || p.apply_only_reload.is_some()
                 || p.after_apply.is_some()
+                || p.before_revert.is_some()
                 || p.after_revert.is_some()
                 || p.runs_locally
                 || !p.items.is_empty()
@@ -881,6 +894,7 @@ impl Declaration {
             s.push_str(&render_reload_guard(
                 guard,
                 self.apply_only_reload.as_deref(),
+                self.before_revert.as_deref(),
                 self.after_revert.as_deref(),
             ));
         }
@@ -1218,9 +1232,17 @@ fn render_command_apply(c: &ManagedCommand) -> String {
 fn render_reload_guard(
     g: &ReloadGuard,
     apply_only: Option<&str>,
+    before_revert: Option<&str>,
     after_revert: Option<&str>,
 ) -> String {
     let desc = shell_escape(&g.describe);
+    let before = before_revert
+        .map(|x| {
+            format!(
+                "\x20 __anvil_reverts_to() {{ if [[ \" ${{__creates[*]-}} \" == *\" $1 \"* ]]; then :; elif [ -f \"$__rundir/$(__anvil_key \"$1\")\" ]; then printf '%s' \"$__rundir/$(__anvil_key \"$1\")\"; elif [ -f \"$1{BACKUP_SUFFIX}\" ]; then printf '%s' \"$1{BACKUP_SUFFIX}\"; fi; }}\n{x}\n"
+            )
+        })
+        .unwrap_or_default();
     let after = after_revert.map(|x| format!("{x}\n")).unwrap_or_default();
     let more = apply_only
         .map(|x| format!("\n}} && {{ {x}"))
@@ -1233,6 +1255,7 @@ fn render_reload_guard(
          \x20 printf '{ok} %s validated and reloaded\\n' {desc}\n\
          else\n\
          \x20 printf '{failed} %s validation or reload failed, reverting\\n' {desc} >&2\n\
+         {before}\
          \x20 for __c in \"${{__creates[@]:-}}\"; do\n\
          \x20\x20 [ -n \"$__c\" ] || continue\n\
          \x20\x20 rm -f \"$__c\"\n\
@@ -1801,6 +1824,77 @@ mod tests {
         // Only the whole module has a guard, so an item cannot carry one.
         let item = sample().item("a", Declaration::new("demo").after_revert("true"));
         assert_eq!(item.overlaps().len(), 1);
+    }
+
+    #[test]
+    fn before_revert_runs_before_any_file_is_put_back() {
+        // #92: a module that must act while its new files are still in
+        // place (stop a service before an older config returns).
+        let guard = |d: Declaration| {
+            d.guarded_reload(ReloadGuard {
+                describe: "demo".into(),
+                validate: "true".into(),
+                reload: "false".into(),
+            })
+        };
+        let d = guard(sample()).before_revert("echo hold");
+        let apply = d.render_apply();
+        let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
+        assert!(at("validation or reload failed, reverting") < at("__anvil_reverts_to() {"));
+        assert!(at("__anvil_reverts_to() {") < at("echo hold\n"));
+        assert!(at("echo hold\n") < at("for __c in "));
+        assert!(!d.render_rollback().contains("hold") && !d.render_probe().contains("hold"));
+        // Unset: the guard is as it was.
+        assert!(!guard(sample())
+            .render_apply()
+            .contains("__anvil_reverts_to"));
+        let item = sample().item("a", Declaration::new("demo").before_revert("true"));
+        assert_eq!(item.overlaps().len(), 1);
+
+        // Run the failure branch for real: what `__anvil_reverts_to` names
+        // is the file the revert loop then puts back.
+        let dir = std::env::temp_dir().join(format!("anvil-brv-{}", std::process::id()));
+        let path = dir.join("f").to_string_lossy().into_owned();
+        let apply = guard(sample())
+            .before_revert(format!(
+                "__to=$(__anvil_reverts_to {path}); [ -z \"$__to\" ] || cp \"$__to\" {path}.seen"
+            ))
+            .render_apply();
+        let branch = &apply[apply.find("\n# guarded reload:").unwrap()..];
+        let to = |pre: &str| {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("run")).unwrap();
+            std::fs::write(&path, "new").unwrap();
+            let script = format!(
+                // macOS has no `mv -T`: the stub drops the flags.
+                "{}__rundir={}\n__anvil_forget() {{ :; }}\nmv() {{ command mv -f \"$3\" \"$4\"; }}\n__creates=(); __reverts=({path})\n{pre}\n{branch}",
+                created_list_fns(),
+                dir.join("run").to_string_lossy()
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let read = |p: String| std::fs::read_to_string(p).ok();
+            (read(format!("{path}.seen")), read(path.clone()))
+        };
+        // Nothing kept: the revert removes the file, and the helper names none.
+        assert_eq!(to(""), (None, None));
+        let bak = format!("{path}{BACKUP_SUFFIX}");
+        let first = to(&format!("printf first > {bak}"));
+        assert_eq!(first, (Some("first".into()), Some("first".into())));
+        // This run's copy wins over the first backup, in both.
+        let both = to(&format!(
+            "printf first > {bak}; printf run > \"$__rundir/$(__anvil_key {path})\""
+        ));
+        assert_eq!(both, (Some("run".into()), Some("run".into())));
+        // A file this run created is removed, whatever backup lies beside it.
+        let made = to(&format!(
+            "printf first > {bak}; __creates=({path}); __reverts=()"
+        ));
+        assert_eq!(made, (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

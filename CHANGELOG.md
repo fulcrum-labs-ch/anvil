@@ -447,6 +447,37 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[caddy]`: the rollback of an all-public config now closes Caddy's
+  public ports first when the host still runs a fenced Caddyfile (a
+  tailnet site beside a public one). That is the state an apply of the
+  all-public config leaves when it fails before changing Caddy, and the
+  rollback stored for it is what a later removal of `[caddy]` runs.
+  Until now that rollback restored the older Caddyfile with the public
+  ports open, which could expose a tailnet site. An all-public host
+  keeps its ports on rollback, as before. The stored rollback of every
+  `[caddy]` host changes with this: a rollback run before the next apply
+  works, and reports that the host kept the module's record (#92).
+
+- `[openbao]`: when a failed apply is about to put the package's config
+  back on a unit anvil had taken over, OpenBao is confirmed stopped and
+  disabled first, while anvil's loopback config is still on disk. If the
+  stop cannot be confirmed, nothing is put back. Until now the config was
+  restored first, so an interruption between the two left the package's
+  all-interface listener for the next start (#92).
+
+- `rollback`: the step that deletes a module's record now leaves a record
+  written after the rollback read it, even one with the same stored script
+  (a re-apply landing in between). Until now it deleted that newer record,
+  and a later removal had no rollback to run. When the host keeps a record
+  for this reason, or because it was written for another rollback (by
+  another anvil version), the module's row now says so. Limit: a record
+  carries its time to the second, so the same script recorded twice
+  within one second is still one record to the delete step (#92).
+
+- `[beszel]`: the agent is no longer started in a run whose `firewall` step
+  was skipped because `sshd`, `ssh_crypto` or `tailscale` failed. Until now
+  only a failed `firewall` step stopped it (#92).
+
 - engine (#89): a module's record and its apply now travel in one script
   under one bounded `run.lock` wait, instead of the apply waiting without
   a bound after the record. The remote shell outlives a killed `ssh`, so
@@ -561,9 +592,9 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   umask mode (#90).
 
 - `rollback` skips the firewall steps after a failed `sshd`, `ssh_crypto` or
-  `tailscale` rollback, as `apply` does. One exception: when one of `sshd`
-  and `ssh_crypto` fails and the other is then rolled back, the firewall
-  steps run, because that rollback reloaded sshd (#90).
+  `tailscale` rollback, as `apply` does. One exception: when `ssh_crypto`
+  fails and `sshd` is then rolled back, the firewall steps run, because
+  sshd is back on its restored port (#90, #92).
 
 - `apply` probes an aligned module again right before recording it, so a
   change made by an overlapping run is not recorded as converged. A no-op
