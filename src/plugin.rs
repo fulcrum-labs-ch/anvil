@@ -373,8 +373,6 @@ fn load_plugin(
 
 // --- {{VAR}} substitution ------------------------------------------------------
 
-/// Render a scalar TOML value for substitution. Arrays/tables have no single
-/// shell-word representation and are rejected.
 /// Default dry-run masking (#90.14): a section key whose name looks like
 /// a credential is masked even when the manifest does not list it.
 fn is_secret_key_name(key: &str) -> bool {
@@ -382,6 +380,8 @@ fn is_secret_key_name(key: &str) -> bool {
     key.contains("token") || key.contains("password") || key.contains("secret")
 }
 
+/// Render a scalar TOML value for substitution. Arrays/tables have no single
+/// shell-word representation and are rejected.
 fn scalar_str(context: &str, name: &str, v: &Value) -> Result<String> {
     Ok(match v {
         Value::String(s) => s.clone(),

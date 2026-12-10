@@ -184,11 +184,6 @@ const DOCKER_APT_SOURCE_PRINTF: &str = "printf 'deb [arch=%s signed-by=/etc/apt/
 /// install time and verified against this pin (#90.8).
 const DOCKER_SIGNING_KEY_FPR: &str = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88";
 
-/// Shell check that the apt signing key at `key_path` carries primary
-/// fingerprint `fingerprint` (#90.8): a downloaded key is trusted only
-/// when it matches the pin, so a compromised mirror cannot plant a new
-/// key. On mismatch the key file is removed and the command fails.
-/// `what` is a static caller-supplied label.
 /// A configured sha256 pin, else the built-in default when
 /// `use_builtin` (only the default version has built-ins), else empty
 /// (the caller then relies on signature verification).
@@ -207,6 +202,11 @@ pub fn validate_sha64(field: &str, v: &str) -> crate::error::Result<()> {
     Ok(())
 }
 
+/// Shell check that the apt signing key at `key_path` carries primary
+/// fingerprint `fingerprint` (#90.8): a downloaded key is trusted only
+/// when it matches the pin, so a compromised mirror cannot plant a new
+/// key. On mismatch the key file is removed and the command fails.
+/// `what` is a static caller-supplied label.
 pub fn apt_key_fingerprint_check(key_path: &str, fingerprint: &str, what: &str) -> String {
     // Exactly one primary key may be present: apt's `signed-by=` trusts
     // every key in the file, so an appended second key would ride along
