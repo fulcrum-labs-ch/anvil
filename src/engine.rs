@@ -1239,7 +1239,7 @@ fn render_reload_guard(
     let before = before_revert
         .map(|x| {
             format!(
-                "\x20 __anvil_reverts_to() {{ if [ -f \"$__rundir/$(__anvil_key \"$1\")\" ]; then printf '%s' \"$__rundir/$(__anvil_key \"$1\")\"; elif [ -f \"$1{BACKUP_SUFFIX}\" ]; then printf '%s' \"$1{BACKUP_SUFFIX}\"; fi; }}\n{x}\n"
+                "\x20 __anvil_reverts_to() {{ if [[ \" ${{__creates[*]-}} \" == *\" $1 \"* ]]; then :; elif [ -f \"$__rundir/$(__anvil_key \"$1\")\" ]; then printf '%s' \"$__rundir/$(__anvil_key \"$1\")\"; elif [ -f \"$1{BACKUP_SUFFIX}\" ]; then printf '%s' \"$1{BACKUP_SUFFIX}\"; fi; }}\n{x}\n"
             )
         })
         .unwrap_or_default();
@@ -1851,16 +1851,23 @@ mod tests {
         let item = sample().item("a", Declaration::new("demo").before_revert("true"));
         assert_eq!(item.overlaps().len(), 1);
 
-        // `__anvil_reverts_to <path>`: the file the revert will put back.
+        // Run the failure branch for real: what `__anvil_reverts_to` names
+        // is the file the revert loop then puts back.
         let dir = std::env::temp_dir().join(format!("anvil-brv-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("run")).unwrap();
         let path = dir.join("f").to_string_lossy().into_owned();
-        let helper = &apply[at("__anvil_reverts_to() {")..];
-        let helper = &helper[..helper.find('\n').unwrap()];
+        let apply = guard(sample())
+            .before_revert(format!(
+                "__to=$(__anvil_reverts_to {path}); [ -z \"$__to\" ] || cp \"$__to\" {path}.seen"
+            ))
+            .render_apply();
+        let branch = &apply[apply.find("\n# guarded reload:").unwrap()..];
         let to = |pre: &str| {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("run")).unwrap();
+            std::fs::write(&path, "new").unwrap();
             let script = format!(
-                "{}__rundir={}\n{helper}\n{pre}\n__anvil_reverts_to {path}\n",
+                // macOS has no `mv -T`: the stub drops the flags.
+                "{}__rundir={}\n__anvil_forget() {{ :; }}\nmv() {{ command mv -f \"$3\" \"$4\"; }}\n__creates=(); __reverts=({path})\n{pre}\n{branch}",
                 created_list_fns(),
                 dir.join("run").to_string_lossy()
             );
@@ -1868,19 +1875,25 @@ mod tests {
                 .args(["-euo", "pipefail", "-c", &script])
                 .output()
                 .unwrap();
-            assert!(out.status.success());
-            String::from_utf8_lossy(&out.stdout).into_owned()
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let read = |p: String| std::fs::read_to_string(p).ok();
+            (read(format!("{path}.seen")), read(path.clone()))
         };
-        // Nothing kept: the revert removes the file.
-        assert_eq!(to(""), "");
+        // Nothing kept: the revert removes the file, and the helper names none.
+        assert_eq!(to(""), (None, None));
         let bak = format!("{path}{BACKUP_SUFFIX}");
-        assert_eq!(to(&format!(": > {bak}")), bak);
-        // This run's copy wins over the first backup.
-        let copy = to(&format!(": > \"$__rundir/$(__anvil_key {path})\""));
-        assert!(
-            copy.starts_with(&*dir.join("run").to_string_lossy()),
-            "{copy}"
-        );
+        let first = to(&format!("printf first > {bak}"));
+        assert_eq!(first, (Some("first".into()), Some("first".into())));
+        // This run's copy wins over the first backup, in both.
+        let both = to(&format!(
+            "printf first > {bak}; printf run > \"$__rundir/$(__anvil_key {path})\""
+        ));
+        assert_eq!(both, (Some("run".into()), Some("run".into())));
+        // A file this run created is removed, whatever backup lies beside it.
+        let made = to(&format!(
+            "printf first > {bak}; __creates=({path}); __reverts=()"
+        ));
+        assert_eq!(made, (None, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

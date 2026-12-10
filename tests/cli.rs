@@ -3576,6 +3576,21 @@ fn rollback_says_when_the_host_kept_the_record() {
             kept,
             "{test}: {v}"
         );
+        // The text report shows it on the row too.
+        let text = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args(["rollback", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&text.stdout).into_owned()
+            + &String::from_utf8_lossy(&text.stderr);
+        assert_eq!(
+            shown.contains("its record on the host was kept"),
+            kept,
+            "{test}: {shown}"
+        );
     }
 }
 

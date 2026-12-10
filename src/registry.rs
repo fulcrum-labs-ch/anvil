@@ -1243,7 +1243,11 @@ mod tests {
     /// has none) and `date` prints `at`, the record's time.
     fn on_host(dir: &Path, at: &str, script: &str) -> String {
         use std::io::Write;
-        let s = format!("flock() {{ :; }}\ndate() {{ printf '%s\\n' {at}; }}\n{script}");
+        // macOS: no `flock`, and a `stat` without `-c`.
+        let s = format!(
+            "flock() {{ :; }}\ndate() {{ printf '%s\\n' {at}; }}\n\
+             stat -c %u / >/dev/null 2>&1 || stat() {{ case \"$2\" in %u) id -u ;; %a) echo 600 ;; esac; }}\n{script}"
+        );
         let mut c = std::process::Command::new("bash")
             .arg("-s")
             .env("ANVIL_STATE_DIR", dir)
@@ -1299,6 +1303,39 @@ mod tests {
             &render_delete(&e.id, &hash("t3"), "another rollback\n"),
         );
         assert!(there() && out.contains(KEPT), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_step_names_a_record_by_the_same_hash() {
+        // The hash read by one step is compared by another: the listing and
+        // `show` feed the stored run and `forget`, `hashes` feeds `delete`.
+        let dir = std::env::temp_dir().join(format!("anvil-sum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = Entry::new(&decl(), "app");
+        on_host(&dir, "t1", &render_record(&[&e], Path::new("h.toml")));
+        // A stand-in script: the recorded rollback is never run here.
+        let script = dir.join("applied").join(&e.id).join("rollback.sh");
+        std::fs::write(&script, "echo ran-stored\n").unwrap();
+
+        let hashes = on_host(&dir, "t1", &render_hashes(&[&e.id]));
+        let hash = parse_hashes(&hashes, &[&e.id])[0].1.clone();
+        let listed = parse_list(&on_host(&dir, "t1", &render_list()));
+        assert_eq!(listed[0].hash.as_deref(), Some(hash.as_str()));
+        let shown = parse_show(&on_host(&dir, "t1", &render_show(&e.id))).expect("show");
+        assert_eq!(shown.0, hash);
+        let out = on_host(&dir, "t1", &render_run(&e.id, &hash));
+        assert!(out.contains("ran-stored") && completed(true, &out), "{out}");
+
+        // Without a script the hash is of meta alone, in every step too.
+        std::fs::remove_file(&script).unwrap();
+        let hashes = on_host(&dir, "t1", &render_hashes(&[&e.id]));
+        let bare = parse_hashes(&hashes, &[&e.id])[0].1.clone();
+        let listed = parse_list(&on_host(&dir, "t1", &render_list()));
+        assert_eq!(listed[0].hash.as_deref(), Some(bare.as_str()));
+        assert_ne!(bare, hash);
+        on_host(&dir, "t1", &render_forget(&e.id, &bare));
+        assert!(!dir.join("applied").join(&e.id).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

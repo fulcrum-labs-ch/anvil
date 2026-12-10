@@ -454,7 +454,9 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   rollback stored for it is what a later removal of `[caddy]` runs.
   Until now that rollback restored the older Caddyfile with the public
   ports open, which could expose a tailnet site. An all-public host
-  keeps its ports on rollback, as before (#92).
+  keeps its ports on rollback, as before. The stored rollback of every
+  `[caddy]` host changes with this: a rollback run before the next apply
+  works, and reports that the host kept the module's record (#92).
 
 - `[openbao]`: when a failed apply is about to put the package's config
   back on a unit anvil had taken over, OpenBao is confirmed stopped and

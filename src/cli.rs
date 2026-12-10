@@ -3652,7 +3652,8 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                             Ok(true) => {
                                 let kept = "its record on the host was kept: it is not the \
                                             record this rollback read, or it was written for \
-                                            another rollback (another anvil version)";
+                                            another rollback (a wider config, or another \
+                                            anvil version)";
                                 let all: Vec<String> = reason
                                     .into_iter()
                                     .chain(note)
