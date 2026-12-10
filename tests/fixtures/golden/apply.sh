@@ -4,7 +4,7 @@ set -euo pipefail
 __ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)
 __manifest='/var/lib/anvil/runs'/golden.$__ts.$$
 mkdir -p '/var/lib/anvil/runs' 2>/dev/null || true
-for __mf in '/var/lib/anvil/runs'/golden.????????T??????.*; do [ -e "$__mf" ] || continue; [ -n "$(find "$__mf" -mtime +90 -print 2>/dev/null)" ] || continue; awk -F '\t' '$1 == "Created" { print $2 }' "$__mf" >> "${ANVIL_STATE_DIR:-/var/lib/anvil}/created" 2>/dev/null || true; rm -f "$__mf"; done
+for __mf in '/var/lib/anvil/runs'/golden.????????T??????.*; do [ -e "$__mf" ] || continue; [ -n "$(find "$__mf" -mtime +90 -print 2>/dev/null)" ] || continue; grep -q '^Created' "$__mf" || rm -f "$__mf"; done
 : > "$__manifest" 2>/dev/null || __manifest=/dev/null
 __reverts=()
 __creates=()
