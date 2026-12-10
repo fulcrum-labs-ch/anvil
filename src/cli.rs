@@ -5155,6 +5155,30 @@ mod tests {
     }
 
     #[test]
+    fn note_reprobe_drops_fails_outcome_once_in_fence_list() {
+        let mut outcomes = vec![ApplyOutcome {
+            id: "sshd",
+            status: ApplyStatus::Ok,
+            drift: Some("aligned"),
+            detail: None,
+            output: String::new(),
+        }];
+        let mut failed: Vec<&'static str> = vec!["sshd"];
+        let any = note_reprobe_drops(
+            &mut outcomes,
+            &mut failed,
+            vec![(
+                "sshd".into(),
+                "re-probe failed: x; not recorded".into(),
+                true,
+            )],
+        );
+        assert!(any);
+        assert_eq!(outcomes[0].status, ApplyStatus::Failed);
+        assert_eq!(failed, vec!["sshd"], "no duplicate fence entry");
+    }
+
+    #[test]
     fn effective_failed_drops_only_ssh_family_when_listener_ready() {
         let failed: Vec<String> = ["sshd", "ssh_crypto", "tailscale", "kernel"]
             .iter()
