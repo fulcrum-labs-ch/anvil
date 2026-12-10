@@ -174,9 +174,15 @@ pub fn fingerprinted(decl: &Declaration) -> String {
 fn prologue(step: &str) -> String {
     format!(
         "#!/usr/bin/env bash\nset -euo pipefail\n# anvil registry: {step}\n\
-         __d=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"\n"
+         __d=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/applied\"\n{ENTRY_SUM}"
     )
 }
+
+/// `__sum <file> <entry>`: the hash that names one record of an entry, its
+/// script together with its `meta` (or `meta` alone). `meta` holds the
+/// time of the record, so the same script recorded again is another record
+/// (#92): a step that read the first one leaves the second alone.
+const ENTRY_SUM: &str = "__sum() { { cat \"$1\"; [ \"$1\" = \"$2/meta\" ] || cat \"$2/meta\" 2>/dev/null || true; } | sha256sum | cut -d' ' -f1; }\n";
 
 /// Take the registry lock, so an entry is never half-written by two runs.
 /// The wait is bounded (#90.9): an unbounded `flock` outlives a timed-out
@@ -189,7 +195,8 @@ fn lock() -> String {
     )
 }
 
-/// Hash of the entry's script, or of `meta` for an entry without one.
+/// The file [`ENTRY_SUM`] starts from: the entry's script, or `meta` for an
+/// entry without one.
 const ENTRY_HASH: &str = "__f=\"$__e/rollback.sh\"\n[ -f \"$__f\" ] || __f=\"$__e/meta\"\n";
 
 /// The config file name for `meta`: base name only, inert characters only.
@@ -413,7 +420,7 @@ pub fn render_hashes(ids: &[&str]) -> String {
         "for __id in {ids}; do\n\
          __e=\"$__d/$__id\"\n\
          {ENTRY_HASH}\
-         if [ -f \"$__f\" ]; then printf '%s\\t%s\\n' \"$__id\" \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\"; fi\n\
+         if [ -f \"$__f\" ]; then printf '%s\\t%s\\n' \"$__id\" \"$(__sum \"$__f\" \"$__e\")\"; fi\n\
          done\n\
          printf '%s\\n' {done}\n",
         ids = shell_escape_join(ids),
@@ -451,13 +458,16 @@ pub fn render_delete(id: &str, hash: &str, rollback: &str) -> String {
     s.push_str(&lock());
     s.push_str(ENTRY_HASH);
     s.push_str(&format!(
-        "if [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ] \\\n\
-         \x20 && grep -qsxF \"rollback_sha256={sum}\" \"$__e/meta\" \\\n\
-         \x20 && ! __has_items \"$__e\"; then rm -rf -- \"$__e\"; fi\n\
+        "if __has_items \"$__e\"; then printf '%s\\n' {items_kept}\n\
+         elif [ -f \"$__f\" ] && [ \"$(__sum \"$__f\" \"$__e\")\" = {hash} ] \\\n\
+         \x20 && grep -qsxF \"rollback_sha256={sum}\" \"$__e/meta\"; then rm -rf -- \"$__e\"\n\
+         else printf '%s\\n' {kept}; fi\n\
          fi\n\
          printf '%s\\n' {done}\n",
         hash = shell_escape(hash),
         sum = fingerprint(rollback),
+        kept = shell_escape(KEPT),
+        items_kept = shell_escape(ITEMS_KEPT),
         done = shell_escape(DONE),
     ));
     s
@@ -484,7 +494,7 @@ fn forget(id: &str, item: Option<&str>, hash: &str) -> String {
     s.push_str(ENTRY_HASH);
     s.push_str(&format!(
         "if __has_items \"$__e\"; then printf '%s\\n' {items_kept}\n\
-         elif [ -f \"$__f\" ] && [ \"$(sha256sum < \"$__f\" | cut -d' ' -f1)\" = {hash} ]; then rm -rf -- \"$__e\"\n\
+         elif [ -f \"$__f\" ] && [ \"$(__sum \"$__f\" \"$__e\")\" = {hash} ]; then rm -rf -- \"$__e\"\n\
          else printf '%s\\n' {kept}; fi\n\
          fi\n\
          printf '%s\\n' {done}\n",
@@ -496,8 +506,9 @@ fn forget(id: &str, item: Option<&str>, hash: &str) -> String {
     s
 }
 
-/// Printed by [`render_forget`] when the entry is there but no longer has the
-/// hash it was read with: it was kept, not deleted.
+/// Printed by [`render_forget`] and [`render_delete`] when the entry is
+/// there but is not the record that was read (or, for a delete, was not
+/// recorded for the rollback that ran): it was kept, not deleted.
 pub const KEPT: &str = "anvil-registry: kept, changed since it was read";
 
 /// Printed by [`render_forget`] for an entry that still holds item records
@@ -525,7 +536,7 @@ fn show(id: &str, item: Option<&str>) -> String {
          \x20 __t=$(mktemp)\n\
          \x20 trap 'rm -f \"$__t\"' EXIT\n\
          \x20 cat \"$__f\" > \"$__t\"\n\
-         \x20 printf 'script %s %s\\n' \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" \"$(base64 -w0 < \"$__t\")\"\n\
+         \x20 printf 'script %s %s\\n' \"$(__sum \"$__t\" \"$__e\")\" \"$(base64 -w0 < \"$__t\")\"\n\
          else\n\
          \x20 echo none\n\
          fi\n\
@@ -611,8 +622,9 @@ fn run(id: &str, item: Option<&str>, hash: &str) -> String {
          {committed}\
          ! __has_items \"$__e\" || __refuse 'it still holds item records'\n\
          cat \"$__f\" > \"$__t\"\n\
+         __h=$(__sum \"$__t\" \"$__e\")\n\
          flock -u 9\n\
-         [ \"$(sha256sum < \"$__t\" | cut -d' ' -f1)\" = {hash} ] || __refuse 'it changed since it was listed'\n\
+         [ \"$__h\" = {hash} ] || __refuse 'it changed since it was listed'\n\
          [ -z \"${{ANVIL_STATE_DIR:-}}\" ] || export ANVIL_STATE_DIR\n\
          set +e\n\
          bash \"$__t\" < /dev/null\n\
@@ -658,7 +670,7 @@ pub fn render_list() -> String {
          \x20\x20 # The entry's hash, as the delete and forget steps take it.\n\
          \x20\x20 __f=\"$1/rollback.sh\"\n\
          \x20\x20 if [ ! -f \"$__f\" ] || [ -L \"$__f\" ]; then __f=\"$1/meta\"; fi\n\
-         \x20\x20 if [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then __h=$(sha256sum < \"$__f\" | cut -d' ' -f1); fi\n\
+         \x20\x20 if [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then __h=$(__sum \"$__f\" \"$1\"); fi\n\
          \x20 fi\n\
          }}\n\
          for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
@@ -1227,6 +1239,69 @@ mod tests {
         }
     }
 
+    /// Runs a registry script for real in `dir`: `flock` is stubbed (macOS
+    /// has none) and `date` prints `at`, the record's time.
+    fn on_host(dir: &Path, at: &str, script: &str) -> String {
+        use std::io::Write;
+        let s = format!("flock() {{ :; }}\ndate() {{ printf '%s\\n' {at}; }}\n{script}");
+        let mut c = std::process::Command::new("bash")
+            .arg("-s")
+            .env("ANVIL_STATE_DIR", dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}");
+        text
+    }
+
+    #[test]
+    fn a_record_made_again_is_not_the_one_that_was_read() {
+        // #92: a rollback reads the entry's hash, runs, then deletes the
+        // entry by that hash. An apply in between records the same script
+        // again: that is a new record, and the delete must leave it.
+        let dir = std::env::temp_dir().join(format!("anvil-inst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = decl();
+        let e = Entry::new(&d, "app");
+        let stored = fingerprinted(&d);
+        let record = render_record(&[&e], Path::new("h.toml"));
+        let hash = |at: &str| {
+            let out = on_host(&dir, at, &render_hashes(&[&e.id]));
+            parse_hashes(&out, &[&e.id])[0].1.clone()
+        };
+        let there = || dir.join("applied").join(&e.id).is_dir();
+
+        on_host(&dir, "t1", &record);
+        let first = hash("t1");
+        on_host(&dir, "t2", &record);
+        for step in [
+            render_delete(&e.id, &first, &stored),
+            render_forget(&e.id, &first),
+        ] {
+            let out = on_host(&dir, "t2", &step);
+            assert!(there() && out.contains(KEPT), "{out}");
+            assert!(completed(true, &out), "{out}");
+        }
+        // The record as it is now goes, and says nothing about a kept one.
+        let out = on_host(&dir, "t2", &render_delete(&e.id, &hash("t2"), &stored));
+        assert!(!there() && !out.contains(KEPT), "{out}");
+
+        // An entry recorded for another rollback is kept, and says so (#92):
+        // an upgrade that changed the rollback text, or a wider config.
+        on_host(&dir, "t3", &record);
+        let out = on_host(
+            &dir,
+            "t3",
+            &render_delete(&e.id, &hash("t3"), "another rollback\n"),
+        );
+        assert!(there() && out.contains(KEPT), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn record_writes_through_a_temp_file_and_ends_with_done() {
         let e = Entry::new(&decl(), "app");
@@ -1365,10 +1440,12 @@ mod tests {
         let rm = s
             .find(
                 "= 'abc' ] \\\n  && grep -qsxF \"rollback_sha256=$(printf '%s' 'eA==' | base64 -d \
-                 | sha256sum | cut -d' ' -f1)\" \"$__e/meta\" \\\n  \
-                 && ! __has_items \"$__e\"; then rm -rf -- \"$__e\"; fi",
+                 | sha256sum | cut -d' ' -f1)\" \"$__e/meta\"; then rm -rf -- \"$__e\"\n",
             )
             .unwrap();
+        // An entry that still holds items is kept before any hash is read.
+        let items = s.find("if __has_items \"$__e\"; then").unwrap();
+        assert!(lock < items && items < rm, "{s}");
         assert!(s.contains("__e=\"$__d\"/'sshd'"));
         assert!(lock < rm);
         assert!(wrap_rollback("exit 3").starts_with("set +e\n(\nexit 3\n)\n__rc=$?\n"));

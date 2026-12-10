@@ -3619,7 +3619,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                         let cleared = match hashes.iter().find(|(e, _)| e == id).filter(|_| done) {
                             Some((_, hash)) => forget_items(host, id, &r.items, timeout)
                                 .and_then(|()| forget(host, id, hash, &r.stored, timeout)),
-                            None => Ok(()),
+                            None => Ok(false),
                         };
                         // Items the config no longer names were not touched:
                         // name them, or say that they could not be listed.
@@ -3648,7 +3648,19 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                                     note.map_or(String::new(), |n| format!("; {n}"))
                                 )),
                             ),
-                            Ok(()) => (status, note.or(reason)),
+                            // Rolled back, and the host kept the record (#92).
+                            Ok(true) => {
+                                let kept = "its record on the host was kept: it is not the \
+                                            record this rollback read, or it was written for \
+                                            another rollback (another anvil version)";
+                                let all: Vec<String> = reason
+                                    .into_iter()
+                                    .chain(note)
+                                    .chain([kept.to_string()])
+                                    .collect();
+                                (status, Some(all.join("; ")))
+                            }
+                            Ok(false) => (status, note.or(reason)),
                         }
                     }
                     Err(e) => {
@@ -3839,14 +3851,15 @@ fn rollback_clears_entry(id: &str) -> bool {
 }
 
 /// Delete `id`'s registry entry if it still has `hash` and was recorded for
-/// the rollback `stored` (#39).
+/// the rollback `stored` (#39). `Ok(true)`: the host kept it as another
+/// record than that one.
 fn forget(
     host: &HostSpec,
     id: &str,
     hash: &str,
     stored: &str,
     timeout: Option<Duration>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     match exec_script(
         host,
         &mutating(
@@ -3857,7 +3870,9 @@ fn forget(
         false,
         timeout,
     ) {
-        Ok(out) if registry::completed(out.success(), &out.stdout) => Ok(()),
+        Ok(out) if registry::completed(out.success(), &out.stdout) => {
+            Ok(out.stdout.lines().any(|l| l.trim() == registry::KEPT))
+        }
         Ok(out) if out.success() => Err("the delete step did not complete".into()),
         Ok(out) => Err(remote_error(&out)),
         Err(e) => Err(e.to_string()),

@@ -447,6 +447,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `rollback`: the step that deletes a module's record now leaves a record
+  written after the rollback read it, even one with the same stored script
+  (a re-apply landing in between). Until now it deleted that newer record,
+  and a later removal had no rollback to run. When the host keeps a record
+  for this reason, or because it was written for another rollback (by
+  another anvil version), the module's row now says so (#92).
+
 - `[beszel]`: the agent is no longer started in a run whose `firewall` step
   was skipped because `sshd`, `ssh_crypto` or `tailscale` failed. Until now
   only a failed `firewall` step stopped it (#92).

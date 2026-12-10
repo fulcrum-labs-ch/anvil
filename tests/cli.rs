@@ -3531,6 +3531,55 @@ fn rollback_reports_a_record_it_could_not_delete() {
 }
 
 #[test]
+fn rollback_says_when_the_host_kept_the_record() {
+    // #92: the delete step keeps a record that is not the one this run
+    // read, or that was written for another rollback (an upgrade changed
+    // the text). The rollback is done, and its row says the record stays.
+    let cfg = one_host_cfg(&tmpdir(), "rb-kept.toml");
+    let hash = "f".repeat(64);
+    for (test, delete, kept) in [
+        (
+            "rb-kept",
+            "echo 'anvil-registry: kept, changed since it was read'",
+            true,
+        ),
+        (
+            "rb-kept-items",
+            "echo 'anvil-registry: kept, it still holds items'",
+            false,
+        ),
+        ("rb-kept-not", ":", false),
+    ] {
+        let path = fake_ssh(
+            test,
+            &format!(
+                "case \"$__reg\" in\n\
+                 hashes) printf 'sshd\\t%s\\n' '{hash}'; echo 'anvil-registry: done' ;;\n\
+                 delete) {delete}; echo 'anvil-registry: done' ;;\n\
+                 *) echo 'CHANGED: restored'; echo 'anvil-registry: done' ;;\n\
+                 esac"
+            ),
+        );
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args(["rollback", "--output", "json", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{test}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v[0]["modules"][0]["status"], "changed", "{test}: {v}");
+        let reason = v[0]["modules"][0]["reason"].as_str().unwrap_or_default();
+        assert_eq!(
+            reason.contains("its record on the host was kept"),
+            kept,
+            "{test}: {v}"
+        );
+    }
+}
+
+#[test]
 fn rollback_never_clears_a_no_rollback_entry_by_itself() {
     // `packages` undoes nothing: a finished rollback must keep its entry
     // until the explicit acknowledgement (#39 step 3).
