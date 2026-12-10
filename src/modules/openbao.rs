@@ -239,6 +239,16 @@ impl Module for OpenbaoModule {
                 "root:openbao",
             ))
             .guarded_reload(self.reload_guard())
+            // The revert is about to put back a config that is not ours (or
+            // none): confirm the stop while ours is still on disk (#92).
+            .before_revert(format!(
+                "  __bao_to=$(__anvil_reverts_to {cfg})\n\
+                 \x20 if [[ \" ${{__creates[*]-}} ${{__reverts[*]-}} \" == *\" {CONFIG_PATH} \"* ]] \
+                 && [ \"$(head -n1 \"$__bao_to\" 2>/dev/null)\" != {marker} ]; then {stop}; fi",
+                cfg = shell_escape(CONFIG_PATH),
+                marker = shell_escape(MARKER),
+                stop = stop(),
+            ))
             // A revert that put the package's config back: never run on it.
             // Restarted on the rejected config: run the restored one instead.
             .after_revert(format!(
@@ -401,6 +411,70 @@ mod tests {
         assert_eq!(out, "systemctl restart openbao\n");
         let rec = rec.expect("recorded");
         assert!(rec.len() == 65 && rec != "old\n", "{rec}");
+    }
+
+    #[test]
+    fn a_failed_apply_stops_openbao_before_the_package_config_returns() {
+        // #92: on a taken-over unit, the revert of a failed apply puts the
+        // package's config back, with its all-interface listener. OpenBao
+        // is confirmed stopped while our loopback config is still on disk;
+        // if it cannot be, nothing is put back.
+        let d = module(|_| {}).declaration();
+        let apply = d.render_apply();
+        let failed = apply.rfind("validation or reload failed").expect("branch");
+        let tail = &apply[failed..];
+        assert!(
+            tail.find(&stop()).expect("stop") < tail.find("for __c in ").expect("revert"),
+            "{tail}"
+        );
+        let before = d.before_revert.expect("before_revert");
+        let run = |arrays: &str, first: &str, stays_up: bool| {
+            let dir = std::env::temp_dir().join(format!(
+                "anvil-bao-brv-{}-{}-{}",
+                std::process::id(),
+                arrays.len(),
+                first.len()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = dir.join("kept");
+            let to = if first.is_empty() {
+                String::new()
+            } else {
+                std::fs::write(&src, format!("{first}\nui = true\n")).unwrap();
+                src.to_string_lossy().into_owned()
+            };
+            let (active, enabled) = if stays_up {
+                ("active", "enabled")
+            } else {
+                ("inactive", "disabled")
+            };
+            let script = format!(
+                "exec 3>&1\nsystemctl() {{ case \"$1\" in show) echo loaded ;; is-active) echo {active} ;; is-enabled) echo {enabled} ;; *) echo \"systemctl $*\" >&3 ;; esac; }}\n\
+                 __anvil_reverts_to() {{ printf '%s' '{to}'; }}\n{arrays}\n{before}\necho put-back\n"
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let pkg = "# Full configuration options can be found at";
+        let reverts = format!("__creates=(); __reverts=({CONFIG_PATH})");
+        let creates = format!("__creates=({CONFIG_PATH}); __reverts=()");
+        let stopped = "systemctl disable --now openbao\nput-back\n";
+        // The package's file comes back, or none at all: stop first.
+        assert_eq!(run(&reverts, pkg, false), stopped);
+        assert_eq!(run(&creates, "", false), stopped);
+        // Our own earlier config comes back: OpenBao keeps running.
+        assert_eq!(run(&reverts, MARKER, false), "put-back\n");
+        // The config was not written in this run: nothing is put back.
+        assert_eq!(run("__creates=(); __reverts=()", pkg, false), "put-back\n");
+        // Not confirmed stopped: fail before anything is put back.
+        let out = run(&reverts, pkg, true);
+        assert!(
+            out.contains("FAILED: openbao is not confirmed stopped") && !out.contains("put-back"),
+            "{out}"
+        );
     }
 
     #[test]

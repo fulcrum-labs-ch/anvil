@@ -447,6 +447,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[openbao]`: when a failed apply is about to put the package's config
+  back on a unit anvil had taken over, OpenBao is confirmed stopped and
+  disabled first, while anvil's loopback config is still on disk. If the
+  stop cannot be confirmed, nothing is put back. Until now the config was
+  restored first, so an interruption between the two left the package's
+  all-interface listener for the next start (#92).
+
 - `rollback`: the step that deletes a module's record now leaves a record
   written after the rollback read it, even one with the same stored script
   (a re-apply landing in between). Until now it deleted that newer record,
