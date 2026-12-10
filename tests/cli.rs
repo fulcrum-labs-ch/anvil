@@ -1506,6 +1506,33 @@ fn rollback_fences_firewall_after_failed_sshd_rollback() {
     assert_eq!(firewall_status(&v), "changed", "{v}");
     assert!(log.contains("rollback firewall"), "{log}");
 
+    // ssh_crypto fails before moving the listener, but a later sshd
+    // rollback succeeds: the listener fence clears (the crypto failure
+    // stays reported), so the firewall repair still runs.
+    let cfg = dir.join("rb-fence-crypto.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[ssh_crypto]\n[firewall]\n",
+    )
+    .unwrap();
+    let crypto_body =
+        "mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         echo \"rollback $mod\" >> \"$(dirname \"$0\")/log\"\n\
+         if [ \"$mod\" = ssh_crypto ]; then echo 'FAILED: crypto reload'; exit 1; fi\n\
+         echo 'CHANGED: x'; exit 0";
+    let t = "rb-fence-crypto";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, crypto_body), &[]);
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    let crypto = v[0]["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["module"] == "ssh_crypto")
+        .expect("ssh_crypto row");
+    assert_eq!(crypto["status"], "failed", "{v}");
+    assert_eq!(firewall_status(&v), "changed", "{v}");
+    assert!(log.contains("rollback firewall"), "{log}");
+
     // sshd left the config: its stored rollback fails / succeeds.
     let cfg = dir.join("rb-fence-left.toml");
     std::fs::write(

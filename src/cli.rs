@@ -3468,19 +3468,35 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
             read_listed(host, timeout)
         };
         let mut failed: Vec<String> = Vec::new();
+        // Listener readiness, tracked separately from reported failures:
+        // once an sshd/ssh_crypto rollback has executed (successfully, or
+        // past the listener-moved marker), a later firewall rollback is
+        // safe even if the other SSH step failed earlier.
+        let mut listener_ready = false;
         let modules = order_ids
             .iter()
             .map(|id| {
                 let id = id.as_str();
                 // Same safety fence as apply (#90.3): a step whose safety
                 // precondition broke earlier in this rollback must not run.
-                if let Some(reason) = rollback_skip_reason(id, &failed) {
+                let effective: Vec<String> = if listener_ready {
+                    failed
+                        .iter()
+                        .filter(|f| *f != "sshd" && *f != "ssh_crypto")
+                        .cloned()
+                        .collect()
+                } else {
+                    failed.clone()
+                };
+                if let Some(reason) = rollback_skip_reason(id, &effective) {
                     return (id.to_string(), ApplyStatus::Skipped, Some(reason));
                 }
                 let Some(r) = rendered.get(id) else {
                     let (status, reason, exec_failed) = rollback_left(host, id, &listed, timeout);
                     if exec_failed {
                         failed.push(id.to_string());
+                    } else if matches!(id, "sshd" | "ssh_crypto") {
+                        listener_ready = true;
                     }
                     return (id.to_string(), status, reason);
                 };
@@ -3557,6 +3573,8 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                 };
                 if exec_failed {
                     failed.push(id.to_string());
+                } else if matches!(id, "sshd" | "ssh_crypto") {
+                    listener_ready = true;
                 }
                 (id.to_string(), status, reason)
             })
