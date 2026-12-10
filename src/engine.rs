@@ -841,7 +841,6 @@ impl Declaration {
             "__ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)\n\
              __manifest={manifest_dir}/{module}.$__ts.$$\n\
              mkdir -p {manifest_dir} 2>/dev/null || true\n\
-             for __mf in {manifest_dir}/{module}.????????T??????.*; do [ -e \"$__mf\" ] || continue; [ -n \"$(find \"$__mf\" -mtime +90 -print 2>/dev/null)\" ] || continue; grep -q '^Created' \"$__mf\" || rm -f \"$__mf\"; done\n\
              : > \"$__manifest\" 2>/dev/null || __manifest=/dev/null\n\
              __reverts=()\n\
              __creates=()\n\
@@ -1755,25 +1754,18 @@ mod tests {
     }
 
     #[test]
-    fn manifest_names_are_unique_and_old_ones_pruned() {
+    fn manifest_names_are_unique_and_never_pruned() {
         // #90.11: second-resolution names truncated a same-second earlier
-        // manifest; the pid suffix keeps both. Apply also prunes this
-        // module's manifests older than 90 days so the per-file
-        // last-change scan stays bounded.
+        // manifest; the pid suffix keeps both.
         let s = sample().render_apply();
         assert!(s.contains(".$__ts.$$"), "pid-unique manifest name:\n{s}");
-        // %Y%m%dT%H%M%S is 8 digits, T, 6 digits: the glob must match an
-        // actual generated name (demo.20260801T123456.1234). Manifests
-        // carrying Created ownership evidence are never pruned:
-        // compacting them into the created-list could resurrect
-        // ownership a rollback already forgot.
+        // Rollback decides from a path's newest manifest line, so apply
+        // deletes no manifest: without a newer Modified line an old
+        // Created one would let rollback remove an operator's file.
         assert!(
-            s.contains("{module}.????????T??????.*") || s.contains("demo.????????T??????.*"),
-            "prune glob matches generated names:\n{s}"
-        );
-        assert!(
-            s.contains("-mtime +90") && s.contains("grep -q '^Created'"),
-            "prune skips manifests with Created evidence:\n{s}"
+            !s.lines()
+                .any(|l| l.contains("anvil/runs") && l.contains("rm ")),
+            "apply removes nothing under the manifest dir:\n{s}"
         );
     }
 
