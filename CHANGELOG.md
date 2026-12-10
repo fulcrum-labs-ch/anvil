@@ -447,6 +447,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[beszel]`: the agent is no longer started in a run whose `firewall` step
+  was skipped because `sshd`, `ssh_crypto` or `tailscale` failed. Until now
+  only a failed `firewall` step stopped it (#92).
+
 - engine (#89): a module's record and its apply now travel in one script
   under one bounded `run.lock` wait, instead of the apply waiting without
   a bound after the record. The remote shell outlives a killed `ssh`, so

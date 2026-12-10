@@ -1741,6 +1741,58 @@ fn aligned_batch_is_reprobed_before_recording() {
 }
 
 #[test]
+fn beszel_does_not_start_behind_a_firewall_step_that_was_skipped() {
+    // #92: sshd fails, so the fence skips firewall. A skipped firewall is
+    // as unconverged as a failed one: beszel must not run after it. With
+    // no firewall step in the run, an sshd failure alone does not stop it.
+    let dir = tmpdir();
+    let body = "mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         echo \"$mod\" >> \"$(dirname \"$0\")/log\"\n\
+         if [ \"$mod\" = sshd ]; then echo 'FAILED: sshd probe'; exit 1; fi\n\
+         echo 'OK: aligned'; exit 0";
+    for (t, only, status, probed) in [
+        ("beszel-fw-skipped", None, "skipped", false),
+        ("beszel-no-fw", Some("sshd,beszel"), "ok", true),
+    ] {
+        let cfg = dir.join(format!("{t}.toml"));
+        std::fs::write(
+            &cfg,
+            "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[firewall]\n\
+                 [beszel]\nkey = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithYourHubKey\"\n\
+                 hub_addresses = [\"203.0.113.5\"]\n",
+        )
+        .unwrap();
+        let out = Command::new(bin())
+            .env("PATH", fake_ssh(t, body))
+            .args(["apply", "--output", "json", "-c"])
+            .arg(&cfg)
+            .args(only.iter().flat_map(|o| ["--only", o]))
+            .output()
+            .unwrap();
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(1), "{t}: {shown}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let beszel = v[0]["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["module"] == "beszel")
+            .unwrap_or_else(|| panic!("{t}: beszel row: {v}"));
+        assert_eq!(beszel["status"], status, "{t}: {v}");
+        assert_eq!(
+            shim_log(t).lines().any(|l| l == "beszel"),
+            probed,
+            "{t}: {}",
+            shim_log(t)
+        );
+    }
+}
+
+#[test]
 fn report_check_probes_hosts_and_fails_on_probe_errors() {
     let cfg = one_host_cfg(&tmpdir(), "report-check.toml");
 

@@ -1106,6 +1106,22 @@ fn effective_failed(failed: &[String], listener_ready: bool) -> Vec<String> {
     }
 }
 
+/// The outcome of a step the fence skipped. A skipped `firewall` is as
+/// unconverged as a failed one, so it joins `failed` for the steps that
+/// must not follow it (#92).
+fn skipped(id: &'static str, reason: String, failed: &mut Vec<&'static str>) -> ApplyOutcome {
+    if id == "firewall" {
+        failed.push(id);
+    }
+    ApplyOutcome {
+        id,
+        status: ApplyStatus::Skipped,
+        drift: None,
+        detail: Some(reason),
+        output: String::new(),
+    }
+}
+
 /// Two-phase apply for one host (R50): probe first, converge only what
 /// drifted; `no_check` skips the probe phase and applies everything.
 /// `closes_public_ssh` lists the provider firewalls with
@@ -1192,13 +1208,7 @@ fn apply_host(
 
     for step in steps {
         if let Some(reason) = step_skip_reason(step.id, &failed, closes_public_ssh, host) {
-            outcomes.push(ApplyOutcome {
-                id: step.id,
-                status: ApplyStatus::Skipped,
-                drift: None,
-                detail: Some(reason),
-                output: String::new(),
-            });
+            outcomes.push(skipped(step.id, reason, &mut failed));
             continue;
         }
 
@@ -1264,13 +1274,7 @@ fn apply_host(
                 // that fence covers stops here.
                 if let Some(reason) = step_skip_reason(step.id, &failed, closes_public_ssh, host) {
                     unrecorded.pop();
-                    outcomes.push(ApplyOutcome {
-                        id: step.id,
-                        status: ApplyStatus::Skipped,
-                        drift: None,
-                        detail: Some(reason),
-                        output: String::new(),
-                    });
+                    outcomes.push(skipped(step.id, reason, &mut failed));
                     continue;
                 }
             }
