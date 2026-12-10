@@ -645,7 +645,9 @@ impl CaddyModule {
         } else {
             "every site is on the tailnet"
         };
-        let deferred = self.fences_tailnet_sites();
+        // Public ports open only once the new Caddyfile is loaded: the one
+        // a failed reload puts back may leave tailnet sites unfenced.
+        let deferred = opens_public_ports(&self.cfg);
         let adds = add.iter().map(|(rule, comment)| {
             ManagedCommand::new(
                 format!("firewall {rule} (caddy)"),
@@ -693,17 +695,10 @@ impl CaddyModule {
         )
     }
 
-    /// Public ports beside a tailnet site: the site's 403 fence lives in
-    /// the Caddyfile, so the ports may only open once it is loaded.
-    fn fences_tailnet_sites(&self) -> bool {
-        let c = &self.cfg;
-        opens_public_ports(c) && c.sites.iter().any(|s| site_listen(c, s) == "tailnet")
-    }
-
     /// The public `ufw allow`s, for after the guarded reload (which exits
     /// before this on a failed validation, leaving the ports closed).
     fn deferred_ufw_adds(&self) -> String {
-        let mut s = String::from("\n# public ports, now that the tailnet fence is loaded\n");
+        let mut s = String::from("\n# public ports, now that the new Caddyfile is loaded\n");
         for (rule, comment) in self.ufw_rules().0 {
             s.push_str(&format!(
                 "if ! {{ {}; }}; then ufw {rule}{comment} >/dev/null; \
@@ -926,7 +921,7 @@ impl Module for CaddyModule {
             ),
             "__caddy_fence_pending=1 # reloaded by the guarded reload below",
         ));
-        if self.fences_tailnet_sites() {
+        if opens_public_ports(&self.cfg) {
             decl = decl.after_apply(self.deferred_ufw_adds());
         }
         // Any tailnet site (the host may still run mixed mode's public rules,
@@ -1483,7 +1478,7 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
                 c.detect, c.converge
             ));
         }
-        if m.fences_tailnet_sites() {
+        if opens_public_ports(&m.cfg) {
             // Its CHANGED lines to /dev/null; the stub reports on fd 3.
             script.push_str(&format!("{{ {}\n}} >/dev/null\n", m.deferred_ufw_adds()));
         }
@@ -1941,10 +1936,20 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         }
         // Still drift in the probe while closed.
         assert!(d.render_probe().contains("allow 443/tcp"));
-        // All public: nothing to fence, the order stays as it was.
+        // All public too: the host may come from all-tailnet, whose sites
+        // have no fence. A reload that fails puts that Caddyfile back, and
+        // the ports must not be open by then.
         let apply = module(|_| {}).declaration().render_apply();
         assert!(
             apply.find("ufw allow 443/tcp >/dev/null").expect("add")
+                > apply.find("caddy validate").expect("reload")
+        );
+        // All on the tailnet: its narrow rules need no reload first.
+        let apply = module(tailnet).declaration().render_apply();
+        assert!(
+            apply
+                .find("ufw allow in on tailscale0 to any port 443 proto tcp")
+                .expect("add")
                 < apply.find("caddy validate").expect("reload")
         );
     }

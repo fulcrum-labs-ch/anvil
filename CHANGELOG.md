@@ -447,6 +447,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[caddy]`: the public ports now open only after the new Caddyfile is
+  validated and loaded, in every mode. Until now only a config with a
+  tailnet site beside a public one waited. Switching a host from
+  all-tailnet to all-public opened the ports first, and a reload that
+  then failed put the unfenced tailnet Caddyfile back with the ports
+  open. A failed reload now leaves them closed.
+
 - `[caddy]`: the rollback of an all-public config now closes Caddy's
   public ports first when the host still runs a fenced Caddyfile (a
   tailnet site beside a public one). That is the state an apply of the
