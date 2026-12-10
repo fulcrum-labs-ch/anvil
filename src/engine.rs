@@ -1138,7 +1138,7 @@ fn created_list_fns() -> String {
          __anvil_last_change() {{ __p=\"$1\" awk -F '\\t' '($1 == \"Created\" || $1 == \"Modified\" || $1 == \"Restored\") && $2 == ENVIRON[\"__p\"] {{ print $3 \"\\t\" $1 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }}\n\
          __anvil_restored() {{ {{ mkdir -p \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs\" && printf 'Restored\\t%s\\t%s\\n' \"$1\" \"$(date +%Y%m%dT%H%M%S)\" >> \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs/restored\"; }} 2>/dev/null; }}\n\
          __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n\
-         __anvil_key() {{ printf '%s' \"$1\" | sha256sum | cut -c1-32; }}\n",
+         __anvil_key() {{ __k=$(sha256sum <<<\"$1\"); __k=${{__k%% *}}; printf '%s' \"${{__k:0:32}}\"; }}\n",
         state = shell_escape(CREATED_LIST.trim_end_matches("/created")),
     )
 }
@@ -1749,7 +1749,7 @@ mod tests {
         );
         // Fixed-size: a 248-byte path's key must fit a filename component.
         assert!(
-            s.contains("sha256sum | cut -c1-32"),
+            s.contains("sha256sum <<<\"$1\"") && s.contains("${__k:0:32}"),
             "digest key, not expanding encoding:\n{s}"
         );
     }
