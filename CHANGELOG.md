@@ -7,6 +7,22 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Breaking
 
+- The config file itself must be owned by the user running anvil and not be
+  group- or world-writable, like included files and profiles already. A
+  `0664` file (the default under `umask 002`) is refused: `chmod 644` it
+  (#90).
+
+- `[host]`/`[[hosts]]`: `user` must be a plain user name and `address` a
+  host name or IP address. A value starting with `-`, or holding `@`, `/` or
+  whitespace, is a validation error: ssh would read it as an option (#90).
+
+- `[github_runner]`: a `proxy` URL with credentials (`user:pass@`) is a
+  validation error; they would be written to the world-readable unit (#90).
+
+- A managed path that exists but is not a regular file (a directory, FIFO or
+  device) fails the apply before anything changes, as a symlink already did;
+  `diff` reports both as refused instead of clean (#90).
+
 - `check` exits `3` on drift (was `1`). Exit `1` now means only that a probe
   failed (unreachable host, remote error), and it wins when both occur.
   Scripts that test for any non-zero exit keep working; ones that test
@@ -527,6 +543,28 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 - SSH multiplexing works on macOS (socket path under the limit).
 
 ### Security
+
+- Downloads are pinned (#90): the Docker, Tailscale and Vector apt signing
+  keys must match a built-in fingerprint; the Claude Code and OpenCode
+  installers are downloaded, checked against a built-in SHA-256, then run
+  (no `curl | bash`); the default `[greptimedb]` and `[itsaplan]` images are
+  pinned by digest. When upstream rotates a key or changes an installer, the
+  install fails until anvil's pin is updated.
+
+- Managed files are written to a temporary file in the same directory and
+  renamed into place with their final owner and mode, so an interrupted
+  apply never leaves a half-written file and a secret never sits at the
+  umask mode (#90).
+
+- `rollback` skips the firewall steps after a failed `sshd`, `ssh_crypto` or
+  `tailscale` rollback, as `apply` does (#90).
+
+- `apply` probes an aligned module again right before recording it, so a
+  change made by an overlapping run is not recorded as converged. A no-op
+  apply therefore probes each module twice (#90).
+
+- Registry lock waits are bounded, and a script is sent to the host within
+  `--timeout` (#90).
 
 - `[github_runner]`, `[forgejo_runner]`: the runner unit adds
   `PrivateDevices=yes` (private `/dev` and `/dev/shm`) and an empty
