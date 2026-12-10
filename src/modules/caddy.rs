@@ -727,7 +727,13 @@ impl CaddyModule {
         v.push(ManagedCommand::new(
             "firewall rules of an earlier caddy port are closed",
             stale,
-            self.close_recorded(&current),
+            // Public: only once the new Caddyfile is loaded. A failed
+            // reload puts the old one back, and its port must still be open.
+            if current.is_empty() {
+                self.close_recorded(&current)
+            } else {
+                ": # closed after the guarded reload below".into()
+            },
         ));
         v
     }
@@ -1018,7 +1024,11 @@ impl Module for CaddyModule {
             "__caddy_fence_pending=1 # reloaded by the guarded reload below",
         ));
         if opens_public_ports(&self.cfg) {
-            decl = decl.after_apply(self.deferred_ufw_adds());
+            decl = decl.after_apply(format!(
+                "{}{}\n",
+                self.deferred_ufw_adds(),
+                self.close_recorded(&self.public_rules())
+            ));
         }
         // Any tailnet site (the host may still run mixed mode's public rules,
         // which the configured mode no longer declares). All public: only
@@ -1625,6 +1635,9 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
                 c.detect, c.converge
             ));
         }
+        if opens_public_ports(&m.cfg) {
+            script.push_str(&format!("{}\n", m.close_recorded(&m.public_rules())));
+        }
         // Converged afterwards: a second probe finds nothing.
         for c in m.record_commands() {
             script.push_str(&format!(
@@ -1731,6 +1744,15 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         // Recorded before the ports open: an interrupted run leaves no
         // open rule the record does not name.
         let apply = m.declaration().render_apply();
+        // The old port closes only once the new Caddyfile is loaded: a
+        // failed reload puts the old one back, still reachable.
+        let at = |s: &str, n: &str| s.find(n).unwrap_or_else(|| panic!("{n}"));
+        assert!(at(&apply, "caddy validate") < at(&apply, "done 7< /var/lib/anvil/caddy-ufw"));
+        // All on the tailnet: closed first, ufw is the only fence there.
+        let to_tailnet = module(tailnet).declaration().render_apply();
+        assert!(
+            at(&to_tailnet, "done 7< /var/lib/anvil/caddy-ufw") < at(&to_tailnet, "caddy validate")
+        );
         assert!(
             apply
                 .find("caddy's firewall rules are recorded")

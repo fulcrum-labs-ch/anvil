@@ -451,7 +451,8 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   rules of the old port. anvil records the public rules Caddy opened on
   the host (`/var/lib/anvil/caddy-ufw`) and closes recorded rules the
   config no longer opens, in apply and where rollback already closes the
-  public ports. A rule `[firewall]` declares, a rule another module
+  public ports. With public sites the old port closes only after the new
+  Caddyfile is loaded, so a failed reload leaves it reachable. A rule `[firewall]` declares, a rule another module
   needs and sshd's port stay open. Each Caddy host shows one drift after
   the upgrade, while its current rules are recorded. Limit: a port
   changed in the same apply as the upgrade is not cleaned, because the
