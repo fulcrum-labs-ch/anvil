@@ -764,8 +764,7 @@ mod tests {
         let apply = module(|c| c.scan_paths = Vec::new())
             .declaration()
             .render_apply();
-        // No suid scan find (the engine header's manifest prune is exempt).
-        assert!(!apply.contains("find \"$__root\" -xdev"));
+        assert!(!apply.contains("find "));
     }
 
     #[test]
