@@ -138,6 +138,9 @@ pub fn opens_public_ports(c: &CaddySection) -> bool {
 
 /// sha256 of the Caddyfile caddy last (re)loaded, written by the guard.
 const LOADED_STAMP: &str = "/var/lib/anvil/caddy-loaded.sha256";
+/// The public ufw rules caddy opened, one `allow <port>/<proto>` a line
+/// (#88): a later config with other ports cannot name the old ones.
+const UFW_RECORD: &str = "/var/lib/anvil/caddy-ufw";
 /// The Caddyfile this module owns (Fixed Contract for drift/rollback).
 pub const CADDYFILE: &str = "/etc/caddy/Caddyfile";
 /// Admin API socket (CA1): a unix socket only root and the caddy user can
@@ -686,6 +689,88 @@ impl CaddyModule {
         adds.chain(deletes).collect()
     }
 
+    /// The public rules this config opens; none when every site is on the
+    /// tailnet.
+    fn public_rules(&self) -> Vec<String> {
+        if !opens_public_ports(&self.cfg) {
+            return Vec::new();
+        }
+        self.ufw_rules().0.into_iter().map(|(r, _)| r).collect()
+    }
+
+    /// Record the public rules before they open, then close recorded rules
+    /// this config no longer opens (#88). Recorded first: an interrupted
+    /// run never leaves an open rule that no record names.
+    fn record_commands(&self) -> Vec<ManagedCommand> {
+        let current = self.public_rules();
+        let words: Vec<String> = current.iter().map(|r| shell_escape(r)).collect();
+        let mut v = Vec::new();
+        let stale = if current.is_empty() {
+            format!("! [ -s {UFW_RECORD} ]")
+        } else {
+            let list = words.join(" ");
+            v.push(ManagedCommand::new(
+                "caddy's firewall rules are recorded",
+                format!(
+                    "( for __r in {list}; do grep -qxF -- \"$__r\" {UFW_RECORD} 2>/dev/null || exit 1; done )"
+                ),
+                format!(
+                    "mkdir -p \"$(dirname {UFW_RECORD})\"\n\
+                     for __r in {list}; do grep -qxF -- \"$__r\" {UFW_RECORD} 2>/dev/null || printf '%s\\n' \"$__r\" >> {UFW_RECORD}; done"
+                ),
+            ));
+            format!(
+                "! [ -f {UFW_RECORD} ] || ! grep -qvxF -e {} {UFW_RECORD}",
+                words.join(" -e ")
+            )
+        };
+        v.push(ManagedCommand::new(
+            "firewall rules of an earlier caddy port are closed",
+            stale,
+            self.close_recorded(&current),
+        ));
+        v
+    }
+
+    /// Close every recorded rule not in `current` and drop it from the
+    /// record. Kept open (and dropped from the record, it is theirs now): a
+    /// rule `[firewall]` declares, one another module's record owns, and
+    /// sshd's port. A line that is not a rule caddy writes never reaches ufw.
+    fn close_recorded(&self, current: &[String]) -> String {
+        let arm = |rules: &[String], then: &str| {
+            if rules.is_empty() {
+                return String::new();
+            }
+            let pats: Vec<String> = rules.iter().map(|r| shell_escape(r)).collect();
+            format!(
+                "\x20 case \"$__caddy_rule\" in {}) {then} ;; esac\n",
+                pats.join("|")
+            )
+        };
+        format!(
+            "if [ -f {UFW_RECORD} ]; then\n\
+             __caddy_keep=''\n\
+             __caddy_re='^allow [0-9]+/(tcp|udp)$'\n\
+             while IFS= read -r __caddy_rule <&7; do\n\
+             {keep}\
+             \x20 [[ \"$__caddy_rule\" =~ $__caddy_re ]] || continue\n\
+             {declared}\
+             \x20 __caddy_port=${{__caddy_rule#allow }}; __caddy_port=${{__caddy_port%/*}}\n\
+             \x20 {{ {delete}\x20 }} >&2\n\
+             done 7< {UFW_RECORD}\n\
+             printf '%s' \"$__caddy_keep\" > {UFW_RECORD}.tmp && mv -f {UFW_RECORD}.tmp {UFW_RECORD}\n\
+             fi",
+            keep = arm(current, "__caddy_keep=\"$__caddy_keep$__caddy_rule\"$'\\n'; continue"),
+            declared = arm(&self.firewall_allows, "continue"),
+            delete = super::ufw_rule_delete(
+                "caddy",
+                "\"$__caddy_rule\"",
+                "$__caddy_rule",
+                Some("\"$__caddy_port\""),
+            ),
+        )
+    }
+
     /// True when `rule` is added, or there is no ufw.
     fn ufw_has(rule: &str) -> String {
         format!(
@@ -756,6 +841,9 @@ impl CaddyModule {
                 shell_escape(&format!("firewall closed {rule} (caddy rollback)"))
             ));
         }
+        // And what an earlier port left open (#88).
+        s.push_str(&self.close_recorded(&[]));
+        s.push('\n');
         s
     }
 
@@ -908,7 +996,11 @@ impl Module for CaddyModule {
                 decl = decl.secret(b.password_hash.clone());
             }
         }
-        for c in self.ufw_commands() {
+        for c in self
+            .ufw_commands()
+            .into_iter()
+            .chain(self.record_commands())
+        {
             decl = decl.command(c);
         }
         // An apply stopped between the write and the reload leaves the new
@@ -1494,6 +1586,150 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         String::from_utf8(out.stdout).unwrap()
     }
 
+    /// Runs the record commands for real: `ufw show added` prints `added`,
+    /// sshd listens on 22, `metas` are other modules' records. Returns the
+    /// mutating ufw calls and the record afterwards.
+    fn run_record(
+        m: &CaddyModule,
+        test: &str,
+        record: Option<&str>,
+        added: &[&str],
+        metas: &[(&str, &str)],
+    ) -> (String, Option<String>) {
+        let dir =
+            std::env::temp_dir().join(format!("anvil-caddy-rec-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("caddy-ufw");
+        if let Some(r) = record {
+            std::fs::write(&file, r).unwrap();
+        }
+        for (path, text) in metas {
+            let p = dir.join("applied").join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let mut script = format!(
+            "ufw() {{ if [ \"$1 $2\" = 'show added' ]; then printf '%s\\n' {}; else echo \"ufw $*\" >&3; fi; }}\n\
+             ss() {{ echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))'; }}\n\
+             systemctl() {{ return 1; }}\nsshd() {{ echo 'port 22'; }}\nexec 3>&1\n",
+            added.iter().map(|l| shell_escape(l)).collect::<Vec<_>>().join(" ")
+        );
+        for c in m.record_commands() {
+            script.push_str(&format!(
+                "if ! {{ {}; }}; then\n{}\nfi\n",
+                c.detect, c.converge
+            ));
+        }
+        // Converged afterwards: a second probe finds nothing.
+        for c in m.record_commands() {
+            script.push_str(&format!(
+                "{{ {}; }} || echo 'still drifted' >&3\n",
+                c.detect
+            ));
+        }
+        let out = std::process::Command::new("bash")
+            .args([
+                "-euo",
+                "pipefail",
+                "-c",
+                &script.replace(UFW_RECORD, &file.to_string_lossy()),
+            ])
+            .env("ANVIL_STATE_DIR", &dir)
+            .env_remove("SSH_CONNECTION")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rec = std::fs::read_to_string(&file).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        (String::from_utf8(out.stdout).unwrap(), rec)
+    }
+
+    #[test]
+    fn a_port_change_closes_the_rules_of_the_old_port() {
+        // #88: `https_port = 8443`, then 443. The old rules are only known
+        // from the host's record of what caddy opened.
+        let m = module(|_| {});
+        let now = "allow 80/tcp\nallow 443/tcp\nallow 443/udp\n";
+        let old = "allow 80/tcp\nallow 8443/tcp\nallow 8443/udp\n";
+        let added = [
+            "ufw allow 80/tcp",
+            "ufw allow 8443/tcp",
+            "ufw allow 8443/udp",
+        ];
+        let (calls, rec) = run_record(&m, "move", Some(old), &added, &[]);
+        assert_eq!(
+            calls,
+            "ufw delete allow 8443/tcp\nufw delete allow 8443/udp\n"
+        );
+        // What it opens now is recorded, the old port is not.
+        let mut lines: Vec<&str> = rec.as_deref().unwrap().lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["allow 443/tcp", "allow 443/udp", "allow 80/tcp"]);
+
+        // A host applied before the record existed: recorded, nothing closed.
+        let (calls, rec) = run_record(&m, "seed", None, &added, &[]);
+        assert_eq!((calls.as_str(), rec.as_deref()), ("", Some(now)));
+        // Converged: no call, the record untouched.
+        let (calls, rec) = run_record(&m, "same", Some(now), &added, &[]);
+        assert_eq!((calls.as_str(), rec.as_deref()), ("", Some(now)));
+
+        // Kept open, and no longer caddy's: a rule [firewall] declares, a
+        // rule another module's record owns, and sshd's port.
+        let declared = module(|_| {}).firewall_allows(&[WallRule {
+            port: "8443".into(),
+            proto: Some("tcp".into()),
+            from: None,
+            comment: None,
+        }]);
+        let (calls, _) = run_record(&declared, "declared", Some(old), &added, &[]);
+        assert_eq!(calls, "ufw delete allow 8443/udp\n");
+        let theirs = [("beszel/meta", "owns=ufw:allow 8443/tcp\n")];
+        let (calls, rec) = run_record(&m, "theirs", Some(old), &added, &theirs);
+        assert_eq!(calls, "ufw delete allow 8443/udp\n");
+        assert!(!rec.unwrap().contains("8443"));
+        let ssh = "allow 80/tcp\nallow 22/tcp\n";
+        let (calls, _) = run_record(&m, "ssh", Some(ssh), &["ufw allow 22/tcp"], &[]);
+        assert_eq!(calls, "");
+
+        // The record is host data: only a rule caddy writes reaches ufw.
+        // Each line here is a rule ufw has, so only the shape check stops it.
+        let junk = "allow in on eth0\nallow 22\nallow 8443/tcp comment 'x'\nlimit 2222/tcp\n\n";
+        let has = [
+            "ufw allow 80/tcp",
+            "ufw allow in on eth0",
+            "ufw allow 22",
+            "ufw allow 8443/tcp comment 'x'",
+            "ufw limit 2222/tcp",
+        ];
+        let (calls, rec) = run_record(&m, "junk", Some(junk), &has, &[]);
+        assert_eq!((calls.as_str(), rec.as_deref()), ("", Some(now)));
+
+        // Every site on the tailnet: every recorded rule is an old one.
+        let (calls, rec) = run_record(&module(tailnet), "tailnet", Some(old), &added, &[]);
+        assert_eq!(
+            calls,
+            "ufw delete allow 80/tcp\nufw delete allow 8443/tcp\nufw delete allow 8443/udp\n"
+        );
+        assert_eq!(rec.as_deref(), Some(""));
+        let (calls, rec) = run_record(&module(tailnet), "none", None, &added, &[]);
+        assert_eq!((calls.as_str(), rec), ("", None));
+
+        // Recorded before the ports open: an interrupted run leaves no
+        // open rule the record does not name.
+        let apply = m.declaration().render_apply();
+        assert!(
+            apply
+                .find("caddy's firewall rules are recorded")
+                .expect("record")
+                < apply.find("ufw allow 443/tcp >/dev/null").expect("open")
+        );
+    }
+
     #[test]
     fn listen_switch_removes_only_caddys_old_rules() {
         let ports = |c: &mut CaddySection| {
@@ -2028,6 +2264,11 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             comment: None,
         }]);
         assert!(!run(&kept).contains("ufw delete allow 443/tcp"));
+        assert!(
+            rb.find("done 7< /var/lib/anvil/caddy-ufw")
+                .expect("recorded rules")
+                < rb.find("# rollback: /etc/caddy/Caddyfile").unwrap()
+        );
         // All on the tailnet now (the host may still have mixed mode's rules):
         // the same close. All public: rollback leaves ufw alone.
         assert!(run(&module(tailnet)).contains("ufw delete allow 443/tcp\n"));

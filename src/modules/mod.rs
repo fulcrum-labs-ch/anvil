@@ -398,7 +398,24 @@ pub(crate) fn ufw_rule_rollback(
     spec: &str,
     ssh_port: Option<&str>,
 ) -> String {
-    let n = crate::escape::shell_escape(needle);
+    ufw_rule_delete(
+        who,
+        &crate::escape::shell_escape(needle),
+        spec,
+        ssh_port.map(crate::escape::shell_escape).as_deref(),
+    )
+}
+
+/// [`ufw_rule_rollback`] over shell words: `needle` and `ssh_port` are
+/// each one word as bash reads it (quoted text, or a quoted variable for a
+/// rule only the host knows, #88).
+pub(crate) fn ufw_rule_delete(
+    who: &str,
+    needle: &str,
+    spec: &str,
+    ssh_port: Option<&str>,
+) -> String {
+    let n = needle;
     let ssh = match ssh_port {
         // The ports sshd or its socket unit listens on now, those it is
         // configured for, and the one this connection came in on. Kept
@@ -432,8 +449,7 @@ pub(crate) fn ufw_rule_rollback(
              \x20 done\n\
              \x20 return 1\n\
              }}\n\
-             __ufw_ssh {}",
-            crate::escape::shell_escape(port)
+             __ufw_ssh {port}"
         ),
         None => "false".to_string(),
     };

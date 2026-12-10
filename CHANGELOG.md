@@ -447,6 +447,16 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[caddy]`: changing `http_port` or `https_port` now closes the ufw
+  rules of the old port. anvil records the public rules Caddy opened on
+  the host (`/var/lib/anvil/caddy-ufw`) and closes recorded rules the
+  config no longer opens, in apply and where rollback already closes the
+  public ports. A rule `[firewall]` declares, a rule another module
+  needs and sshd's port stay open. Each Caddy host shows one drift after
+  the upgrade, while its current rules are recorded. Limit: a port
+  changed in the same apply as the upgrade is not cleaned, because the
+  old rules were never recorded (#88).
+
 - `[caddy]`: the public ports now open only after the new Caddyfile is
   validated and loaded, in every mode. Until now only a config with a
   tailnet site beside a public one waited. Switching a host from
