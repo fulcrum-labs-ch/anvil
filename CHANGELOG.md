@@ -20,8 +20,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   validation error; they would be written to the world-readable unit (#90).
 
 - A managed path that exists but is not a regular file (a directory, FIFO or
-  device) fails the apply before anything changes, as a symlink already did;
-  `diff` reports both as refused instead of clean (#90).
+  device) fails its module, as a symlink already did. A fixed path is checked
+  before that module changes anything; a path computed on the host (an
+  `authorized_keys` file) is checked after the module's commands. Modules
+  earlier in the run have already been applied. `diff` reports a symlink or
+  non-regular file at a fixed path as refused instead of clean; it does not
+  read computed paths (#90).
 
 - `check` exits `3` on drift (was `1`). Exit `1` now means only that a probe
   failed (unreachable host, remote error), and it wins when both occur.
@@ -557,11 +561,15 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   umask mode (#90).
 
 - `rollback` skips the firewall steps after a failed `sshd`, `ssh_crypto` or
-  `tailscale` rollback, as `apply` does (#90).
+  `tailscale` rollback, as `apply` does. One exception: when one of `sshd`
+  and `ssh_crypto` fails and the other is then rolled back, the firewall
+  steps run, because that rollback reloaded sshd (#90).
 
 - `apply` probes an aligned module again right before recording it, so a
   change made by an overlapping run is not recorded as converged. A no-op
-  apply therefore probes each module twice (#90).
+  apply therefore probes each module twice. A module whose second probe
+  fails is reported failed and not recorded; the run goes on, minus the
+  steps that must not follow a failure (#90).
 
 - Registry lock waits are bounded, and a script is sent to the host within
   `--timeout` (#90).
