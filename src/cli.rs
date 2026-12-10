@@ -1256,15 +1256,12 @@ fn apply_host(
         if record_error.is_none() {
             unrecorded.push((&step.entry, None));
             let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
-            let unverified: Vec<String> = dropped
-                .iter()
-                .filter(|d| d.2)
-                .map(|d| d.0.clone())
-                .collect();
+            // A dropped entry leaves the batch: no later flush records it.
+            let gone: Vec<String> = dropped.iter().map(|d| d.0.clone()).collect();
+            unrecorded.retain(|(e, _)| !gone.contains(&e.id));
             if note_reprobe_drops(&mut outcomes, &mut failed, dropped) {
-                // The failed modules left the batch and joined `failed`:
-                // only a step that fence covers stops here.
-                unrecorded.retain(|(e, _)| !unverified.contains(&e.id));
+                // The unverified modules joined `failed`: only a step
+                // that fence covers stops here.
                 if let Some(reason) = step_skip_reason(step.id, &failed, closes_public_ssh, host) {
                     unrecorded.pop();
                     outcomes.push(ApplyOutcome {

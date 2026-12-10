@@ -1671,7 +1671,7 @@ fn aligned_batch_is_reprobed_before_recording() {
     let mid_body = |drifted: &str| {
         format!(
             "d=$(dirname \"$0\")\n\
-             printf '%s\\n' \"$__in\" >> \"$d/calls\"\n\
+             printf '%s\\n' \"$__full\" >> \"$d/calls\"\n\
              case \"$__in\" in *registry:\\ list*|*registry:\\ hashes*) echo 'anvil-registry: done'; exit 0;; esac\n\
              mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
              case \"$__in\" in *__manifest=*) echo 'anvil-registry: done'; echo 'CHANGED: applied'; exit 0;; esac\n\
@@ -1682,9 +1682,19 @@ fn aligned_batch_is_reprobed_before_recording() {
              exit 0"
         )
     };
-    for (t, section, drifted, status, applied) in [
-        ("reprobe-mid-dns", "dns", "dns", "changed", true),
-        ("reprobe-mid-fw", "firewall", "firewall", "skipped", false),
+    // `calls` holds each whole script, the record half included. In the
+    // firewall case the aligned auditd between the two is still recorded,
+    // by the final flush.
+    for (t, section, drifted, status, applied, recorded) in [
+        ("reprobe-mid-dns", "dns", "dns", "changed", true, "dns"),
+        (
+            "reprobe-mid-fw",
+            "auditd]\n[firewall",
+            "firewall",
+            "skipped",
+            false,
+            "auditd",
+        ),
     ] {
         let cfg = dir.join(format!("{t}.toml"));
         std::fs::write(
@@ -1710,11 +1720,15 @@ fn aligned_batch_is_reprobed_before_recording() {
                 .unwrap_or_else(|| panic!("{id} row: {v}"))
         };
         assert_eq!(by_id("sshd")["status"], "failed", "{t}: {v}");
-        assert_eq!(by_id(section)["status"], status, "{t}: {v}");
+        assert_eq!(by_id(drifted)["status"], status, "{t}: {v}");
         assert_eq!(by_id("updates")["status"], "skipped", "{t}: {v}");
         let calls =
             std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("calls")).unwrap();
         assert_eq!(calls.contains("__manifest="), applied, "{t}:\n{calls}");
+        assert!(
+            calls.contains(&format!("/'{recorded}'")),
+            "{t}: {recorded} recorded:\n{calls}"
+        );
         assert!(
             !calls.contains("/'sshd'"),
             "{t}: sshd not recorded:\n{calls}"
