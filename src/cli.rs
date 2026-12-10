@@ -768,23 +768,58 @@ impl ApplyStep {
 /// entry probed aligned earlier in this run is re-probed right before it
 /// is recorded, and kept only if still aligned. Converging entries
 /// (`None` probe) were probed this iteration and pass through. A dropped
-/// entry is simply not recorded; the next run re-probes and converges it.
+/// entry is not recorded and is reported via its outcome; the next run
+/// re-probes and converges it.
 fn reprobe_aligned<'a>(
     batch: &[(&'a registry::Entry, Option<(&str, bool)>)],
     host: &HostSpec,
     timeout: Option<Duration>,
-) -> Vec<&'a registry::Entry> {
-    batch
-        .iter()
-        .filter(|(_, probe)| match probe {
-            None => true,
-            Some((script, local)) => matches!(
-                exec_script_fresh(host, script, *local, timeout),
-                Ok(out) if out.success() && matches!(parse_probe(&out.stdout), Verdict::Aligned)
-            ),
-        })
-        .map(|(entry, _)| *entry)
-        .collect()
+) -> (Vec<&'a registry::Entry>, Vec<(String, String, bool)>) {
+    // Dropped entries come back as (module id, reason, transport-error?):
+    // a drift verdict is a note, a failed verification is a failure the
+    // operator must see (the module ends up unrecorded either way).
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for (entry, probe) in batch {
+        match probe {
+            None => kept.push(*entry),
+            Some((script, local)) => match exec_script_fresh(host, script, *local, timeout) {
+                Ok(out) if out.success() => match parse_probe(&out.stdout) {
+                    Verdict::Aligned => kept.push(*entry),
+                    Verdict::Drifted(_) => dropped.push((
+                        entry.id.clone(),
+                        "drifted on re-probe; not recorded".into(),
+                        false,
+                    )),
+                },
+                Ok(out) => dropped.push((
+                    entry.id.clone(),
+                    format!("re-probe failed: {}; not recorded", remote_error(&out)),
+                    true,
+                )),
+                Err(e) => dropped.push((
+                    entry.id.clone(),
+                    format!("re-probe failed: {e}; not recorded"),
+                    true,
+                )),
+            },
+        }
+    }
+    (kept, dropped)
+}
+
+/// Amend the outcomes of entries the flush re-probe dropped: drift keeps
+/// the aligned `ok` with a note; a failed verification fails the outcome
+/// (and the run) instead of silently leaving the module unrecorded.
+fn note_reprobe_drops(outcomes: &mut [ApplyOutcome], dropped: Vec<(String, String, bool)>) {
+    for (id, reason, failed) in dropped {
+        if let Some(o) = outcomes.iter_mut().find(|o| o.id == id) {
+            if failed {
+                o.status = ApplyStatus::Failed;
+            }
+            o.detail = Some(reason);
+        }
+    }
 }
 
 fn record(
@@ -1209,7 +1244,8 @@ fn apply_host(
         if step.local {
             if record_error.is_none() {
                 unrecorded.push((&step.entry, None));
-                let entries = reprobe_aligned(&unrecorded, host, timeout);
+                let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
+                note_reprobe_drops(&mut outcomes, dropped);
                 match record(host, &entries, config, timeout) {
                     Ok(()) => unrecorded.clear(),
                     Err(e) => {
@@ -1223,7 +1259,8 @@ fn apply_host(
             }
         } else if record_error.is_none() {
             unrecorded.push((&step.entry, None));
-            let entries = reprobe_aligned(&unrecorded, host, timeout);
+            let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
+            note_reprobe_drops(&mut outcomes, dropped);
             let sent = mutating(
                 &registry::record_then_apply(&entries, config, &step.apply),
                 false,
@@ -1313,7 +1350,8 @@ fn apply_host(
     }
 
     if record_error.is_none() && !unrecorded.is_empty() {
-        let entries = reprobe_aligned(&unrecorded, host, timeout);
+        let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
+        note_reprobe_drops(&mut outcomes, dropped);
         if let Err(e) = record(host, &entries, config, timeout) {
             outcomes.push(ApplyOutcome {
                 id: "record",

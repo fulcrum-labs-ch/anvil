@@ -841,7 +841,7 @@ impl Declaration {
             "__ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)\n\
              __manifest={manifest_dir}/{module}.$__ts.$$\n\
              mkdir -p {manifest_dir} 2>/dev/null || true\n\
-             find {manifest_dir} -maxdepth 1 -name '{module}.????????T??????.*' -mtime +90 -delete 2>/dev/null || true\n\
+             for __mf in {manifest_dir}/{module}.????????T??????.*; do [ -e \"$__mf\" ] || continue; [ -n \"$(find \"$__mf\" -mtime +90 -print 2>/dev/null)\" ] || continue; awk -F '\\t' '$1 == \"Created\" {{ print $2 }}' \"$__mf\" >> \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/created\" 2>/dev/null || true; rm -f \"$__mf\"; done\n\
              : > \"$__manifest\" 2>/dev/null || __manifest=/dev/null\n\
              __reverts=()\n\
              __creates=()\n\
@@ -1763,10 +1763,16 @@ mod tests {
         let s = sample().render_apply();
         assert!(s.contains(".$__ts.$$"), "pid-unique manifest name:\n{s}");
         // %Y%m%dT%H%M%S is 8 digits, T, 6 digits: the glob must match an
-        // actual generated name (demo.20260801T123456.1234).
+        // actual generated name (demo.20260801T123456.1234), and Created
+        // ownership evidence is compacted into the created-list before
+        // the manifest expires (rollback's fallback would lose it).
         assert!(
-            s.contains("-name 'demo.????????T??????.*' -mtime +90 -delete"),
+            s.contains("{module}.????????T??????.*") || s.contains("demo.????????T??????.*"),
             "prune glob matches generated names:\n{s}"
+        );
+        assert!(
+            s.contains("-mtime +90") && s.contains("\"Created\"") && s.contains("/created"),
+            "prune compacts Created evidence first:\n{s}"
         );
     }
 

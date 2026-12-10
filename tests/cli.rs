@@ -1626,6 +1626,43 @@ fn aligned_batch_is_reprobed_before_recording() {
         !calls.contains("/'sshd'"),
         "drifted sshd not recorded:\n{calls}"
     );
+
+    // Transport error on the re-probe: not silently dropped — the module
+    // outcome fails and names the missing record.
+    let err_body = "d=$(dirname \"$0\")\n\
+         printf '%s\\n' \"$__in\" >> \"$d/calls\"\n\
+         case \"$__in\" in *registry:\\ record*|*registry:\\ list*|*registry:\\ hashes*) echo 'anvil-registry: done'; exit 0;; esac\n\
+         mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         case \"$__in\" in *__manifest=*) echo 'CHANGED: applied'; exit 0;; esac\n\
+         cf=\"$d/probes-$mod\"; n=$(cat \"$cf\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$cf\"\n\
+         if [ \"$mod\" = sshd ] && [ \"$n\" -ge 2 ]; then exit 255; fi\n\
+         echo 'OK: aligned'; exit 0";
+    let t = "reprobe-error";
+    let out = Command::new(bin())
+        .env("PATH", fake_ssh(t, err_body))
+        .env("FAKE_REGISTRY", "body")
+        .args(["apply", "--output", "json", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sshd = v[0]["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["module"] == "sshd")
+        .expect("sshd row");
+    assert_eq!(sshd["status"], "failed", "{v}");
+    assert!(
+        sshd["reason"].as_str().unwrap().contains("re-probe failed"),
+        "{v}"
+    );
 }
 
 #[test]
