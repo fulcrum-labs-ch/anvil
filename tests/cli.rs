@@ -1664,64 +1664,66 @@ fn aligned_batch_is_reprobed_before_recording() {
         "{v}"
     );
 
-    // Mid-run flush: the same failure at dns's flush must fence the dns
-    // step itself (not recorded, not applied) and fence updates after it.
-    let cfg = dir.join("reprobe-mid.toml");
-    std::fs::write(
-        &cfg,
-        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[dns]\n[updates]\n",
-    )
-    .unwrap();
-    let mid_body = "d=$(dirname \"$0\")\n\
-         printf '%s\\n' \"$__in\" >> \"$d/calls\"\n\
-         case \"$__in\" in *registry:\\ record*|*registry:\\ list*|*registry:\\ hashes*) echo 'anvil-registry: done'; exit 0;; esac\n\
-         mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
-         case \"$__in\" in *__manifest=*) echo 'CHANGED: applied'; exit 0;; esac\n\
-         cf=\"$d/probes-$mod\"; n=$(cat \"$cf\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$cf\"\n\
-         if [ \"$mod\" = sshd ] && [ \"$n\" -ge 2 ]; then exit 255; fi\n\
-         if [ \"$mod\" = dns ]; then echo 'DRIFTED: dns'; else echo 'OK: aligned'; fi\n\
-         exit 0";
-    let t = "reprobe-mid";
-    let out = Command::new(bin())
-        .env("PATH", fake_ssh(t, mid_body))
-        .env("FAKE_REGISTRY", "body")
-        .args(["apply", "--output", "json", "-c"])
-        .arg(&cfg)
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let modules = v[0]["modules"].as_array().unwrap();
-    let by_id = |id: &str| {
-        modules
-            .iter()
-            .find(|m| m["module"] == id)
-            .unwrap_or_else(|| panic!("{id} row: {v}"))
+    // Mid-run flush: the same failure while a later step flushes fails
+    // sshd only. A step the safety fence covers (firewall, updates) is
+    // skipped; an unrelated one (dns) is still recorded and applied, and
+    // sshd, which could not be verified, is not recorded with it.
+    let mid_body = |drifted: &str| {
+        format!(
+            "d=$(dirname \"$0\")\n\
+             printf '%s\\n' \"$__in\" >> \"$d/calls\"\n\
+             case \"$__in\" in *registry:\\ list*|*registry:\\ hashes*) echo 'anvil-registry: done'; exit 0;; esac\n\
+             mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+             case \"$__in\" in *__manifest=*) echo 'anvil-registry: done'; echo 'CHANGED: applied'; exit 0;; esac\n\
+             case \"$__in\" in *registry:\\ record*) echo 'anvil-registry: done'; exit 0;; esac\n\
+             cf=\"$d/probes-$mod\"; n=$(cat \"$cf\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$cf\"\n\
+             if [ \"$mod\" = sshd ] && [ \"$n\" -ge 2 ]; then exit 255; fi\n\
+             if [ \"$mod\" = {drifted} ]; then echo 'DRIFTED: x'; else echo 'OK: aligned'; fi\n\
+             exit 0"
+        )
     };
-    assert_eq!(by_id("sshd")["status"], "failed", "{v}");
-    assert_eq!(by_id("dns")["status"], "failed", "{v}");
-    assert!(
-        by_id("dns")["reason"]
-            .as_str()
-            .unwrap()
-            .contains("flush re-probe failed"),
-        "{v}"
-    );
-    assert_eq!(by_id("updates")["status"], "skipped", "{v}");
-    let calls = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("calls")).unwrap();
-    assert!(
-        !calls.contains("__manifest="),
-        "dns never applied:\n{calls}"
-    );
-    assert!(
-        !calls.contains("module: updates"),
-        "updates never probed:\n{calls}"
-    );
+    for (t, section, drifted, status, applied) in [
+        ("reprobe-mid-dns", "dns", "dns", "changed", true),
+        ("reprobe-mid-fw", "firewall", "firewall", "skipped", false),
+    ] {
+        let cfg = dir.join(format!("{t}.toml"));
+        std::fs::write(
+            &cfg,
+            format!("[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[{section}]\n[updates]\n"),
+        )
+        .unwrap();
+        let out = Command::new(bin())
+            .env("PATH", fake_ssh(t, &mid_body(drifted)))
+            .env("FAKE_REGISTRY", "body")
+            .args(["apply", "--output", "json", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(1), "{t}: {shown}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let modules = v[0]["modules"].as_array().unwrap();
+        let by_id = |id: &str| {
+            modules
+                .iter()
+                .find(|m| m["module"] == id)
+                .unwrap_or_else(|| panic!("{id} row: {v}"))
+        };
+        assert_eq!(by_id("sshd")["status"], "failed", "{t}: {v}");
+        assert_eq!(by_id(section)["status"], status, "{t}: {v}");
+        assert_eq!(by_id("updates")["status"], "skipped", "{t}: {v}");
+        let calls =
+            std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("calls")).unwrap();
+        assert_eq!(calls.contains("__manifest="), applied, "{t}:\n{calls}");
+        assert!(
+            !calls.contains("/'sshd'"),
+            "{t}: sshd not recorded:\n{calls}"
+        );
+        assert!(
+            !calls.contains("module: updates"),
+            "{t}: updates never probed:\n{calls}"
+        );
+    }
 }
 
 #[test]

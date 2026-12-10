@@ -1253,37 +1253,41 @@ fn apply_host(
         // timeout kill reaches it, and only its record travels.
         let drift = (!no_check).then_some("drifted");
         let mut applied = None;
-        if step.local {
-            if record_error.is_none() {
-                unrecorded.push((&step.entry, None));
-                let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
-                if note_reprobe_drops(&mut outcomes, &mut failed, dropped) {
-                    unrecorded.pop();
-                    record_error =
-                        Some("flush re-probe failed; step not recorded or applied".into());
-                } else {
-                    match record(host, &entries, config, timeout) {
-                        Ok(()) => unrecorded.clear(),
-                        Err(e) => {
-                            unrecorded.pop();
-                            record_error = Some(e);
-                        }
-                    }
-                }
-            }
-            if record_error.is_none() {
-                applied = Some(exec_script(host, &step.apply, true, timeout));
-            }
-        } else if record_error.is_none() {
+        if record_error.is_none() {
             unrecorded.push((&step.entry, None));
             let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
+            let unverified: Vec<String> = dropped
+                .iter()
+                .filter(|d| d.2)
+                .map(|d| d.0.clone())
+                .collect();
             if note_reprobe_drops(&mut outcomes, &mut failed, dropped) {
-                // A failed verification fences this step too: neither
-                // record nor apply it in this run.
-                unrecorded.pop();
-                let e = "flush re-probe failed; step not recorded or applied".to_string();
-                record_error = Some(e.clone());
-                applied = Some(Err(AnvilError::Ssh(e)));
+                // The failed modules left the batch and joined `failed`:
+                // only a step that fence covers stops here.
+                unrecorded.retain(|(e, _)| !unverified.contains(&e.id));
+                if let Some(reason) = step_skip_reason(step.id, &failed, closes_public_ssh, host) {
+                    unrecorded.pop();
+                    outcomes.push(ApplyOutcome {
+                        id: step.id,
+                        status: ApplyStatus::Skipped,
+                        drift: None,
+                        detail: Some(reason),
+                        output: String::new(),
+                    });
+                    continue;
+                }
+            }
+            if step.local {
+                match record(host, &entries, config, timeout) {
+                    Ok(()) => {
+                        unrecorded.clear();
+                        applied = Some(exec_script(host, &step.apply, true, timeout));
+                    }
+                    Err(e) => {
+                        unrecorded.pop();
+                        record_error = Some(e);
+                    }
+                }
             } else {
                 let sent = mutating(
                     &registry::record_then_apply(&entries, config, &step.apply),
