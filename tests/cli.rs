@@ -1533,18 +1533,18 @@ fn rollback_fences_firewall_after_failed_sshd_rollback() {
     assert_eq!(firewall_status(&v), "changed", "{v}");
     assert!(log.contains("rollback firewall"), "{log}");
 
-    // Mirror image: sshd fails, ssh_crypto's rollback executes (its reload
-    // moves the listener onto the restored files), firewall still runs.
-    let sshd_fail_body =
+    // Success-then-failure: crypto executes (ready), sshd then fails
+    // before moving the listener — readiness clears, firewall is fenced.
+    let clear_body =
         "mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
          echo \"rollback $mod\" >> \"$(dirname \"$0\")/log\"\n\
          if [ \"$mod\" = sshd ]; then echo 'FAILED: sshd reload'; exit 1; fi\n\
          echo 'CHANGED: x'; exit 0";
-    let t = "rb-fence-sshd-fail";
-    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, sshd_fail_body), &[]);
+    let t = "rb-fence-clear";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, clear_body), &[]);
     assert_eq!(code, Some(1), "{v}\n{log}");
-    assert_eq!(firewall_status(&v), "changed", "{v}");
-    assert!(log.contains("rollback firewall"), "{log}");
+    assert_eq!(firewall_status(&v), "skipped", "{v}");
+    assert!(!log.contains("rollback firewall"), "{log}");
 
     // sshd left the config: its stored rollback fails / succeeds.
     let cfg = dir.join("rb-fence-left.toml");

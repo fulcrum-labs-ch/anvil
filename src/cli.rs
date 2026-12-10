@@ -1044,6 +1044,21 @@ fn rollback_skip_reason(id: &str, failed: &[String]) -> Option<String> {
     safety_skip_reason(id, &failed)
 }
 
+/// The failure list the rollback fence consults: once the listener is
+/// ready again, earlier sshd/ssh_crypto failures no longer fence (the
+/// listener is on the restored config); other failures still do.
+fn effective_failed(failed: &[String], listener_ready: bool) -> Vec<String> {
+    if listener_ready {
+        failed
+            .iter()
+            .filter(|f| *f != "sshd" && *f != "ssh_crypto")
+            .cloned()
+            .collect()
+    } else {
+        failed.to_vec()
+    }
+}
+
 /// Two-phase apply for one host (R50): probe first, converge only what
 /// drifted; `no_check` skips the probe phase and applies everything.
 /// `closes_public_ssh` lists the provider firewalls with
@@ -3479,15 +3494,7 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                 let id = id.as_str();
                 // Same safety fence as apply (#90.3): a step whose safety
                 // precondition broke earlier in this rollback must not run.
-                let effective: Vec<String> = if listener_ready {
-                    failed
-                        .iter()
-                        .filter(|f| *f != "sshd" && *f != "ssh_crypto")
-                        .cloned()
-                        .collect()
-                } else {
-                    failed.clone()
-                };
+                let effective = effective_failed(&failed, listener_ready);
                 if let Some(reason) = rollback_skip_reason(id, &effective) {
                     return (id.to_string(), ApplyStatus::Skipped, Some(reason));
                 }
@@ -3495,6 +3502,9 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     let (status, reason, exec_failed) = rollback_left(host, id, &listed, timeout);
                     if exec_failed {
                         failed.push(id.to_string());
+                        if matches!(id, "sshd" | "ssh_crypto") {
+                            listener_ready = false;
+                        }
                     } else if matches!(id, "sshd" | "ssh_crypto") {
                         listener_ready = true;
                     }
@@ -3573,6 +3583,9 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                 };
                 if exec_failed {
                     failed.push(id.to_string());
+                    if matches!(id, "sshd" | "ssh_crypto") {
+                        listener_ready = false;
+                    }
                 } else if matches!(id, "sshd" | "ssh_crypto") {
                     listener_ready = true;
                 }
@@ -5076,6 +5089,20 @@ mod tests {
             remote_error(&noisy),
             "FAILED: docker daemon validation or reload failed, reverting"
         );
+    }
+
+    #[test]
+    fn effective_failed_drops_only_ssh_family_when_listener_ready() {
+        let failed: Vec<String> = ["sshd", "ssh_crypto", "tailscale", "kernel"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(effective_failed(&failed, false), failed);
+        assert_eq!(
+            effective_failed(&failed, true),
+            vec!["tailscale".to_string(), "kernel".to_string()]
+        );
+        assert!(effective_failed(&[], true).is_empty());
     }
 
     #[test]
