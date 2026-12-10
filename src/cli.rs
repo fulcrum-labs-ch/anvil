@@ -6,13 +6,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::Result;
+/// CLI-boundary result: every command handler funnels its errors here and
+/// `main` maps them to an exit code. `Box<dyn Error>` so `AnvilError`, io,
+/// and serde errors all convert with `?` (anyhow was only ever this alias).
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use crate::config::{load, Config, HostSpec};
 use crate::diff::{self, FileChange, RemoteFile, RemoteStat};
-use crate::engine::{parse_apply, parse_probe, ApplyStatus, Verdict, MARK_FAILED};
+use crate::engine::{
+    parse_apply, parse_probe, ApplyStatus, Verdict, MARK_FAILED, MARK_LISTENER_MOVED,
+};
 use crate::error::AnvilError;
 use crate::local;
 use crate::modules::{lynis, Module, Plan};
@@ -42,6 +47,25 @@ fn forget_local_runs() {
     LOCAL_RUNS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
+/// One execution with no caching. The cached path below exists so a
+/// fleet-wide probe of unchanged local state runs once (hetzner/netcup);
+/// a freshness re-probe must observe current state, so it comes here.
+fn exec_script_fresh(
+    host: &HostSpec,
+    script: &str,
+    local: bool,
+    timeout: Option<Duration>,
+) -> crate::error::Result<ssh::RemoteOutput> {
+    if !local {
+        return ssh::run(host, script, timeout);
+    }
+    // local::run only fails with AnvilError::Ssh; keep its message, rewrap.
+    local::run(script, timeout).map_err(|e| match e {
+        AnvilError::Ssh(m) => AnvilError::Ssh(m),
+        other => AnvilError::Ssh(other.to_string()),
+    })
+}
+
 fn exec_script(
     host: &HostSpec,
     script: &str,
@@ -53,9 +77,8 @@ fn exec_script(
     }
     let mut runs = LOCAL_RUNS.lock().unwrap_or_else(|p| p.into_inner());
     runs.entry(script.to_string())
-        // local::run only fails with AnvilError::Ssh; keep its message, rewrap below.
         .or_insert_with(|| {
-            local::run(script, timeout).map_err(|e| match e {
+            exec_script_fresh(host, script, true, timeout).map_err(|e| match e {
                 AnvilError::Ssh(m) => m,
                 other => other.to_string(),
             })
@@ -741,6 +764,76 @@ impl ApplyStep {
 
 /// Write `entries` to the host's registry in one remote step (always over
 /// ssh: a local module's entry lives on the host too). `Err` is the reason.
+/// The pending batch with stale aligned entries dropped (#90.12): an
+/// entry probed aligned earlier in this run is re-probed right before it
+/// is recorded, and kept only if still aligned. Converging entries
+/// (`None` probe) were probed this iteration and pass through. A dropped
+/// entry is not recorded and is reported via its outcome; the next run
+/// re-probes and converges it.
+fn reprobe_aligned<'a>(
+    batch: &[(&'a registry::Entry, Option<(&str, bool)>)],
+    host: &HostSpec,
+    timeout: Option<Duration>,
+) -> (Vec<&'a registry::Entry>, Vec<(String, String, bool)>) {
+    // Dropped entries come back as (module id, reason, transport-error?):
+    // a drift verdict is a note, a failed verification is a failure the
+    // operator must see (the module ends up unrecorded either way).
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for (entry, probe) in batch {
+        match probe {
+            None => kept.push(*entry),
+            Some((script, local)) => match exec_script_fresh(host, script, *local, timeout) {
+                Ok(out) if out.success() => match parse_probe(&out.stdout) {
+                    Verdict::Aligned => kept.push(*entry),
+                    Verdict::Drifted(_) => dropped.push((
+                        entry.id.clone(),
+                        "drifted on re-probe; not recorded".into(),
+                        false,
+                    )),
+                },
+                Ok(out) => dropped.push((
+                    entry.id.clone(),
+                    format!("re-probe failed: {}; not recorded", remote_error(&out)),
+                    true,
+                )),
+                Err(e) => dropped.push((
+                    entry.id.clone(),
+                    format!("re-probe failed: {e}; not recorded"),
+                    true,
+                )),
+            },
+        }
+    }
+    (kept, dropped)
+}
+
+/// Amend the outcomes of entries the flush re-probe dropped: drift keeps
+/// the aligned `ok` with a note; a failed verification fails the outcome
+/// (and the run) instead of silently leaving the module unrecorded, and
+/// joins `failed` so later steps stay fenced. Returns true if any drop
+/// was a verification failure.
+fn note_reprobe_drops(
+    outcomes: &mut [ApplyOutcome],
+    failed: &mut Vec<&'static str>,
+    dropped: Vec<(String, String, bool)>,
+) -> bool {
+    let mut any_error = false;
+    for (id, reason, is_error) in dropped {
+        if let Some(o) = outcomes.iter_mut().find(|o| o.id == id) {
+            if is_error {
+                any_error = true;
+                o.status = ApplyStatus::Failed;
+                if !failed.contains(&o.id) {
+                    failed.push(o.id);
+                }
+            }
+            o.detail = Some(reason);
+        }
+    }
+    any_error
+}
+
 fn record(
     host: &HostSpec,
     entries: &[&registry::Entry],
@@ -917,7 +1010,7 @@ fn ask(question: &str) -> bool {
 /// an earlier failure into an SSH lockout (or a mid-run reboot after a broken
 /// run) is skipped — its scripts must not run at all. Returns the printed
 /// reason, or `None` to proceed.
-fn safety_skip_reason(id: &str, failed_earlier: &[&'static str]) -> Option<String> {
+fn safety_skip_reason(id: &str, failed_earlier: &[&str]) -> Option<String> {
     match id {
         // Fencing in a host whose sshd/crypto change — or tailnet join, which
         // `tailnet_only_ssh` relies on as the SSH path — just failed risks lockout.
@@ -988,6 +1081,29 @@ fn step_skip_reason(
             .then(|| tailnet_gate_reason(&host_ips(host)))
             .flatten()
     })
+}
+
+/// Rollback runs the same safety fence as apply (#90.3): after sshd/
+/// ssh_crypto/tailscale fails to roll back, the firewall steps that assume
+/// the restored SSH listener are skipped, not run on a broken chain.
+fn rollback_skip_reason(id: &str, failed: &[String]) -> Option<String> {
+    let failed: Vec<&str> = failed.iter().map(String::as_str).collect();
+    safety_skip_reason(id, &failed)
+}
+
+/// The failure list the rollback fence consults: once the listener is
+/// ready again, earlier sshd/ssh_crypto failures no longer fence (the
+/// listener is on the restored config); other failures still do.
+fn effective_failed(failed: &[String], listener_ready: bool) -> Vec<String> {
+    if listener_ready {
+        failed
+            .iter()
+            .filter(|f| *f != "sshd" && *f != "ssh_crypto")
+            .cloned()
+            .collect()
+    } else {
+        failed.to_vec()
+    }
 }
 
 /// Two-phase apply for one host (R50): probe first, converge only what
@@ -1068,7 +1184,10 @@ fn apply_host(
             reason,
         });
     }
-    let mut unrecorded: Vec<&registry::Entry> = Vec::new();
+    // Aligned entries carry their probe script: before any flush they are
+    // re-probed (#90.12), so a concurrent run's later change is not
+    // recorded as converged under this run's config.
+    let mut unrecorded: Vec<(&registry::Entry, Option<(&str, bool)>)> = Vec::new();
     let mut record_error: Option<String> = None;
 
     for step in steps {
@@ -1088,7 +1207,7 @@ fn apply_host(
             match exec_script(host, &step.probe, step.local, timeout) {
                 Ok(out) if out.success() => match parse_probe(&out.stdout) {
                     Verdict::Aligned => {
-                        unrecorded.push(&step.entry);
+                        unrecorded.push((&step.entry, Some((step.probe.as_str(), step.local))));
                         outcomes.push(ApplyOutcome {
                             id: step.id,
                             status: ApplyStatus::Ok,
@@ -1134,50 +1253,68 @@ fn apply_host(
         // timeout kill reaches it, and only its record travels.
         let drift = (!no_check).then_some("drifted");
         let mut applied = None;
-        if step.local {
-            if record_error.is_none() {
-                unrecorded.push(&step.entry);
-                match record(host, &unrecorded, config, timeout) {
-                    Ok(()) => unrecorded.clear(),
+        if record_error.is_none() {
+            unrecorded.push((&step.entry, None));
+            let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
+            // A dropped entry leaves the batch: no later flush records it.
+            let gone: Vec<String> = dropped.iter().map(|d| d.0.clone()).collect();
+            unrecorded.retain(|(e, _)| !gone.contains(&e.id));
+            if note_reprobe_drops(&mut outcomes, &mut failed, dropped) {
+                // The unverified modules joined `failed`: only a step
+                // that fence covers stops here.
+                if let Some(reason) = step_skip_reason(step.id, &failed, closes_public_ssh, host) {
+                    unrecorded.pop();
+                    outcomes.push(ApplyOutcome {
+                        id: step.id,
+                        status: ApplyStatus::Skipped,
+                        drift: None,
+                        detail: Some(reason),
+                        output: String::new(),
+                    });
+                    continue;
+                }
+            }
+            if step.local {
+                match record(host, &entries, config, timeout) {
+                    Ok(()) => {
+                        unrecorded.clear();
+                        applied = Some(exec_script(host, &step.apply, true, timeout));
+                    }
                     Err(e) => {
                         unrecorded.pop();
                         record_error = Some(e);
                     }
                 }
-            }
-            if record_error.is_none() {
-                applied = Some(exec_script(host, &step.apply, true, timeout));
-            }
-        } else if record_error.is_none() {
-            unrecorded.push(&step.entry);
-            let sent = mutating(
-                &registry::record_then_apply(&unrecorded, config, &step.apply),
-                false,
-                lock_wait(timeout),
-            );
-            match exec_script(host, &sent, false, timeout) {
-                // `DONE` mid-output: the record half finished (its
-                // subshell succeeded); what follows is the apply's.
-                Ok(out) if out.stdout.lines().any(|l| l.trim() == registry::DONE) => {
-                    unrecorded.clear();
-                    applied = Some(Ok(out));
-                }
-                // Exit 255 is ssh's own failure, no answer from the host.
-                Ok(out) if out.exit_code != Some(255) => {
-                    unrecorded.pop();
-                    record_error = Some(record_reason(&out));
-                }
-                r => {
-                    // One script: the host may have recorded and applied it.
-                    let e = match r {
-                        Ok(out) => remote_error(&out),
-                        Err(AnvilError::Ssh(e)) => e,
-                        Err(e) => e.to_string(),
-                    };
-                    unrecorded.pop();
-                    let e = format!("outcome unknown, check the host before a re-run: {e}");
-                    record_error = Some(e.clone());
-                    applied = Some(Err(AnvilError::Ssh(e)));
+            } else {
+                let sent = mutating(
+                    &registry::record_then_apply(&entries, config, &step.apply),
+                    false,
+                    lock_wait(timeout),
+                );
+                match exec_script(host, &sent, false, timeout) {
+                    // `DONE` mid-output: the record half finished (its
+                    // subshell succeeded); what follows is the apply's.
+                    Ok(out) if out.stdout.lines().any(|l| l.trim() == registry::DONE) => {
+                        unrecorded.clear();
+                        applied = Some(Ok(out));
+                    }
+                    // Exit 255 is ssh's own failure, no answer from the host.
+                    Ok(out) if out.exit_code != Some(255) => {
+                        unrecorded.pop();
+                        record_error = Some(record_reason(&out));
+                    }
+                    r => {
+                        // One script: the host may have recorded and applied it.
+                        let e = match r {
+                            Ok(out) => remote_error(&out),
+                            Err(AnvilError::Ssh(e)) => e,
+                            Err(e) => e.to_string(),
+                        };
+                        unrecorded.pop();
+                        let e = format!("outcome unknown, check the host before a re-run: {e}");
+                        record_error = Some(e.clone());
+                        applied = Some(Err(AnvilError::Ssh(e)));
+                    }
                 }
             }
         }
@@ -1239,7 +1376,9 @@ fn apply_host(
     }
 
     if record_error.is_none() && !unrecorded.is_empty() {
-        if let Err(e) = record(host, &unrecorded, config, timeout) {
+        let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
+        note_reprobe_drops(&mut outcomes, &mut failed, dropped);
+        if let Err(e) = record(host, &entries, config, timeout) {
             outcomes.push(ApplyOutcome {
                 id: "record",
                 status: ApplyStatus::Failed,
@@ -1699,7 +1838,10 @@ fn left_config(cfg: &InConfig, listing: &registry::Listing, target: &str) -> Vec
                 _ if !valid => (
                     "unreadable",
                     "clean-up",
-                    "unreadable registry entry; inspect /var/lib/anvil/applied on the host".into(),
+                    format!(
+                        "unreadable registry entry; inspect {} on the host",
+                        registry::APPLIED_DIR
+                    ),
                 ),
                 None => (
                     "unknown",
@@ -1779,7 +1921,7 @@ fn left_config(cfg: &InConfig, listing: &registry::Listing, target: &str) -> Vec
             // Its module's row already says the entry is unreadable; a line
             // that names no module at all gets a row of its own.
             if id.is_empty() {
-                left.push(unreadable_item("", "", "/var/lib/anvil/applied"));
+                left.push(unreadable_item("", "", registry::APPLIED_DIR));
             }
             continue;
         }
@@ -1791,7 +1933,7 @@ fn left_config(cfg: &InConfig, listing: &registry::Listing, target: &str) -> Vec
             left.push(unreadable_item(
                 id,
                 key,
-                &format!("/var/lib/anvil/applied/{id}/items"),
+                &format!("{}/{id}/items", registry::APPLIED_DIR),
             ));
             continue;
         }
@@ -2679,6 +2821,20 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
             }
         };
 
+        // A requested path with no read result is a failed read, not an
+        // absent file (#90.5): reporting it absent would fake a clean diff.
+        if let Some(missing) = paths.iter().find(|p| !remote.contains_key(p.as_str())) {
+            failures += 1;
+            diff_read_failed(
+                &mut docs,
+                args.output,
+                host,
+                left,
+                format!("no read result for {missing}"),
+            );
+            continue;
+        }
+
         if args.output == OutputFormat::Human {
             println!("== host {} ==", host.address);
             print!("{}", left_text(left));
@@ -2981,8 +3137,8 @@ fn rollback_left(
     id: &str,
     listed: &std::result::Result<registry::Listing, String>,
     timeout: Option<Duration>,
-) -> (ApplyStatus, Option<String>) {
-    let failed = |r: String| (ApplyStatus::Failed, Some(r));
+) -> (ApplyStatus, Option<String>, bool) {
+    let failed = |r: String| (ApplyStatus::Failed, Some(r), true);
     let (entry, items) = match listed {
         Err(e) => return failed(format!("could not read the registry: {e}")),
         Ok(l) => (
@@ -3019,6 +3175,7 @@ fn rollback_left(
                     "acknowledged and cleared; anvil did not undo it, clean up by hand: {}{skew}",
                     ack_text(id)
                 )),
+                false,
             ),
             Err(e) => failed(format!("could not clear its record: {e}")),
         };
@@ -3065,17 +3222,21 @@ fn rollback_left(
         }
         steps.push((item, hash));
     }
-    let mut result = (ApplyStatus::Ok, None);
+    let mut result = (ApplyStatus::Ok, None, false);
     let mut changed = false;
     for (item, hash) in &steps {
         result = run_stored(host, id, *item, hash, timeout, &skew);
         match (&result.0, item) {
             (ApplyStatus::Failed, Some(key)) => {
-                return failed(format!(
-                    "its item {}: {}",
-                    inert(key, ITEM_KEY_SHOWN),
-                    result.1.unwrap_or_default()
-                ))
+                return (
+                    ApplyStatus::Failed,
+                    Some(format!(
+                        "its item {}: {}",
+                        inert(key, ITEM_KEY_SHOWN),
+                        result.1.clone().unwrap_or_default()
+                    )),
+                    result.2,
+                )
             }
             (ApplyStatus::Failed, None) => return result,
             (st, _) => changed |= *st == ApplyStatus::Changed,
@@ -3145,12 +3306,13 @@ fn run_left(
     skew: &str,
 ) -> (ApplyStatus, Option<String>) {
     if let Some(key) = &e.item {
-        return run_stored(host, &e.id, Some(key), hash, timeout, skew);
+        let (status, reason, _) = run_stored(host, &e.id, Some(key), hash, timeout, skew);
+        return (status, reason);
     }
     let mut changed = false;
     for (key, item_hash) in &e.items {
         match run_stored(host, &e.id, Some(key), item_hash, timeout, skew) {
-            (ApplyStatus::Failed, r) => {
+            (ApplyStatus::Failed, r, _) => {
                 return (
                     ApplyStatus::Failed,
                     Some(format!(
@@ -3160,12 +3322,12 @@ fn run_left(
                     )),
                 )
             }
-            (st, _) => changed |= st == ApplyStatus::Changed,
+            (st, _, _) => changed |= st == ApplyStatus::Changed,
         }
     }
     match run_stored(host, &e.id, None, hash, timeout, skew) {
-        (ApplyStatus::Ok, r) if changed => (ApplyStatus::Changed, r),
-        other => other,
+        (ApplyStatus::Ok, r, _) if changed => (ApplyStatus::Changed, r),
+        (status, reason, _) => (status, reason),
     }
 }
 
@@ -3179,7 +3341,10 @@ fn run_stored(
     hash: &str,
     timeout: Option<Duration>,
     skew: &str,
-) -> (ApplyStatus, Option<String>) {
+) -> (ApplyStatus, Option<String>, bool) {
+    // The bool is execution failure only: a cleanup (record-delete) failure
+    // after a successful run reports `Failed` overall but did execute, so
+    // it must not fence later rollback steps (#90.3 follow-up).
     let run = match item {
         Some(key) => registry::render_run_item(id, key, hash),
         None => registry::render_run(id, hash),
@@ -3195,22 +3360,28 @@ fn run_stored(
                 return (
                     ApplyStatus::Failed,
                     Some(format!("{}{skew}", remote_error(&out))),
+                    !out.stdout.contains(MARK_LISTENER_MOVED),
                 );
             }
             match forget_hash(host, id, item, hash, timeout) {
-                Ok(()) => (
-                    parse_apply(&out.stdout),
-                    Some(format!("from its stored rollback{skew}")),
-                ),
+                Ok(()) => {
+                    let status = parse_apply(&out.stdout);
+                    (
+                        status,
+                        Some(format!("from its stored rollback{skew}")),
+                        status == ApplyStatus::Failed,
+                    )
+                }
                 Err(e) => (
                     ApplyStatus::Failed,
                     Some(format!(
                         "rolled back, but its record on the host was kept: {e}"
                     )),
+                    false,
                 ),
             }
         }
-        Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
+        Err(e) => (ApplyStatus::Failed, Some(e.to_string()), true),
     }
 }
 
@@ -3227,7 +3398,12 @@ fn forget_hash(
         Some(key) => registry::render_forget_item(id, key, hash),
         None => registry::render_forget(id, hash),
     };
-    match exec_script(host, &forget, false, timeout) {
+    match exec_script(
+        host,
+        &mutating(&forget, false, lock_wait(timeout)),
+        false,
+        timeout,
+    ) {
         Ok(out)
             if registry::completed(out.success(), &out.stdout)
                 && out.stdout.contains(registry::KEPT) =>
@@ -3370,12 +3546,32 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
         } else {
             read_listed(host, timeout)
         };
+        let mut failed: Vec<String> = Vec::new();
+        // Listener readiness, tracked separately from reported failures:
+        // once an sshd/ssh_crypto rollback has executed (successfully, or
+        // past the listener-moved marker), a later firewall rollback is
+        // safe even if the other SSH step failed earlier.
+        let mut listener_ready = false;
         let modules = order_ids
             .iter()
             .map(|id| {
                 let id = id.as_str();
+                // Same safety fence as apply (#90.3): a step whose safety
+                // precondition broke earlier in this rollback must not run.
+                let effective = effective_failed(&failed, listener_ready);
+                if let Some(reason) = rollback_skip_reason(id, &effective) {
+                    return (id.to_string(), ApplyStatus::Skipped, Some(reason));
+                }
                 let Some(r) = rendered.get(id) else {
-                    let (status, reason) = rollback_left(host, id, &listed, timeout);
+                    let (status, reason, exec_failed) = rollback_left(host, id, &listed, timeout);
+                    if exec_failed {
+                        failed.push(id.to_string());
+                        if matches!(id, "sshd" | "ssh_crypto") {
+                            listener_ready = false;
+                        }
+                    } else if matches!(id, "sshd" | "ssh_crypto") {
+                        listener_ready = true;
+                    }
                     return (id.to_string(), status, reason);
                 };
                 let wrapped = mutating(
@@ -3383,6 +3579,10 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                     r.local,
                     lock_wait(timeout),
                 );
+                // Execution failure only: a registry-cleanup failure after a
+                // successful rollback reports `Failed` below but executed,
+                // so it must not fence the next step.
+                let exec_failed;
                 let (status, reason) = match exec_script(host, &wrapped, r.local, timeout) {
                     Ok(out) => {
                         let status = if out.success() {
@@ -3390,6 +3590,13 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                         } else {
                             ApplyStatus::Failed
                         };
+                        // A listener-moved marker (sshd socket restart)
+                        // means the restored port is live even when a
+                        // later reload step failed: executed for fencing,
+                        // still reported Failed above.
+                        exec_failed = status == ApplyStatus::Failed
+                            && !(matches!(id, "sshd" | "ssh_crypto")
+                                && out.stdout.contains(MARK_LISTENER_MOVED));
                         let reason = (status == ApplyStatus::Failed).then(|| remote_error(&out));
                         // Forget the module only on proof the rollback completed.
                         // A no-rollback entry undid nothing: it waits for the
@@ -3433,8 +3640,19 @@ fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
                             Ok(()) => (status, note.or(reason)),
                         }
                     }
-                    Err(e) => (ApplyStatus::Failed, Some(e.to_string())),
+                    Err(e) => {
+                        exec_failed = true;
+                        (ApplyStatus::Failed, Some(e.to_string()))
+                    }
                 };
+                if exec_failed {
+                    failed.push(id.to_string());
+                    if matches!(id, "sshd" | "ssh_crypto") {
+                        listener_ready = false;
+                    }
+                } else if matches!(id, "sshd" | "ssh_crypto") {
+                    listener_ready = true;
+                }
                 (id.to_string(), status, reason)
             })
             .collect();
@@ -3624,7 +3842,11 @@ fn forget(
 ) -> std::result::Result<(), String> {
     match exec_script(
         host,
-        &registry::render_delete(id, hash, stored),
+        &mutating(
+            &registry::render_delete(id, hash, stored),
+            false,
+            lock_wait(timeout),
+        ),
         false,
         timeout,
     ) {
@@ -3648,7 +3870,11 @@ fn forget_items(
     }
     match exec_script(
         host,
-        &registry::render_forget_items(id, items),
+        &mutating(
+            &registry::render_forget_items(id, items),
+            false,
+            lock_wait(timeout),
+        ),
         false,
         timeout,
     ) {
@@ -3821,7 +4047,11 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
                             ),
                             Ok((hash, script)) => match guard_refusal(id, &script, host) {
                                 Some(refusal) => failed(refusal),
-                                None => run_stored(host, id, Some(key), &hash, timeout, &skew),
+                                None => {
+                                    let (status, reason, _) =
+                                        run_stored(host, id, Some(key), &hash, timeout, &skew);
+                                    (status, reason)
+                                }
                             },
                         }
                     }
@@ -4014,304 +4244,8 @@ fn render_init(profile: Option<&str>, full: bool) -> String {
 
 /// Additional sections emitted by `init --full`. Kept valid so the generated
 /// file round-trips through `validate`.
-const FULL_EXTRA: &str = r#"
-[fail2ban]
-bantime = "10m"
-findtime = "10m"
-maxretry = 5
-
-[users]
-create = [
-  { name = "deploy", sudo = true, ssh_authorized_keys = ["ssh-ed25519 AAAA..."] },
-  { name = "agent", ssh_authorized_keys = ["ssh-ed25519 AAAA... orca@mac"] },   # [coding_agents]
-]
-
-# sudo: commands in their own pty, logged to a file, password cached 15 min.
-[sudo]
-use_pty = true
-logfile = "/var/log/sudo.log"
-timestamp_timeout = 15
-
-[kernel]
-harden_network = true
-
-[kernel_modules]
-blacklist_usb_storage = true
-
-[ssh_crypto]
-
-[suid]
-
-# cron/at: only root may schedule jobs; /etc/crontab and /etc/cron.* root-only.
-[cron]
-restrict_crontab = true
-restrict_at = true
-restrict_permissions = true
-
-[dns]
-dns_servers = ["9.9.9.9"]
-dnssec_strict = true
-
-[process]
-disable_core_dumps = true
-
-[pam]
-minlen = 12
-
-[packages]
-install = ["curl", "vim"]
-
-[crowdsec]
-# bouncer_mode = "nftables"   # unset: the distro package picks the backend
-
-[auditd]
-rule_set = "cis-level1"
-
-# journald: logs kept across reboots, compressed, capped on disk. journald
-# deletes its oldest entries above the cap: raise it before the first apply on
-# a host whose journal is larger and still needed.
-[journald]
-persistent = true
-system_max_use = "1G"
-compress = true
-
-[lynis]
-
-[filesystem]
-tmp_noexec = true
-
-[docker]
-iptables_off = false
-source = "vendor"                          # or "distro": Ubuntu's docker.io + docker-compose-v2
-log_driver = "json-file"                   # or "journald": containers log to the journal (Vector ships it)
-
-# Compose projects, one systemd unit each. ${VAR} in `content` is resolved on
-# the host by docker compose from the project's .env (written from `env`).
-# A Podman host instead (without [docker] or compose): [podman] and/or
-# runtime = "podman" under [containers]; Quadlet units, refused per host below
-# Podman 4.4:
-#   [podman]
-#   log_driver = "k8s-file"                  # or "journald"
-#   [containers.quadlet.web]
-#   content = "[Container]\nImage=docker.io/library/nginx:alpine\nPublishPort=127.0.0.1:18080:80\n[Install]\nWantedBy=multi-user.target\n"
-# Instead of inline `content`, `file = "compose/web.yaml"` reads the compose
-# file at load, relative to this file (owned by you, not group/world-writable).
-[containers.compose.web]
-content = '''
-services:
-  web:
-    image: nginx:1.27
-    ports:
-      - "127.0.0.1:18080:80"
-    environment:
-      TZ: ${TZ}
-      SITE_NAME: ${SITE_NAME}
-'''
-env = { TZ = "UTC", SITE_NAME = "Bob's \"site\"" }
-
-[tls]
-provider = "certbot"
-domains = ["example.com"]
-
-# Forgejo on 127.0.0.1:3000, proxied by [tls]'s nginx; git over SSH on 2222.
-# Put real secrets in the environment: secret_key = "${FORGEJO_SECRET_KEY}".
-[forgejo]
-domain = "example.com"
-secret_key = "replace-me"
-internal_token = "replace-me"
-jwt_secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-actions = true                             # Forgejo Actions; required by [forgejo_runner]
-deploy = "native"                          # or "compose" (needs [docker]) / "quadlet" (Podman host): the rootless image, pinned by digest
-listen = "public"                          # or "tailnet": ssh_port on tailscale0 only (needs [tailscale])
-# image_digest = "sha256:…"                # compose with a non-default version
-
-[hetzner]
-server_name = "my-server"
-firewall_name = "anvil"
-keep_public_ssh = true                     # false: no SSH-from-anywhere rule; needs tailnet_only_ssh
-
-# OpenBao on loopback; serve it on the tailnet with a [[caddy.site]] (upstream
-# 127.0.0.1:8200). Init, unseal and PKI setup stay manual.
-[openbao]
-api_addr = "https://bao.example.com"       # the address clients use (the Caddy site)
-
-# netcup SCP firewall, run locally with NETCUP_SCP_REFRESH_TOKEN exported.
-[netcup]
-server = "v2202501234567890123"           # SCP server id, name or nickname
-policy = "anvil"                           # the one user policy anvil owns
-keep_public_ssh = true                     # false: no SSH-from-anywhere rule; needs tailnet_only_ssh
-rules = [{ direction = "in", protocol = "tcp", port = "443" }]
-
-[headscale]
-server_url = "https://headscale.example.com"
-listen_addr = "127.0.0.1:8080"             # behind [caddy] or [tls]; or tls_letsencrypt_hostname on :443
-base_domain = "tailnet.example.com"        # MagicDNS suffix; not the server_url host
-# sha256_amd64 = "<64 hex>"                # .deb checksums; required with a non-default version
-# sha256_arm64 = "<64 hex>"
-
-[[headscale.auth_keys]]
-name = "servers"                           # key in /var/lib/headscale/preauth-servers.key
-expiration = "24h"                         # re-created on the next apply once expired
-tags = ["tag:server"]
-ephemeral = false
-
-[tailscale]
-login_server = "https://headscale.example.com"
-# ssh = true                               # Tailscale SSH on the tailnet (needs an ACL ssh rule)
-
-[greptimedb]
-# retention = "30d"                        # TTL on every database at apply; needs version >= "v0.12.0"
-# memory_max: leave headroom. After a large ingest the database can need more
-# memory to start than it uses in steady state; below that it is killed on
-# every start. Unset = no limit.
-memory_max = "2G"                          # container memory limit
-max_restarts = 5                           # failed restarts until it stays stopped (next apply or reboot starts it); 0 = no limit
-
-[vector]
-greptimedb_host = "127.0.0.1"
-log_rate_limit = 0                         # lines shipped per systemd unit per minute; 0 = no limit (the journal keeps every line)
-cgroups_include = ["system.slice/docker-*.scope", "ci.slice/**", "apps.slice/**", "user.slice/user-*.slice", "system.slice/*.service"]  # CPU/memory per container, CI, apps, user, service; [] = all
-
-# [tls] above already binds 80/443; with it gone, drop the ports and ca.
-[caddy]
-http_port = 8080
-https_port = 8443
-ca = "internal"
-# listen = "tailnet"                       # ports on tailscale0 only; every site tls = "tailscale"
-
-[[caddy.site]]
-domain = "git.example.com"
-upstream = "127.0.0.1:3000"
-
-[[caddy.site]]
-domain = "host.tailnet-name.ts.net"        # MagicDNS name; certificate from tailscaled
-upstream = "127.0.0.1:3000"
-tls = "tailscale"                          # "acme" (default) | "tailscale" | "dns"
-# dns_provider = "infomaniak"              # tls = "dns": ACME DNS-01 (Caddy built on the host)
-# dns_token = "${INFOMANIAK_API_TOKEN}"    # written to a root-only env file, never the Caddyfile
-
-[[caddy.site]]
-domain = "plan.example.com"
-upstream = "127.0.0.1:3101"
-allow = ["203.0.113.0/24"]                 # you only, until itsaplan.owner_registered
-
-[[caddy.site]]
-domain = "plan-api.example.com"
-upstream = "127.0.0.1:3100"
-allow = ["203.0.113.0/24"]                 # you only, until itsaplan.owner_registered
-
-# It's a Plan (itsaplan.dev) under Docker Compose; web/api on 127.0.0.1 behind
-# the two [caddy] sites above. The first account to register becomes the
-# admin: keep both sites behind `allow`/`basic_auth` until you have registered,
-# then set owner_registered = true (anvil refuses open sites before that).
-[itsaplan]
-domain = "plan.example.com"
-api_domain = "plan-api.example.com"
-# version = "1.13.0"                       # pinned image tag; api_port = 3100, web_port = 3101
-postgres_password = "replace-me"           # each: "${ENV}", from `openssl rand -hex 32`
-better_auth_secret = "replace-me"
-app_encryption_key = "replace-me"          # never change: stored credentials become unreadable
-s3_access_key_id = "itsaplan"
-s3_secret_access_key = "replace-me"
-# owner_registered = true
-
-[beszel]
-key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithYourHubKey"
-# hub_url = "https://beszel.example.com"   # + token: agent connects out, no open port
-# token = "${BESZEL_TOKEN}"
-# hub_addresses = ["203.0.113.5"]          # unset: allowed on tailscale0 only
-# hub = true                               # run the hub here too (then omit key)
-# admin_email = "ops@example.com"          # hub: first admin, created on first start
-# admin_password = "${BESZEL_ADMIN_PASSWORD}"
-# docker = true                            # container stats: docker group, root-equivalent
-# smart = true                             # SMART: smartmontools + disk group + CAP_SYS_RAWIO
-# version = "0.22.0"                       # another release needs its tarball hashes:
-# sha256 = { "beszel-agent_linux_amd64.tar.gz" = "<64 hex>", "beszel-agent_linux_arm64.tar.gz" = "<64 hex>" }
-
-[restic]
-repository = "sftp:backup@backup.example.com:/srv/restic/my-server"
-password = "${RESTIC_PASSWORD}"   # export RESTIC_PASSWORD before apply
-
-# One systemd slice (ci.slice) for every CI runner and its jobs: the
-# total share of this host for CI. Each runner's own caps still apply inside.
-[ci_resources]
-cpu_quota = "800%"                         # 8 cores for all CI work together
-memory_max = "20G"
-tasks_max = 8192
-cpu_weight = 50                            # below the default 100: sshd wins under load
-
-# One systemd slice (apps.slice) for the host's apps (Caddy, Vector, Forgejo,
-# GreptimeDB); MemoryLow keeps system.slice out of the kernel's first reclaim.
-[apps_resources]
-cpu_quota = "400%"                         # 4 cores for all apps together
-memory_max = "6G"
-system_memory_low = "2G"                   # system.slice's MemoryLow= under pressure
-
-# Self-hosted GitHub Actions runner for PRIVATE repos only. The token is a
-# one-hour registration token, needed only for the first apply:
-#   export GITHUB_RUNNER_TOKEN=$(gh api -X POST orgs/acme/actions/runners/registration-token --jq .token)
-[github_runner]
-docker = "none"                            # "rootless" (either engine) or "group" (root on the host, Docker host)
-cpu_quota = "400%"                         # systemd caps for the runner and its jobs
-memory_max = "8G"
-tasks_max = 4096
-disk_max = "150G"                          # each runner's _work on a capped loop volume
-# diag_retention_days = 14                 # daily prune of _diag logs
-# home_cache_max = "20G"                   # the prune also wipes ~/.cache, ~/.cargo, ~/.rustup, ~/.npm past this, when idle
-
-[github_runner.runners.build-1]
-url = "https://github.com/acme"
-token = "${GITHUB_RUNNER_TOKEN:-}"
-labels = ["anvil"]
-# mode = "ephemeral" instead: one job per sandbox (sysbox on a Docker host,
-# Podman on a Podman host), minted with a GitHub App (org runners; see
-# examples/github-runner-ephemeral.toml):
-#   app_id, installation_id, runner_group_id, app_key = "${GITHUB_APP_KEY}",
-#   capacity = 1, sandbox_cpus = "2", sandbox_memory = "4g",
-#   sandbox_pids = 2048, sandbox_disk = "40G",
-#   sandbox_runtime = "sysbox-runc",          # default by host; or "podman"
-#   sandbox_packages = ["build-essential"]
-
-# Forgejo Actions runner. Create it in Forgejo (Settings → Actions → Runners →
-# Create new runner) and copy the UUID and token:
-#   export FORGEJO_RUNNER_TOKEN=<token>
-[forgejo_runner]
-# url = "https://git.example.org/"        # default: the [forgejo] instance above
-uuid = "00000000-0000-4000-8000-000000000000"
-token = "${FORGEJO_RUNNER_TOKEN:-}"
-labels = ["debian:host"]                   # "<name>:docker://<image>" needs docker = "rootless" or "group"
-docker = "none"                            # "rootless" (either engine) or "group" (root on the host, Docker host)
-capacity = 1
-# home_cache_max = "20G"                   # daily prune of ~/.cache, ~/.cargo, ~/.rustup, ~/.npm past this, when idle
-# mode = "ephemeral" instead: one job per sysbox sandbox (Docker host, Forgejo
-# >= 15), an ephemeral runner registered per job; drop uuid, token and docker:
-#   api_token = "${FORGEJO_API_TOKEN:-}",  # write:organization (org owner), write:repository or write:admin
-#   owner = "acme"                         # or "acme/app"; omitted = instance-wide
-
-# Claude Code and OpenCode for the no-sudo [users] account above; log in once
-# per agent over `ssh -t agent@host` (docs/modules/coding-agents.md).
-[coding_agents]
-user = "agent"
-claude_code = "stable"                     # installer channel: "latest" | "none"
-opencode = "latest"                        # or a version for the v2 installer, or "none"; both self-update
-skills = [{ source = "vercel-labs/skills", names = ["find-skills"] }]
-claude_marketplaces = ["anthropics/claude-plugins-official"]
-claude_plugins = ["commit-commands@claude-plugins-official"]
-opencode_plugins = ["@example-org/example-plugin"]
-opencode_mcp = { example-mcp = ["npx", "-y", "example-mcp@latest", "server", "--agent", "opencode"] }
-# claude_code_mode = true                  # opt-in: experimental Code Mode in ~/.claude/settings.json env
-# setup = { url = "https://github.com/owner/setup-repo.git", rev = "<40 hex>", run = "install.sh" }
-cpu_quota = "400%"                         # caps on everything the agent runs
-memory_max = "12G"
-tasks_max = 4096
-build_cache_max = "100G"                   # soft cap per Cargo project below (cargo-sweep 0.8.0, every 15 min); the agent needs cargo. Unset = off
-build_cache_dirs = ["~/src/myproject"]     # Cargo project roots; ~/ = the agent's home
-docker = "rootless"                        # the host's engine as the agent (DOCKER_HOST set); or "none"
-# Remote Orca Server as the agent: phone and laptop pair over the tailnet
-# (needs [tailscale] + [firewall]); pairing steps in docs/modules/coding-agents.md.
-[coding_agents.orca_server]
-port = 6769                                # not 6768: Orca's SSH-target runtime uses it
-"#;
+/// Additional sections emitted by `init --full` (`src/full_extra.toml`).
+const FULL_EXTRA: &str = include_str!("full_extra.toml");
 
 #[cfg(test)]
 mod tests {
@@ -5219,6 +5153,58 @@ mod tests {
             remote_error(&noisy),
             "FAILED: docker daemon validation or reload failed, reverting"
         );
+    }
+
+    #[test]
+    fn note_reprobe_drops_fails_outcome_once_in_fence_list() {
+        let mut outcomes = vec![ApplyOutcome {
+            id: "sshd",
+            status: ApplyStatus::Ok,
+            drift: Some("aligned"),
+            detail: None,
+            output: String::new(),
+        }];
+        let mut failed: Vec<&'static str> = vec!["sshd"];
+        let any = note_reprobe_drops(
+            &mut outcomes,
+            &mut failed,
+            vec![(
+                "sshd".into(),
+                "re-probe failed: x; not recorded".into(),
+                true,
+            )],
+        );
+        assert!(any);
+        assert_eq!(outcomes[0].status, ApplyStatus::Failed);
+        assert_eq!(failed, vec!["sshd"], "no duplicate fence entry");
+    }
+
+    #[test]
+    fn effective_failed_drops_only_ssh_family_when_listener_ready() {
+        let failed: Vec<String> = ["sshd", "ssh_crypto", "tailscale", "kernel"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(effective_failed(&failed, false), failed);
+        assert_eq!(
+            effective_failed(&failed, true),
+            vec!["tailscale".to_string(), "kernel".to_string()]
+        );
+        assert!(effective_failed(&[], true).is_empty());
+    }
+
+    #[test]
+    fn rollback_skip_fences_firewall_after_failed_sshd() {
+        // #90.3: rollback mirrors apply's fence — after sshd/ssh_crypto/
+        // tailscale rollback fails, firewall-family steps are skipped.
+        let failed = vec!["sshd".to_string()];
+        assert!(rollback_skip_reason("firewall", &failed).is_some());
+        assert!(rollback_skip_reason("hetzner", &failed).is_some());
+        assert!(rollback_skip_reason("netcup", &failed).is_some());
+        assert!(rollback_skip_reason("dns", &failed).is_none());
+        assert!(rollback_skip_reason("firewall", &[]).is_none());
+        // Updates rollback, like apply, only runs after a clean chain.
+        assert!(rollback_skip_reason("updates", &failed).is_some());
     }
 
     #[test]

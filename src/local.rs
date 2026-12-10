@@ -9,12 +9,11 @@
 //! delivered on stdin to a single `bash -s` invocation. No ssh, no sudo — a
 //! local run uses only the operator's own privileges.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::error::{AnvilError, Result};
-use crate::ssh::{run_child, RemoteOutput};
+use crate::ssh::{run_child, spawn_writer, RemoteOutput};
 
 /// Run a rendered script on the operator's machine, returning its captured
 /// output in the same shape as the SSH transport so callers can parse markers
@@ -28,14 +27,18 @@ pub fn run(script: &str, timeout: Option<Duration>) -> Result<RemoteOutput> {
         .spawn()
         .map_err(|e| AnvilError::Ssh(format!("failed to spawn local bash: {e}")))?;
 
-    child
+    let stdin = child
         .stdin
         .take()
-        .ok_or_else(|| AnvilError::Ssh("local bash stdin unavailable".into()))?
-        .write_all(script.as_bytes())
-        .map_err(|e| AnvilError::Ssh(format!("failed to send script to local bash: {e}")))?;
-
+        .ok_or_else(|| AnvilError::Ssh("local bash stdin unavailable".into()))?;
+    // Same bounded write as the SSH transport (#90.6): the timeout in
+    // `run_child` must cover sending the script, not just waiting on it.
+    let writer = spawn_writer(stdin, script.as_bytes().to_vec());
     let out = run_child(child, timeout, "local bash")?;
+    writer
+        .join()
+        .unwrap_or(Ok(()))
+        .map_err(|e| AnvilError::Ssh(format!("failed to send script to local bash: {e}")))?;
 
     Ok(RemoteOutput {
         exit_code: out.status.code(),

@@ -522,7 +522,9 @@ mod tests {
         // set before (unrelated) files are written, and it always runs.
         let apply = module(|_| {}).declaration().render_apply();
         let login_at = apply.find("login.defs password policy").expect("login cmd");
-        let file_at = apply.find(LIMITS_COREDUMP).expect("a managed file");
+        let file_at = apply
+            .find(&format!("# file: {LIMITS_COREDUMP}"))
+            .expect("a managed file");
         assert!(login_at < file_at);
     }
 

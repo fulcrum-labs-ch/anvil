@@ -373,6 +373,13 @@ fn load_plugin(
 
 // --- {{VAR}} substitution ------------------------------------------------------
 
+/// Default dry-run masking (#90.14): a section key whose name looks like
+/// a credential is masked even when the manifest does not list it.
+fn is_secret_key_name(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.contains("token") || key.contains("password") || key.contains("secret")
+}
+
 /// Render a scalar TOML value for substitution. Arrays/tables have no single
 /// shell-word representation and are rejected.
 fn scalar_str(context: &str, name: &str, v: &Value) -> Result<String> {
@@ -512,7 +519,13 @@ impl Plugin {
 
         let mut declaration =
             Declaration::new(id.clone()).command(ManagedCommand::new(describe, detect, converge));
-        for (name, v) in values.iter().filter(|(k, _)| self.secrets.contains(k)) {
+        for (name, v) in values.iter().filter(|(k, v)| {
+            // The name heuristic applies to scalars only: selecting an
+            // unused array/table here would fail the whole plugin load
+            // in scalar_str. Explicitly listed keys keep the old check.
+            self.secrets.contains(k)
+                || (is_secret_key_name(k) && !matches!(v, Value::Array(_) | Value::Table(_)))
+        }) {
             declaration = declaration.secret(scalar_str(&self.name, name, v)?);
         }
         Ok(EnabledPlugin {
@@ -1000,6 +1013,39 @@ mod tests {
             assert!(shown.contains("<redacted>"), "{shown}");
         }
         assert!(d.redact(&d.render_apply()).contains("'/srv/data'"));
+    }
+
+    #[test]
+    fn credential_named_keys_are_masked_without_listing() {
+        // #90.14: names containing token/password/secret mask by default —
+        // each marker pinned separately.
+        let mut p = sample_plugin(Some("probe {{api_token}} {{other}}\n"));
+        p.apply_sh =
+            "login {{api_token}} {{db_password}} {{client_secret}} --to {{other}}\n".into();
+        let e = p
+            .enable(&values(&[
+                ("api_token", "SENTINELtok"),
+                ("db_password", "SENTINELpw"),
+                ("client_secret", "SENTINELsec"),
+                ("other", "/srv/data"),
+            ]))
+            .unwrap();
+        let shown = e.declaration.redact(&e.declaration.render_apply());
+        for sentinel in ["SENTINELtok", "SENTINELpw", "SENTINELsec"] {
+            assert!(!shown.contains(sentinel), "{sentinel} unmasked: {shown}");
+        }
+        assert!(shown.contains("'/srv/data'"), "{shown}");
+        // An unused composite whose name matches the heuristic must not
+        // fail the load (it is never substituted).
+        p.apply_sh = "install --target {{other}}\n".into();
+        p.check_sh = None;
+        let mut with_array = values(&[("other", "/srv/data")]);
+        with_array.insert(
+            "token_scopes".into(),
+            Value::Array(vec![Value::String("read".into())]),
+        );
+        p.enable(&with_array)
+            .expect("array value does not block enable");
     }
 
     #[test]

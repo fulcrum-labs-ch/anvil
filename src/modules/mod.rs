@@ -179,6 +179,50 @@ pub(crate) fn sysctl_snapshot(
 /// with the variables *inside* it shipped `$ID` literally).
 const DOCKER_APT_SOURCE_PRINTF: &str = "printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\\n' \"$(dpkg --print-architecture)\" \"$ID\" \"$VERSION_CODENAME\"";
 
+/// Primary fingerprint of Docker's apt signing key (published at
+/// <https://download.docker.com/linux/debian/gpg>). The key is fetched at
+/// install time and verified against this pin (#90.8).
+const DOCKER_SIGNING_KEY_FPR: &str = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88";
+
+/// A configured sha256 pin, else the built-in default when
+/// `use_builtin` (only the default version has built-ins), else empty
+/// (the caller then relies on signature verification).
+pub fn pinned_checksum(o: &Option<String>, d: &str, use_builtin: bool) -> String {
+    o.clone()
+        .unwrap_or_else(|| if use_builtin { d.into() } else { String::new() })
+}
+
+/// A sha256 pin must be exactly 64 hex characters.
+pub fn validate_sha64(field: &str, v: &str) -> crate::error::Result<()> {
+    if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::error::AnvilError::Validation(format!(
+            "{field} = {v:?} must be 64 hex characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Shell check that the apt signing key at `key_path` carries primary
+/// fingerprint `fingerprint` (#90.8): a downloaded key is trusted only
+/// when it matches the pin, so a compromised mirror cannot plant a new
+/// key. On mismatch the key file is removed and the command fails.
+/// `what` is a static caller-supplied label.
+pub fn apt_key_fingerprint_check(key_path: &str, fingerprint: &str, what: &str) -> String {
+    // Exactly one primary key may be present: apt's `signed-by=` trusts
+    // every key in the file, so an appended second key would ride along
+    // unchecked. Subkey `fpr` records are expected and ignored.
+    format!(
+        "if [ \"$(gpg --show-keys --with-fingerprint --with-colons {path} 2>/dev/null | awk -F: '$1 == \"pub\" {{ p++ }} $1 == \"fpr\" && p == 1 && !f {{ f = $10 }} END {{ print (p == 1 ? f : \"\") }}')\" != {fpr} ]; then\n\
+         \x20 rm -f {path}\n\
+         \x20 printf 'FAILED: {what} signing key fingerprint mismatch; refusing to trust it\\n'\n\
+         \x20 exit 1\n\
+         fi\n",
+        path = crate::escape::shell_escape(key_path),
+        fpr = crate::escape::shell_escape(fingerprint),
+        what = what,
+    )
+}
+
 /// `0` when dpkg has `pkg` installed (read-only; used by the no-switch check).
 fn dpkg_installed(pkg: &str) -> String {
     format!(
@@ -262,10 +306,16 @@ pub(crate) fn ensure_engine(engine: Engine, distro: bool) -> ManagedCommand {
              . /etc/os-release\n\
              install -d -m 0755 /etc/apt/keyrings\n\
              curl -fsSL \"https://download.docker.com/linux/$ID/gpg\" -o /etc/apt/keyrings/docker.asc\n\
+             {key_check}\
              chmod a+r /etc/apt/keyrings/docker.asc\n\
              {DOCKER_APT_SOURCE_PRINTF} > /etc/apt/sources.list.d/docker.list\n\
              {install}",
             bootstrap = apt_install(&["curl", "gnupg", "ca-certificates"]),
+            key_check = apt_key_fingerprint_check(
+                "/etc/apt/keyrings/docker.asc",
+                DOCKER_SIGNING_KEY_FPR,
+                "docker",
+            ),
             install = apt_install(&[
                 "docker-ce",
                 "docker-ce-cli",
@@ -1452,6 +1502,16 @@ mod tests {
             "no expansion inside the format string: {fmt}"
         );
         assert!(line.contains("\"$ID\" \"$VERSION_CODENAME\""), "{line}");
+        // #90.8: the fetched key's fingerprint is pinned and checked
+        // before any apt install trusts the repo.
+        let fpr = apply
+            .find("9DC858229FC7DD38854AE2D88D81803C0EBFCD88")
+            .expect("pinned docker key fingerprint");
+        let install = apply.find("docker-ce").expect("install");
+        assert!(
+            apply[..fpr].contains("--show-keys") && fpr < install,
+            "fingerprint check before install:\n{apply}"
+        );
     }
 
     /// Runs the gate with stub `podman`/`apt-cache` printing the given lines

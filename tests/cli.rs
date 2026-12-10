@@ -78,6 +78,10 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
              [ \"${{FAKE_REGISTRY:-}}\" = body ] || {{ echo 'anvil-registry: done'; exit 0; }}\n\
              else\n\
              printf '%s %s\\n' \"$__k\" \"$__lk\" >> \"$(dirname \"$0\")/locks\"\n\
+             fi\n\
+             if [ \"${{FAKE_DIFF_ABSENT:-}}\" = 1 ]; then\n\
+             case \"$__in\" in *ANVIL_DIFF*)\n\
+             printf '%s\\n' \"$__in\" | sed -n \"s/.*%s absent .*'\\\\([A-Za-z0-9+/=]*\\\\)'.*/ANVIL_DIFF \\\\1 absent -/p\"; exit 0;; esac\n\
              fi\n{body}\n"
         ),
     )
@@ -963,11 +967,16 @@ fn check_and_apply_succeed_against_a_converged_host() {
             "check" => assert_eq!(module["status"], "aligned"),
             _ => assert_eq!(module["status"], "ok", "aligned apply is ok"),
         }
-        // Exactly one ssh call: the probe. Apply must skip its second phase.
+        // Check probes once; apply probes, re-probes before recording
+        // (#90.12), and must skip its converge phase.
         let calls =
             std::fs::read_to_string(tmpdir().join(format!("shim-converged-{cmd}")).join("calls"))
                 .unwrap();
-        assert_eq!(calls.len(), 1, "{cmd}: exactly one probe, no converge");
+        assert_eq!(
+            calls.len(),
+            if cmd == "apply" { 2 } else { 1 },
+            "{cmd}: probe(s) only, no converge"
+        );
     }
 }
 
@@ -1211,13 +1220,14 @@ fn apply_verbose_human_indents_module_output_six_spaces() {
 
 #[test]
 fn diff_classifies_absent_files_as_create() {
-    // The shim answers the read-files script with nothing, so every managed
-    // path reads as absent: JSON classifies `create` with a real diff body,
+    // The shim answers the read-files script with an absent record per
+    // path, so JSON classifies `create` with a real diff body,
     // human mode prints the diff indented, and both exit 0.
     let cfg = one_host_cfg(&tmpdir(), "diff-create.toml");
 
     let out = Command::new(bin())
         .env("PATH", fake_ssh("diff-json", "exit 0"))
+        .env("FAKE_DIFF_ABSENT", "1")
         .args(["diff", "--output", "json", "-c"])
         .arg(&cfg)
         .output()
@@ -1236,6 +1246,7 @@ fn diff_classifies_absent_files_as_create() {
 
     let human = Command::new(bin())
         .env("PATH", fake_ssh("diff-human", "exit 0"))
+        .env("FAKE_DIFF_ABSENT", "1")
         .args(["diff", "-c"])
         .arg(&cfg)
         .output()
@@ -1247,6 +1258,25 @@ fn diff_classifies_absent_files_as_create() {
         stdout.contains("\n      +++ b/"),
         "diff body indented six spaces:\n{stdout}"
     );
+}
+
+#[test]
+fn diff_missing_read_result_is_a_failed_read() {
+    // The shim exits 0 but prints no record for the requested paths (no
+    // FAKE_DIFF_ABSENT): that is a failed read, not absent files (#90.5).
+    let cfg = one_host_cfg(&tmpdir(), "diff-missing.toml");
+    for args in [&["diff", "--output", "json"][..], &["diff"][..]] {
+        let out = Command::new(bin())
+            .env("PATH", fake_ssh("diff-missing", "exit 0"))
+            .args(args)
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("no read result"), "{args:?}: {stdout}");
+    }
 }
 
 #[test]
@@ -1356,6 +1386,361 @@ fn rollback_failure_carries_the_scripts_reason() {
 }
 
 #[test]
+fn rollback_fences_firewall_after_failed_sshd_rollback() {
+    // #90.3: when the sshd rollback fails, the firewall rollback (which
+    // assumes the restored sshd listener) must be skipped, not run — for
+    // sshd in the plan and for sshd rolled back from its stored record.
+    // The success halves pin the other side: a clean sshd rollback lets
+    // the firewall rollback run.
+    let dir = tmpdir();
+    let firewall_status = |v: &serde_json::Value| {
+        v[0]["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["module"] == "firewall")
+            .expect("firewall row")["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let run_with = |test: &str, cfg: &Path, shim: &std::ffi::OsString, extra: &[&str]| {
+        let out = Command::new(bin())
+            .env("PATH", shim)
+            .env("FAKE_REGISTRY", "body")
+            .arg("rollback")
+            .args(extra)
+            .args(["--output", "json", "-c"])
+            .arg(cfg)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            shim_log(test),
+        )
+    };
+
+    // sshd in the plan: its wrapped rollback script fails / succeeds.
+    let cfg = dir.join("rb-fence.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[firewall]\n",
+    )
+    .unwrap();
+    let body = |sshd_fail: bool| {
+        format!(
+            "mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+             echo \"rollback $mod\" >> \"$(dirname \"$0\")/log\"\n\
+             if [ \"$mod\" = sshd ] && [ {} = 1 ]; then echo 'FAILED: sshd reload'; exit 1; fi\n\
+             echo 'CHANGED: x'; exit 0",
+            u8::from(sshd_fail)
+        )
+    };
+    let t = "rb-fence-plan-fail";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, &body(true)), &[]);
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "skipped", "{v}");
+    assert!(
+        log.contains("rollback sshd") && !log.contains("rollback firewall"),
+        "{log}"
+    );
+
+    let t = "rb-fence-plan-ok";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, &body(false)), &[]);
+    assert_eq!(code, Some(0), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "changed", "{v}");
+    assert!(log.contains("rollback firewall"), "{log}");
+
+    // sshd rolls back cleanly but its registry record cannot be deleted:
+    // reported Failed, yet execution succeeded, so the firewall rollback
+    // that re-opens the restored SSH port must still run.
+    let hash = "ab".repeat(32);
+    let cleanup_body = format!(
+        "case \"$__in\" in\n\
+         *registry:\\ hashes*) printf 'sshd\\t{hash}\\n'; echo 'anvil-registry: done'; exit 0;;\n\
+         *registry:\\ forget*) echo 'anvil-registry: done'; exit 0;;\n\
+         *registry:\\ delete*) echo 'FAILED: delete refused'; exit 1;;\n\
+         esac\n\
+         mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         echo \"rollback $mod\" >> \"$(dirname \"$0\")/log\"\n\
+         echo 'CHANGED: x'; echo 'anvil-registry: done'; exit 0"
+    );
+    let t = "rb-fence-cleanup";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, &cleanup_body), &[]);
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    let sshd = v[0]["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["module"] == "sshd")
+        .expect("sshd row");
+    assert_eq!(sshd["status"], "failed", "{v}");
+    assert!(
+        sshd["reason"]
+            .as_str()
+            .unwrap()
+            .contains("record on the host was kept"),
+        "{v}"
+    );
+    assert_eq!(firewall_status(&v), "changed", "{v}");
+    assert!(log.contains("rollback firewall"), "{log}");
+
+    // sshd fails only at the service reload, after ssh.socket already
+    // moved the listener to the restored port: reported Failed, but the
+    // firewall repair must still run.
+    let marker_body = "mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         echo \"rollback $mod\" >> \"$(dirname \"$0\")/log\"\n\
+         if [ \"$mod\" = sshd ]; then printf 'LISTENER-MOVED:\\nFAILED: ssh reload\\n'; exit 1; fi\n\
+         echo 'CHANGED: x'; exit 0";
+    let t = "rb-fence-marker";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, marker_body), &[]);
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    let sshd = v[0]["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["module"] == "sshd")
+        .expect("sshd row");
+    assert_eq!(sshd["status"], "failed", "{v}");
+    assert_eq!(firewall_status(&v), "changed", "{v}");
+    assert!(log.contains("rollback firewall"), "{log}");
+
+    // ssh_crypto fails before moving the listener, but a later sshd
+    // rollback succeeds: the listener fence clears (the crypto failure
+    // stays reported), so the firewall repair still runs.
+    let cfg = dir.join("rb-fence-crypto.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[ssh_crypto]\n[firewall]\n",
+    )
+    .unwrap();
+    let crypto_body =
+        "mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         echo \"rollback $mod\" >> \"$(dirname \"$0\")/log\"\n\
+         if [ \"$mod\" = ssh_crypto ]; then echo 'FAILED: crypto reload'; exit 1; fi\n\
+         echo 'CHANGED: x'; exit 0";
+    let t = "rb-fence-crypto";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, crypto_body), &[]);
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    let crypto = v[0]["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["module"] == "ssh_crypto")
+        .expect("ssh_crypto row");
+    assert_eq!(crypto["status"], "failed", "{v}");
+    assert_eq!(firewall_status(&v), "changed", "{v}");
+    assert!(log.contains("rollback firewall"), "{log}");
+
+    // Success-then-failure: crypto executes (ready), sshd then fails
+    // before moving the listener — readiness clears, firewall is fenced.
+    let clear_body =
+        "mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         echo \"rollback $mod\" >> \"$(dirname \"$0\")/log\"\n\
+         if [ \"$mod\" = sshd ]; then echo 'FAILED: sshd reload'; exit 1; fi\n\
+         echo 'CHANGED: x'; exit 0";
+    let t = "rb-fence-clear";
+    let (code, v, log) = run_with(t, &cfg, &fake_ssh(t, clear_body), &[]);
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "skipped", "{v}");
+    assert!(!log.contains("rollback firewall"), "{log}");
+
+    // sshd left the config: its stored rollback fails / succeeds.
+    let cfg = dir.join("rb-fence-left.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[firewall]\n",
+    )
+    .unwrap();
+    // A left module joins only when named: --only sshd,firewall.
+    let t = "rb-fence-left-fail";
+    let (code, v, log) = run_with(
+        t,
+        &cfg,
+        &left_rollback_shim(
+            t,
+            &[("sshd", true)],
+            SCRIPT,
+            "echo 'FAILED: sshd stored'; exit 1",
+        ),
+        &["--only", "sshd,firewall"],
+    );
+    assert_eq!(code, Some(1), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "skipped", "{v}");
+    assert!(
+        log.contains("run") && !log.contains("rollback firewall"),
+        "{log}"
+    );
+
+    let t = "rb-fence-left-ok";
+    let (code, v, log) = run_with(
+        t,
+        &cfg,
+        &left_rollback_shim(t, &[("sshd", true)], SCRIPT, DONE_RUN),
+        &["--only", "sshd,firewall"],
+    );
+    assert_eq!(code, Some(0), "{v}\n{log}");
+    assert_eq!(firewall_status(&v), "changed", "{v}");
+    assert!(log.contains("rollback firewall"), "{log}");
+}
+
+#[test]
+fn aligned_batch_is_reprobed_before_recording() {
+    // #90.12: sshd probes aligned, then drifts before the batch flush;
+    // the flush re-probes it and must not record it as converged.
+    let dir = tmpdir();
+    let cfg = dir.join("reprobe.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[dns]\n",
+    )
+    .unwrap();
+    let body = "d=$(dirname \"$0\")\n\
+         printf '%s\\n' \"$__in\" >> \"$d/calls\"\n\
+         case \"$__in\" in *registry:\\ record*|*registry:\\ list*|*registry:\\ hashes*) echo 'anvil-registry: done'; exit 0;; esac\n\
+         mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         case \"$__in\" in *__manifest=*) echo 'CHANGED: applied'; exit 0;; esac\n\
+         cf=\"$d/probes-$mod\"; n=$(cat \"$cf\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$cf\"\n\
+         if [ \"$mod\" = sshd ] && [ \"$n\" -ge 2 ]; then echo 'DRIFTED: sshd moved'; else echo 'OK: aligned'; fi\n\
+         exit 0";
+    let t = "reprobe-aligned";
+    let out = Command::new(bin())
+        .env("PATH", fake_ssh(t, body))
+        .env("FAKE_REGISTRY", "body")
+        .args(["apply", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let calls = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("calls")).unwrap();
+    // dns stayed aligned and was recorded; sshd drifted at re-probe and
+    // its record entry must not appear.
+    assert!(calls.contains("/'dns'"), "dns recorded:\n{calls}");
+    assert!(
+        !calls.contains("/'sshd'"),
+        "drifted sshd not recorded:\n{calls}"
+    );
+
+    // Transport error on the re-probe: not silently dropped — the module
+    // outcome fails and names the missing record.
+    let err_body = "d=$(dirname \"$0\")\n\
+         printf '%s\\n' \"$__in\" >> \"$d/calls\"\n\
+         case \"$__in\" in *registry:\\ record*|*registry:\\ list*|*registry:\\ hashes*) echo 'anvil-registry: done'; exit 0;; esac\n\
+         mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+         case \"$__in\" in *__manifest=*) echo 'CHANGED: applied'; exit 0;; esac\n\
+         cf=\"$d/probes-$mod\"; n=$(cat \"$cf\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$cf\"\n\
+         if [ \"$mod\" = sshd ] && [ \"$n\" -ge 2 ]; then exit 255; fi\n\
+         echo 'OK: aligned'; exit 0";
+    let t = "reprobe-error";
+    let out = Command::new(bin())
+        .env("PATH", fake_ssh(t, err_body))
+        .env("FAKE_REGISTRY", "body")
+        .args(["apply", "--output", "json", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sshd = v[0]["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["module"] == "sshd")
+        .expect("sshd row");
+    assert_eq!(sshd["status"], "failed", "{v}");
+    assert!(
+        sshd["reason"].as_str().unwrap().contains("re-probe failed"),
+        "{v}"
+    );
+
+    // Mid-run flush: the same failure while a later step flushes fails
+    // sshd only. A step the safety fence covers (firewall, updates) is
+    // skipped; an unrelated one (dns) is still recorded and applied, and
+    // sshd, which could not be verified, is not recorded with it.
+    let mid_body = |drifted: &str| {
+        format!(
+            "d=$(dirname \"$0\")\n\
+             printf '%s\\n' \"$__full\" >> \"$d/calls\"\n\
+             case \"$__in\" in *registry:\\ list*|*registry:\\ hashes*) echo 'anvil-registry: done'; exit 0;; esac\n\
+             mod=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil module: //p' | head -n 1)\n\
+             case \"$__in\" in *__manifest=*) echo 'anvil-registry: done'; echo 'CHANGED: applied'; exit 0;; esac\n\
+             case \"$__in\" in *registry:\\ record*) echo 'anvil-registry: done'; exit 0;; esac\n\
+             cf=\"$d/probes-$mod\"; n=$(cat \"$cf\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$cf\"\n\
+             if [ \"$mod\" = sshd ] && [ \"$n\" -ge 2 ]; then exit 255; fi\n\
+             if [ \"$mod\" = {drifted} ]; then echo 'DRIFTED: x'; else echo 'OK: aligned'; fi\n\
+             exit 0"
+        )
+    };
+    // `calls` holds each whole script, the record half included. In the
+    // firewall case the aligned auditd between the two is still recorded,
+    // by the final flush.
+    for (t, section, drifted, status, applied, recorded) in [
+        ("reprobe-mid-dns", "dns", "dns", "changed", true, "dns"),
+        (
+            "reprobe-mid-fw",
+            "auditd]\n[firewall",
+            "firewall",
+            "skipped",
+            false,
+            "auditd",
+        ),
+    ] {
+        let cfg = dir.join(format!("{t}.toml"));
+        std::fs::write(
+            &cfg,
+            format!("[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[{section}]\n[updates]\n"),
+        )
+        .unwrap();
+        let out = Command::new(bin())
+            .env("PATH", fake_ssh(t, &mid_body(drifted)))
+            .env("FAKE_REGISTRY", "body")
+            .args(["apply", "--output", "json", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(1), "{t}: {shown}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let modules = v[0]["modules"].as_array().unwrap();
+        let by_id = |id: &str| {
+            modules
+                .iter()
+                .find(|m| m["module"] == id)
+                .unwrap_or_else(|| panic!("{id} row: {v}"))
+        };
+        assert_eq!(by_id("sshd")["status"], "failed", "{t}: {v}");
+        assert_eq!(by_id(drifted)["status"], status, "{t}: {v}");
+        assert_eq!(by_id("updates")["status"], "skipped", "{t}: {v}");
+        let calls =
+            std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("calls")).unwrap();
+        assert_eq!(calls.contains("__manifest="), applied, "{t}:\n{calls}");
+        assert!(
+            calls.contains(&format!("/'{recorded}'")),
+            "{t}: {recorded} recorded:\n{calls}"
+        );
+        assert!(
+            !calls.contains("/'sshd'"),
+            "{t}: sshd not recorded:\n{calls}"
+        );
+        assert!(
+            !calls.contains("module: updates"),
+            "{t}: updates never probed:\n{calls}"
+        );
+    }
+}
+
+#[test]
 fn report_check_probes_hosts_and_fails_on_probe_errors() {
     let cfg = one_host_cfg(&tmpdir(), "report-check.toml");
 
@@ -1427,7 +1812,7 @@ fn apply_fans_out_over_every_host_in_config_order() {
         assert_eq!(h["modules"][0]["status"], "ok", "{h}");
     }
     let calls = std::fs::read_to_string(tmpdir().join("shim-fleet").join("calls")).unwrap();
-    assert_eq!(calls.len(), 2, "one probe per host");
+    assert_eq!(calls.len(), 4, "probe + re-probe per host");
 }
 
 fn fleet_cfg() -> PathBuf {
@@ -1487,7 +1872,7 @@ fn host_filter_selects_one_host() {
         "only the selected host runs"
     );
     let calls = std::fs::read_to_string(tmpdir().join("shim-hf-host").join("calls")).unwrap();
-    assert_eq!(calls.len(), 1, "one probe for the selected host");
+    assert_eq!(calls.len(), 2, "probe + re-probe for the selected host");
 }
 
 #[test]
@@ -1508,7 +1893,7 @@ fn host_filter_excludes_a_host() {
     );
     assert_eq!(host_addresses(&out), ["beta"], "excluded host is skipped");
     let calls = std::fs::read_to_string(tmpdir().join("shim-hf-excl").join("calls")).unwrap();
-    assert_eq!(calls.len(), 1, "one probe for the non-excluded host");
+    assert_eq!(calls.len(), 2, "probe + re-probe for the non-excluded host");
 }
 
 #[test]
@@ -2871,9 +3256,13 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
     assert_eq!(code, Some(0));
     assert_eq!(log, "list\nrecord\napply\n");
 
-    // Aligned: recorded in one step after the probes, nothing converged.
+    // Aligned: recorded in one step after the probes (plus the flush
+    // re-probe, #90.12), nothing converged.
     let (code, v, log) = run("rec-aligned", "echo 'OK: x'", REC_OK, &[]);
-    assert_eq!((code, log.as_str()), (Some(0), "list\nprobe\nrecord\n"));
+    assert_eq!(
+        (code, log.as_str()),
+        (Some(0), "list\nprobe\nprobe\nrecord\n")
+    );
     assert_eq!(v[0]["modules"].as_array().unwrap().len(), 1, "{v}");
 
     // The record cannot be written: the module is not converged.
@@ -2946,7 +3335,10 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
 
     // Aligned modules whose record fails: a failed `record` step, exit 1.
     let (code, v, log) = run("rec-aligned-fail", "echo 'OK: x'", "exit 1", &[]);
-    assert_eq!((code, log.as_str()), (Some(1), "list\nprobe\nrecord\n"));
+    assert_eq!(
+        (code, log.as_str()),
+        (Some(1), "list\nprobe\nprobe\nrecord\n")
+    );
     assert_eq!(v[0]["modules"][0]["status"], "ok");
     assert_eq!(v[0]["modules"][1]["module"], "record");
     assert_eq!(v[0]["modules"][1]["status"], "failed");
@@ -2982,12 +3374,15 @@ fn apply_records_aligned_modules_with_the_next_change_and_stops_after_a_failed_r
     let (code, log) = run("rec-two", REC_OK);
     assert_eq!(code, Some(0));
     assert_eq!(
-        log, "list\nprobe\nprobe\nrecord\napply\n",
-        "one record step for both"
+        log, "list\nprobe\nprobe\nprobe\nrecord\napply\n",
+        "one record step for both (third probe is the flush re-probe)"
     );
     let (code, log) = run("rec-two-fail", "exit 1");
     assert_eq!(code, Some(1));
-    assert_eq!(log, "list\nprobe\nprobe\nrecord\n", "no retry, no converge");
+    assert_eq!(
+        log, "list\nprobe\nprobe\nprobe\nrecord\n",
+        "no retry, no converge"
+    );
 }
 
 #[test]
@@ -3142,6 +3537,7 @@ fn run_left(test: &str, cfg: &Path, ids: &[&str], args: &[&str]) -> (Option<i32>
     let out = Command::new(bin())
         .env("PATH", &path)
         .env("FAKE_REGISTRY", "body")
+        .env("FAKE_DIFF_ABSENT", "1")
         .args(args)
         .arg("-c")
         .arg(cfg)
@@ -4185,7 +4581,8 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
         !text.contains("[y/N]") && text.contains("  sshd           ok"),
         "{text}"
     );
-    assert_eq!(log, "list\nprobe\nprobe\nrecord\n");
+    // Plan probe + apply probe + flush re-probe (#90.12).
+    assert_eq!(log, "list\nprobe\nprobe\nprobe\nrecord\n");
 
     // --yes: no plan, no question, no second probe pass.
     let (code, text, log) = run("plan-tty-yes", drifted, "--yes", "n").unwrap();
@@ -4561,7 +4958,9 @@ fn items_run(
     env: &[(&str, &str)],
 ) -> (Option<i32>, String, String, String) {
     let mut c = Command::new(bin());
-    c.env("PATH", items_shim(test)).env("FAKE_REGISTRY", "body");
+    c.env("PATH", items_shim(test))
+        .env("FAKE_REGISTRY", "body")
+        .env("FAKE_DIFF_ABSENT", "1");
     for (k, v) in env {
         c.env(k, v);
     }
@@ -4656,8 +5055,8 @@ fn v_str() -> &'static str {
 
 #[test]
 fn only_steps_that_change_the_host_take_its_run_lock() {
-    // #89: apply and every rollback (stored or rendered) wait for another
-    // run's lock; reads and registry bookkeeping do not.
+    // #89/#90.9: apply, every rollback (stored or rendered), and every
+    // registry delete wait for another run's lock; reads do not.
     let check = |t: &str, want: &[&str]| {
         let l = std::fs::read_to_string(tmpdir().join(format!("shim-{t}")).join("locks"))
             .unwrap_or_default();
@@ -4673,7 +5072,9 @@ fn only_steps_that_change_the_host_take_its_run_lock() {
         for x in l.lines() {
             let (k, s) = x.split_once(' ').unwrap();
             let want = match k {
-                "record" | "apply" | "run" | "rollback" => "bounded",
+                "record" | "apply" | "run" | "rollback" | "forget" | "forget-items" | "delete" => {
+                    "bounded"
+                }
                 _ => "open",
             };
             assert_eq!(s, want, "{t}: {l}");

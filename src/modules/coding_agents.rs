@@ -75,11 +75,7 @@ pub fn validate_pins(o: &OrcaServer) -> Result<()> {
         ("sha256_arm64", &o.sha256_arm64),
     ] {
         match v {
-            Some(v) if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                return Err(AnvilError::Validation(format!(
-                    "coding_agents.orca_server.{f} = {v:?} must be 64 hex characters"
-                )))
-            }
+            Some(v) => super::validate_sha64(&format!("coding_agents.orca_server.{f}"), v)?,
             None if o.version != ORCA_VERSION => {
                 return Err(AnvilError::Validation(format!(
                     "coding_agents.orca_server.version = {:?} needs {f} (the release \
@@ -99,8 +95,11 @@ struct Installer {
     name: &'static str,
     token: &'static str,
     bin: &'static str,
-    /// `$@` = the installer's arguments.
-    pipe: &'static str,
+    /// `$@` = the installer's arguments. The snippet downloads the
+    /// installer over HTTPS-only curl to a temp file, verifies its pinned
+    /// SHA-256, then runs the file (#90.7) — never `curl | bash`. A pin
+    /// must be bumped when upstream rotates its installer script.
+    install: &'static str,
     owned: &'static [&'static str],
 }
 
@@ -108,7 +107,12 @@ const CLAUDE: Installer = Installer {
     name: "Claude Code",
     token: "claude",
     bin: ".local/bin/claude",
-    pipe: "curl -fsSL https://claude.ai/install.sh | bash -s \"$@\"",
+    install: "__inst=$(mktemp)\n\
+              trap 'rm -f \"$__inst\"' EXIT\n\
+              curl --proto '=https' --proto-redir '=https' -fsSL https://claude.ai/install.sh -o \"$__inst\"\n\
+              printf '%s  %s\\n' '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44' \"$__inst\" | sha256sum -c - >/dev/null\n\
+              bash \"$__inst\" \"$@\"\n\
+              rm -f \"$__inst\"",
     owned: &[".local/bin/claude", ".local/share/claude"],
 };
 
@@ -118,9 +122,14 @@ const OPENCODE: Installer = Installer {
     // The installer's bin dir is not on a login shell's PATH; ~/.local/bin is
     // (Debian/Ubuntu ~/.profile), so link it there, next to claude.
     bin: ".local/bin/opencode",
-    pipe: "curl -fsSL https://opencode.ai/v2/install | bash -s -- \"$@\" \
-           && mkdir -p \"$HOME/.local/bin\" \
-           && ln -sfn ../../.opencode/bin/opencode \"$HOME/.local/bin/opencode\"",
+    install: "__inst=$(mktemp)\n\
+              trap 'rm -f \"$__inst\"' EXIT\n\
+              curl --proto '=https' --proto-redir '=https' -fsSL https://opencode.ai/v2/install -o \"$__inst\"\n\
+              printf '%s  %s\\n' '64b7f16c3c7113a5d088435c355027b0e83ff42d1362780a491a48a4ecd7e255' \"$__inst\" | sha256sum -c - >/dev/null\n\
+              bash \"$__inst\" \"$@\"\n\
+              mkdir -p \"$HOME/.local/bin\"\n\
+              ln -sfn ../../.opencode/bin/opencode \"$HOME/.local/bin/opencode\"\n\
+              rm -f \"$__inst\"",
     owned: &[".opencode/bin", ".local/bin/opencode"],
 };
 
@@ -349,10 +358,10 @@ impl CodingAgentsModule {
         let install = self.as_agent(&format!(
             "bash -c {} bash {}",
             shell_escape(&format!(
-                "set -o pipefail; cd \"$HOME\"\n\
+                "set -eo pipefail; cd \"$HOME\"\n\
                  mkdir -p \"$HOME/.cache/tmp\" && export TMPDIR=\"$HOME/.cache/tmp\"\n\
                  {}",
-                i.pipe
+                i.install
             )),
             argv.join(" ")
         ));
@@ -1809,14 +1818,14 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         for (name, pipe, args, bin, token) in [
             (
                 "Claude Code",
-                "curl -fsSL https://claude.ai/install.sh | bash -s",
+                "https://claude.ai/install.sh",
                 " bash 'latest' 2>&1",
                 ".local/bin/claude",
                 "'claude:agent'",
             ),
             (
                 "OpenCode",
-                "curl -fsSL https://opencode.ai/v2/install | bash -s --",
+                "https://opencode.ai/v2/install",
                 " bash '--version' '2.2.5' 2>&1",
                 ".local/bin/opencode",
                 "'opencode:agent'",
@@ -1826,6 +1835,19 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             assert!(c.detect.contains("runuser -u 'agent' --"), "{name}");
             assert!(c.detect.contains(&format!("\"$__home/{bin}\" --version")));
             let install = c.converge.find(pipe).expect(name);
+            // #90.7: downloaded to a file and sha256-verified before it runs,
+            // never piped unverified into bash.
+            assert!(
+                c.converge.contains("--proto-redir"),
+                "{name}\n{}",
+                c.converge
+            );
+            assert!(
+                c.converge.contains("sha256sum -c"),
+                "{name}\n{}",
+                c.converge
+            );
+            assert!(!c.converge.contains("| bash"), "{name}\n{}", c.converge);
             assert!(c.converge.contains(args), "{name}\n{}", c.converge);
             let fail = c
                 .converge
@@ -2015,7 +2037,9 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         assert!(d
             .render_probe()
             .contains("find /opt/Orca -type f -perm /6000 -print -quit"));
-        assert!(pos("ufw allow in on tailscale0") < pos("sha256sum -c"));
+        // The Orca .deb check is the last sha256sum in the script (the
+        // agent installers verify theirs earlier).
+        assert!(pos("ufw allow in on tailscale0") < apply.rfind("sha256sum -c").unwrap());
         assert!(apply.contains("releases/download/v${__ov}/orca-ide_${__ov}_${__ra}.deb"));
         assert!(apply.contains(&format!("__ov='{ORCA_VERSION}'")));
         assert!(apply.contains(ORCA_SHA256.0) && apply.contains(ORCA_SHA256.1));
@@ -2023,9 +2047,9 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         assert!(pos("refusing to start the Orca server") < rule);
         assert!(pos("ufw status verbose 2>/dev/null | grep -F 'allow (incoming)'") < rule);
         assert!(pos("ufw default incoming is allow") < rule);
-        assert!(rule < pos(&format!("__path='{ORCA_UNIT_PATH}'")));
+        assert!(rule < pos(&format!("# file: {ORCA_UNIT_PATH}")));
         assert!(rule < pos("systemctl --user -M 'agent@' restart orca-server.service"));
-        assert!(pos("no tailnet IPv4") < pos(&format!("__path='{ORCA_UNIT_PATH}'")));
+        assert!(pos("no tailnet IPv4") < pos(&format!("# file: {ORCA_UNIT_PATH}")));
         assert!(!apply.contains("ufw allow 7000") && !apply.contains("ufw allow '7000'"));
         // anvil never starts a pairing itself: the link stays out of its output.
         for script in [&apply, &d.render_probe(), &d.render_rollback()] {

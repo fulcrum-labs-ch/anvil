@@ -46,6 +46,7 @@ pub struct Loaded {
 /// [`Config`] is **not** yet validated (call [`Config::validate`]).
 pub fn load_with(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<Loaded> {
     let path = path.as_ref();
+    check_main_config_trust(path)?;
     let mut visiting: Vec<PathBuf> = Vec::new();
     let mut done: BTreeSet<PathBuf> = BTreeSet::new();
     let mut merged = resolve_file(path, &mut visiting, &mut done)?;
@@ -351,6 +352,40 @@ fn resolve_file(
         done.insert(c);
     }
     Ok(merged)
+}
+
+/// Trust gate for the main config file itself (#90.14): includes and
+/// profiles already require owner-match and no group/world-writable
+/// bits, but the top-level file was read unchecked — another local user
+/// able to write it could plant `[users]` keys. The file (following a
+/// symlink to the operator's own dotfile) must be owned by the invoking
+/// user and not group/world-writable. The parent directory is not
+/// checked, so configs in shared temp dirs keep working.
+fn check_main_config_trust(path: &Path) -> Result<()> {
+    let uid = crate::plugin::invoking_uid().ok_or_else(|| {
+        AnvilError::Validation(
+            "could not determine the invoking user's uid; refusing to trust the config file".into(),
+        )
+    })?;
+    let meta = std::fs::metadata(path).map_err(|e| {
+        AnvilError::Validation(format!("config file {}: cannot stat: {e}", path.display()))
+    })?;
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != uid {
+        return Err(AnvilError::Validation(format!(
+            "config file {} is owned by uid {} but the invoking user is uid {uid}",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(AnvilError::Validation(format!(
+            "config file {} is group- or world-writable (mode {:04o}); tighten its permissions",
+            path.display(),
+            meta.mode() & 0o7777
+        )));
+    }
+    Ok(())
 }
 
 /// Apply the same trust rules to an included file as to a custom profile
@@ -834,6 +869,24 @@ mod tests {
         let mut f = std::fs::File::create(&p).unwrap();
         f.write_all(body.as_bytes()).unwrap();
         p
+    }
+
+    #[test]
+    fn world_writable_main_config_is_refused_symlink_to_own_file_ok() {
+        // #90.14: the main file gets the include trust gate (owner +
+        // writable bits) without the parent check; a symlink to the
+        // operator's own file still loads.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp();
+        let p = write(&dir, "main.toml", "[host]\naddress = \"h\"\nuser = \"u\"\n");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let err = load(&p).unwrap_err().to_string();
+        assert!(err.contains("world-writable"), "{err}");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        load(&p).unwrap();
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        load(&link).unwrap();
     }
 
     #[test]

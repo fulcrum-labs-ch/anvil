@@ -44,11 +44,7 @@ pub fn validate_pins(c: &HeadscaleSection) -> Result<()> {
         ("sha256_arm64", &c.sha256_arm64),
     ] {
         match v {
-            Some(v) if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                return Err(AnvilError::Validation(format!(
-                    "headscale.{f} = {v:?} must be 64 hex characters"
-                )))
-            }
+            Some(v) => super::validate_sha64(&format!("headscale.{f}"), v)?,
             None if c.version != DEFAULT_VERSION => {
                 return Err(AnvilError::Validation(format!(
                     "headscale.version = {:?} needs headscale.{f} (from the release's \
@@ -534,10 +530,9 @@ impl HeadscaleModule {
     /// Per-arch `.deb` checksums: configured, else built in for the default
     /// version; `validate_pins` guarantees one of the two.
     fn checksums(&self) -> (String, String) {
-        let pick = |o: &Option<String>, d: &str| o.clone().unwrap_or_else(|| d.into());
         (
-            pick(&self.cfg.sha256_amd64, DEFAULT_SHA256_AMD64),
-            pick(&self.cfg.sha256_arm64, DEFAULT_SHA256_ARM64),
+            super::pinned_checksum(&self.cfg.sha256_amd64, DEFAULT_SHA256_AMD64, true),
+            super::pinned_checksum(&self.cfg.sha256_arm64, DEFAULT_SHA256_ARM64, true),
         )
     }
 

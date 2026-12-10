@@ -42,6 +42,20 @@ use super::Module;
 pub const UNIT_PATH: &str = "/etc/systemd/system/greptimedb.service";
 /// Compose project name, service name and container name.
 const NAME: &str = "greptimedb";
+/// The schema's default release, digest-pinned in the image reference;
+/// a custom `version` stays tag-only (#90.17).
+const DEFAULT_VERSION: &str = "v1.3.0";
+const DEFAULT_DIGEST: &str =
+    "@sha256:d8a199398da2b105e6cb3a168f249ecbbc078893abff5ea668bd59e05f1027df";
+
+/// `greptime/greptimedb:<version>`, digest-pinned at the default version.
+fn image_ref(version: &str) -> String {
+    if version == DEFAULT_VERSION {
+        format!("greptime/greptimedb:{version}{DEFAULT_DIGEST}")
+    } else {
+        format!("greptime/greptimedb:{version}")
+    }
+}
 /// The applied `retention`, so a changed value is drift.
 pub const RETENTION_PATH: &str = "/etc/anvil/greptimedb-retention";
 /// The shipped Perses dashboards, POSTed after every reload; a changed
@@ -125,7 +139,7 @@ impl GreptimedbModule {
             "# Managed by anvil — do not edit by hand\n\
              services:\n\
              \x20 greptimedb:\n\
-             \x20   image: \"greptime/greptimedb:{version}\"\n\
+             \x20   image: \"{image}\"\n\
              \x20   container_name: {NAME}\n\
              {cgroup}\
              \x20   restart: {restart}\n\
@@ -149,7 +163,7 @@ impl GreptimedbModule {
                 .as_ref()
                 .map(|m| format!("\x20   mem_limit: {m}\n"))
                 .unwrap_or_default(),
-            version = c.version,
+            image = image_ref(&c.version),
             http = c.http_port,
             grpc = c.grpc_port,
             mysql = c.mysql_port,
@@ -176,7 +190,7 @@ impl GreptimedbModule {
              {limit}\
              \n\
              [Container]\n\
-             Image=docker.io/greptime/greptimedb:{version}\n\
+             Image=docker.io/{image}\n\
              ContainerName={NAME}\n\
              PublishPort={bind}:{http}:4000\n\
              PublishPort={bind}:{grpc}:4001\n\
@@ -209,7 +223,7 @@ impl GreptimedbModule {
                 .as_ref()
                 .map(|m| format!("MemoryMax={m}\n"))
                 .unwrap_or_default(),
-            version = c.version,
+            image = image_ref(&c.version),
             http = c.http_port,
             grpc = c.grpc_port,
             mysql = c.mysql_port,

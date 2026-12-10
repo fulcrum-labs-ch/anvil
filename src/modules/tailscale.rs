@@ -23,7 +23,12 @@ use crate::config::schema::TailscaleSection;
 use crate::engine::{Declaration, ManagedCommand, MARK_FAILED};
 use crate::escape::shell_escape;
 
-use super::{apt_install, Module};
+use super::{apt_install, apt_key_fingerprint_check, Module};
+
+/// Primary fingerprint of Tailscale's apt signing key (published with the
+/// `.noarmor.gpg` key at pkgs.tailscale.com). The downloaded key is
+/// verified against this pin before the source is trusted (#90.8).
+const SIGNING_KEY_FPR: &str = "2596A99EAAB33821893C0A79458CA832957F5868";
 
 /// The address ranges Tailscale (and headscale's default `prefixes`) assigns
 /// tailnet nodes from: the CGNAT block and Tailscale's ULA prefix. fail2ban
@@ -73,9 +78,10 @@ impl TailscaleModule {
     }
 
     /// Install Tailscale from its official apt repo, pinned to the vendor key
-    /// via `signed-by=` — no vendor script piped to a shell. curl is
-    /// bootstrapped first (a minimal image lacks it); the `.noarmor.gpg` key is
-    /// already binary, so no gnupg is needed. Key and source are chmod'ed 0644:
+    /// via `signed-by=` — no vendor script piped to a shell. curl/gnupg are
+    /// bootstrapped first (a minimal image lacks them); the `.noarmor.gpg`
+    /// key is already binary and its fingerprint is verified against
+    /// [`SIGNING_KEY_FPR`] after download. Key and source are chmod'ed 0644:
     /// under a hardened `umask 027` they land 0640, and apt (Debian 13's `sqv`
     /// runs as `_apt`) then cannot read the key.
     fn install_command(&self) -> ManagedCommand {
@@ -83,14 +89,20 @@ impl TailscaleModule {
             "install tailscale (keyring-pinned apt repo)",
             "command -v tailscale >/dev/null 2>&1",
             format!(
-                "command -v curl >/dev/null 2>&1 || {{ {bootstrap}; }}\n\
+                "command -v curl >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 || {{ {bootstrap}; }}\n\
                  . /etc/os-release\n\
                  install -d -m 0755 /usr/share/keyrings\n\
                  curl -fsSL \"https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME.noarmor.gpg\" -o /usr/share/keyrings/tailscale-archive-keyring.gpg\n\
+                 {key_check}\
                  printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/%s %s main\\n' \"$ID\" \"$VERSION_CODENAME\" > /etc/apt/sources.list.d/tailscale.list\n\
                  chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg /etc/apt/sources.list.d/tailscale.list\n\
                  {install}",
-                bootstrap = apt_install(&["curl", "ca-certificates"]),
+                bootstrap = apt_install(&["curl", "gnupg", "ca-certificates"]),
+                key_check = apt_key_fingerprint_check(
+                    "/usr/share/keyrings/tailscale-archive-keyring.gpg",
+                    SIGNING_KEY_FPR,
+                    "tailscale",
+                ),
                 install = apt_install(&["tailscale"]),
             ),
         )
@@ -354,14 +366,23 @@ mod tests {
         assert!(!c.contains("| sh") && !c.contains("| bash"));
         assert!(!c.contains("install.sh"));
         let bootstrap = c
-            .find("command -v curl >/dev/null 2>&1 || {")
-            .expect("curl bootstrap");
+            .find("command -v curl >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 || {")
+            .expect("curl+gpg bootstrap");
         let key = c.find("tailscale-archive-keyring.gpg").expect("keyring");
         let source = c
             .find("deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg]")
             .expect("signed-by source");
         let install = c.find("install -y -- 'tailscale'").expect("install");
         assert!(bootstrap < key && key < source && source < install);
+        // #90.8: downloaded key must match the pinned fingerprint before
+        // the source line or the install run.
+        let fpr = c
+            .find("2596A99EAAB33821893C0A79458CA832957F5868")
+            .expect("pinned tailscale key fingerprint");
+        assert!(
+            c[..fpr].contains("--show-keys") && key < fpr && fpr < source,
+            "fingerprint check between key fetch and source:\n{c}"
+        );
     }
 
     #[test]
@@ -499,7 +520,7 @@ mod tests {
         let rm = apply
             .find("rm -f \"$__rundir/tailscale-authkey\"")
             .expect("rm");
-        let trap = apply.find("trap 'rm -rf \"$__rundir\";").expect("trap");
+        let trap = apply.find("trap '").expect("trap");
         assert!(trap < write && write < up_at && up_at < rm);
         // The wide gate config sets no auth_key, so parse this script here, and
         // run the write line for real: the file lands 0600 with the key.

@@ -624,15 +624,6 @@ impl Verdict {
     }
 }
 
-/// Per-item change classification (R16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Created,
-    Modified,
-    Removed,
-    NoOp,
-}
-
 /// Aggregate status vocabulary for a module apply (R98).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyStatus {
@@ -661,6 +652,11 @@ pub const MARK_CHANGED: &str = "CHANGED:";
 pub const MARK_DRIFTED: &str = "DRIFTED:";
 pub const MARK_OK: &str = "OK:";
 pub const MARK_FAILED: &str = "FAILED:";
+/// Progress marker (not a status): printed by a reload guard once the
+/// listening socket has moved to the restored/new config, before later
+/// reload steps that may still fail. Rollback fencing reads it to tell
+/// "listener moved, service reload failed" from "never moved".
+pub const MARK_LISTENER_MOVED: &str = "LISTENER-MOVED:";
 
 /// Interpret probe output. Any `DRIFTED:` line means drift; its text is a
 /// reason.
@@ -796,7 +792,7 @@ fn apply_content_parts(f: &ManagedFile) -> (String, String, String) {
             (
                 String::new(),
                 format!("cmp -s \"$__path\" <(printf '%s' {b} | base64 -d)"),
-                format!("printf '%s' {b} | base64 -d > \"$__path\""),
+                format!("printf '%s' {b} | base64 -d > \"$__tmp\""),
             )
         }
         FileContent::Computed { generator } => (
@@ -804,7 +800,7 @@ fn apply_content_parts(f: &ManagedFile) -> (String, String, String) {
             "[ \"$(cat \"$__path\")\" = \"$__desired\" ]".to_string(),
             // `$(...)` dropped the generator's final newline; a config file
             // without one gets glued to the next file (augenrules).
-            "printf '%s\\n' \"$__desired\" > \"$__path\"".to_string(),
+            "printf '%s\\n' \"$__desired\" > \"$__tmp\"".to_string(),
         ),
     }
 }
@@ -843,28 +839,40 @@ impl Declaration {
         let mut s = header(&self.module_id);
         s.push_str(&format!(
             "__ts=$(date +%Y%m%dT%H%M%S 2>/dev/null || echo now)\n\
-             __manifest={manifest_dir}/{module}.$__ts\n\
+             __manifest={manifest_dir}/{module}.$__ts.$$\n\
              mkdir -p {manifest_dir} 2>/dev/null || true\n\
              : > \"$__manifest\" 2>/dev/null || __manifest=/dev/null\n\
              __reverts=()\n\
              __creates=()\n\
              __rundir=$(mktemp -d /var/lib/anvil/revert.XXXXXX 2>/dev/null || mktemp -d)\n\
-             trap 'rm -rf \"$__rundir\"; [ \"$__manifest\" = /dev/null ] || [ -s \"$__manifest\" ] || rm -f \"$__manifest\"' EXIT\n\
+             trap '[ -n \"${{__tmp:-}}\" ] && rm -f \"$__tmp\" 2>/dev/null || true; rm -rf \"$__rundir\"; [ \"$__manifest\" = /dev/null ] || [ -s \"$__manifest\" ] || rm -f \"$__manifest\"' EXIT\n\
              {created_fns}",
             manifest_dir = shell_escape(MANIFEST_DIR),
             module = self.module_id,
             created_fns = created_list_fns(),
         ));
+        // The EXIT trap's `$__tmp` cleanup is `|| true`: module commands
+        // may reuse `$__tmp` (runner downloads use it for a directory), and
+        // a failed `rm -f` there must not skip the rundir cleanup.
+        // Refuse symlinked / non-regular static paths before any command
+        // mutates the host (#90.2): a refusal after installs or useradd
+        // would leave the host changed by a failed apply.
+        for f in self.files.iter().filter(|f| f.path_resolver.is_none()) {
+            s.push_str(&path_line(f));
+            s.push_str(&refuse_symlink());
+            s.push_str(&refuse_non_regular());
+        }
         // Prerequisite commands (package installs, user creation, …) run before
         // any managed file is written, so file ownership/validation succeeds.
         for c in &self.commands {
             s.push_str(&render_command_apply(c));
         }
-        // Refuse a symlinked path before any file is written. After the
-        // commands, so a resolver can find e.g. a just-created user's home.
-        for f in &self.files {
+        // Resolver paths refuse here instead: the resolver may need e.g. a
+        // just-created user's home to exist first.
+        for f in self.files.iter().filter(|f| f.path_resolver.is_some()) {
             s.push_str(&path_line(f));
             s.push_str(&refuse_symlink());
+            s.push_str(&refuse_non_regular());
         }
         for f in &self.files {
             s.push_str(&render_file_apply(f));
@@ -994,7 +1002,7 @@ fn render_file_apply(f: &ManagedFile) -> String {
          \x20 # files meant for service users stay reachable; the file's own mode guards it.\n\
          \x20 (umask 022 && mkdir -p \"$(dirname \"$__path\")\")\n\
          \x20 if [ -f \"$__path\" ]; then\n\
-         \x20\x20 cp -a \"$__path\" \"$__rundir/${{__path//\\//%}}\"\n\
+         \x20\x20 cp -a \"$__path\" \"$__rundir/$(__anvil_key \"$__path\")\"\n\
          \x20\x20 # Keep the pristine original — back up on the first change\n\
          \x20\x20 # only, and never for a file anvil itself created.\n\
          \x20\x20 if [ ! -e \"$__path{bak}\" ] && ! __anvil_created \"$__path\"; then\n\
@@ -1004,15 +1012,19 @@ fn render_file_apply(f: &ManagedFile) -> String {
          \x20\x20 __verb=Modified\n\
          \x20 else\n\
          \x20\x20 __creates+=(\"$__path\")\n\
-         \x20\x20 __anvil_remember \"$__path\"\n\
          \x20\x20 __verb=Created\n\
          \x20 fi\n\
+         \x20 __tmp=$(mktemp \"$(dirname \"$__path\")/.anvil.XXXXXX\")\n\
          \x20 {write}\n\
+         \x20 chown {owner} \"$__tmp\"\n\
+         \x20 chmod {mode} \"$__tmp\"\n\
+         \x20 mv -f -T \"$__tmp\" \"$__path\"\n\
+         \x20 if [ \"$__verb\" = Created ]; then __anvil_remember \"$__path\"; fi\n\
          fi\n\
          if [ \"$(stat -c '%a' \"$__path\")\" != {mode_norm} ] || ! {owner_check}; then\n\
          \x20 if [ -z \"$__verb\" ]; then\n\
          \x20\x20 # Mode/owner-only fix; the copy keeps both so the guard can revert\n\
-         \x20\x20 cp -a \"$__path\" \"$__rundir/${{__path//\\//%}}\"\n\
+         \x20\x20 cp -a \"$__path\" \"$__rundir/$(__anvil_key \"$__path\")\"\n\
          \x20\x20 # A pre-existing file needs its pristine mode/owner kept too,\n\
          \x20\x20 # or rollback has no backup and would treat it as anvil-created.\n\
          \x20\x20 if [ ! -e \"$__path{bak}\" ] && ! __anvil_created \"$__path\"; then\n\
@@ -1049,6 +1061,19 @@ fn render_file_apply(f: &ManagedFile) -> String {
 /// follows the link but `cp -a` backs up the link itself, so the target's
 /// bytes could never be restored; resolving the link instead would key
 /// backup, drift and rollback on a path the declaration does not name.
+/// An existing non-regular path (directory, FIFO, device) is refused: the
+/// write would fail mid-module after the created-list claimed the path, and
+/// rollback's `rm -f` on a directory would abort every later restore (#90.4).
+fn refuse_non_regular() -> String {
+    format!(
+        "if [ -e \"$__path\" ] && [ ! -f \"$__path\" ] && [ ! -L \"$__path\" ]; then\n\
+         \x20 printf '{failed} %s is not a regular file; refusing to manage it\\n' \"$__path\"\n\
+         \x20 exit 1\n\
+         fi\n",
+        failed = MARK_FAILED,
+    )
+}
+
 fn refuse_symlink() -> String {
     format!(
         "if [ -L \"$__path\" ]; then\n\
@@ -1100,7 +1125,10 @@ fn render_file_rollback(f: &ManagedFile) -> String {
 /// `Created`): an old `Created` line must not delete a file a later run backed
 /// up and a rollback restored, also when that rollback is retried (#39).
 /// `__anvil_restored <path>` writes the `Restored` line a rollback records
-/// before it drops the backup it restored from.
+/// before it drops the backup it restored from. `__anvil_key <path>` is the
+/// rundir copy name for a path: a fixed-size digest of the path, so very
+/// long paths still fit a filename component and `/etc/a/b` never collides
+/// with `/etc/a%b` (#90.10).
 fn created_list_fns() -> String {
     format!(
         "__created_list=${{ANVIL_STATE_DIR:-{state}}}/created\n\
@@ -1108,7 +1136,8 @@ fn created_list_fns() -> String {
          __anvil_remember() {{ __anvil_created \"$1\" || {{ mkdir -p \"$(dirname \"$__created_list\")\" && printf '%s\\n' \"$1\" >> \"$__created_list\"; }} || true; }}\n\
          __anvil_last_change() {{ __p=\"$1\" awk -F '\\t' '($1 == \"Created\" || $1 == \"Modified\" || $1 == \"Restored\") && $2 == ENVIRON[\"__p\"] {{ print $3 \"\\t\" $1 }}' \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}\"/runs/* 2>/dev/null | sort | tail -n 1 | cut -f 2 || true; }}\n\
          __anvil_restored() {{ {{ mkdir -p \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs\" && printf 'Restored\\t%s\\t%s\\n' \"$1\" \"$(date +%Y%m%dT%H%M%S)\" >> \"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/runs/restored\"; }} 2>/dev/null; }}\n\
-         __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n",
+         __anvil_forget() {{ [ -f \"$__created_list\" ] || return 0; grep -vxF -- \"$1\" \"$__created_list\" > \"$__created_list.tmp\" 2>/dev/null || true; [ -f \"$__created_list.tmp\" ] && mv -f \"$__created_list.tmp\" \"$__created_list\" 2>/dev/null || true; }}\n\
+         __anvil_key() {{ __k=$(sha256sum <<<\"$1\"); __k=${{__k%% *}}; printf '%s' \"${{__k:0:32}}\"; }}\n",
         state = shell_escape(CREATED_LIST.trim_end_matches("/created")),
     )
 }
@@ -1211,8 +1240,8 @@ fn render_reload_guard(
          \x20 done\n\
          \x20 for __r in \"${{__reverts[@]:-}}\"; do\n\
          \x20\x20 [ -n \"$__r\" ] || continue\n\
-         \x20\x20 if [ -f \"$__rundir/${{__r//\\//%}}\" ]; then cp -a \"$__rundir/${{__r//\\//%}}\" \"$__r\";\n\
-         \x20\x20 elif [ -f \"$__r{bak}\" ]; then mv -f \"$__r{bak}\" \"$__r\"; else rm -f \"$__r\"; fi\n\
+         \x20\x20 if [ -f \"$__rundir/$(__anvil_key \"$__r\")\" ]; then cp -a \"$__rundir/$(__anvil_key \"$__r\")\" \"$__r\";\n\
+         \x20\x20 elif [ -f \"$__r{bak}\" ]; then mv -f -T \"$__r{bak}\" \"$__r\"; else rm -f \"$__r\"; fi\n\
          \x20 done\n\
          {after}\
          \x20 exit 1\n\
@@ -1567,16 +1596,18 @@ mod tests {
             s.contains("stat -c '%a'") && s.contains("stat -c '%U:%G'"),
             "apply must detect mode/owner drift:\n{s}"
         );
-        // chmod/chown land after the mode/owner drift check (i.e. outside the
-        // content `if`/`fi`), so they run regardless of whether content matched.
+        // The final chmod/chown on `$__path` land after the mode/owner drift
+        // check (i.e. outside the content `if`/`fi`), so they run regardless
+        // of whether content matched. (An earlier chmod/chown on the temp
+        // file, inside the write branch, does not count.)
         let mode_check = s.find("stat -c '%a'").expect("mode check");
         assert!(
-            s.find("chmod").unwrap() > mode_check,
-            "chmod after drift check:\n{s}"
+            s.rfind("chmod").unwrap() > mode_check,
+            "final chmod after drift check:\n{s}"
         );
         assert!(
-            s.find("chown").unwrap() > mode_check,
-            "chown after drift check:\n{s}"
+            s.rfind("chown").unwrap() > mode_check,
+            "final chown after drift check:\n{s}"
         );
     }
 
@@ -1591,8 +1622,8 @@ mod tests {
             "byte-exact compare via cmp + process sub:\n{s}"
         );
         assert!(
-            s.contains("| base64 -d > \"$__path\""),
-            "byte-exact write via inline decode:\n{s}"
+            s.contains("| base64 -d > \"$__tmp\""),
+            "byte-exact write via inline decode to temp:\n{s}"
         );
         assert!(
             !s.contains("__desired="),
@@ -1601,11 +1632,149 @@ mod tests {
     }
 
     #[test]
+    fn apply_writes_via_temp_file_then_renames_with_final_mode() {
+        // A session that dies mid-write must not leave a truncated live
+        // file, and a secret file must never sit at the umask mode between
+        // write and chmod (#90.1): write to a 0600 temp in the same dir,
+        // set owner/mode on the temp, then rename over the target.
+        let s = sample().render_apply();
+        let tmp = s
+            .find("mktemp \"$(dirname \"$__path\")/.anvil.XXXXXX\"")
+            .expect("temp file in target dir");
+        let write = s.find("> \"$__tmp\"").expect("write goes to temp");
+        let chmod = s.find("chmod").expect("chmod present");
+        let chown = s.find("chown").expect("chown present");
+        let mv = s
+            .find("mv -f -T \"$__tmp\" \"$__path\"")
+            .expect("rename over");
+        // `-T` treats the target as a file, never a directory: plain mv
+        // would move the staged file *into* a directory that appeared
+        // after the preflight refusal checks (TOCTOU), then chown/chmod
+        // and record the directory as created.
+        assert!(
+            tmp < write && write < chmod && chmod < mv,
+            "temp order:\n{s}"
+        );
+        assert!(chown < mv, "chown on temp before rename:\n{s}");
+        assert!(
+            !s.contains("| base64 -d > \"$__path\"")
+                && !s.contains("printf '%s\\n' \"$__desired\" > \"$__path\""),
+            "no direct truncation of the live path:\n{s}"
+        );
+        // The trap's temp cleanup is non-fatal (`|| true`) and precedes the
+        // rundir cleanup, so a module reusing `$__tmp` for a directory
+        // cannot stop the rundir removal under `set -e`.
+        let trap = s.find("trap '").expect("exit trap");
+        let tmp_rm = s[trap..]
+            .find("rm -f \"$__tmp\" 2>/dev/null || true")
+            .expect("non-fatal tmp cleanup");
+        let rundir_rm = s[trap..]
+            .find("rm -rf \"$__rundir\"")
+            .expect("rundir cleanup");
+        assert!(
+            tmp_rm < rundir_rm,
+            "tmp cleanup before rundir cleanup:\n{s}"
+        );
+    }
+
+    #[test]
+    fn static_symlink_and_non_regular_refusals_precede_commands() {
+        // #90.2/#90.4: a symlinked or non-regular static path must fail the
+        // apply before any command (installs, useradd) has mutated the host.
+        // Resolver paths keep the post-command refusal (the resolver may
+        // need a just-created user), and creation is recorded only after
+        // the write lands, so a failed write cannot poison rollback.
+        let cmd = ManagedCommand::new("setup", "true", "echo converged");
+        let at = |s: &str, n: &str| s.find(n).unwrap_or_else(|| panic!("{n}:\n{s}"));
+
+        let s = Declaration::new("demo")
+            .command(cmd.clone())
+            .file(ManagedFile::new(
+                "/etc/demo.conf",
+                "x\n",
+                "0644",
+                "root:root",
+            ))
+            .render_apply();
+        let refuse = at(&s, "is a symlink; refusing");
+        let nonreg = at(&s, "is not a regular file");
+        let converge = at(&s, "echo converged");
+        assert!(refuse < converge, "symlink refusal before commands:\n{s}");
+        assert!(
+            nonreg < converge,
+            "non-regular refusal before commands:\n{s}"
+        );
+
+        let resolved = Declaration::new("demo")
+            .command(cmd)
+            .file(
+                ManagedFile::new(
+                    "/home/acct/.ssh/authorized_keys",
+                    "x\n",
+                    "0600",
+                    "root:root",
+                )
+                .with_path_resolver("printf '%s' /home/acct/.ssh/authorized_keys"),
+            )
+            .render_apply();
+        assert!(
+            at(&resolved, "echo converged") < at(&resolved, "is a symlink; refusing"),
+            "resolver refusal stays post-command:\n{resolved}"
+        );
+
+        let mv = at(&s, "mv -f -T \"$__tmp\" \"$__path\"");
+        let remember = at(&s, "__anvil_remember \"$__path\"");
+        assert!(mv < remember, "created recorded after the write:\n{s}");
+    }
+
+    #[test]
+    fn rundir_keys_are_injective_for_percent_and_slash() {
+        // #90.10: /etc/a/b and /etc/a%b must not share a rundir copy name.
+        let s = sample()
+            .guarded_reload(ReloadGuard {
+                describe: "demo".into(),
+                validate: "true".into(),
+                reload: "true".into(),
+            })
+            .render_apply();
+        assert!(s.contains("__anvil_key()"), "key helper present:\n{s}");
+        assert!(
+            s.contains("$(__anvil_key \"$__path\")") && s.contains("$(__anvil_key \"$__r\")"),
+            "copies and revert both key through the helper:\n{s}"
+        );
+        assert!(
+            !s.contains("${__path//\\//%}") && !s.contains("${__r//\\//%}"),
+            "old colliding transform gone:\n{s}"
+        );
+        // Fixed-size: a 248-byte path's key must fit a filename component.
+        assert!(
+            s.contains("sha256sum <<<\"$1\"") && s.contains("${__k:0:32}"),
+            "digest key, not expanding encoding:\n{s}"
+        );
+    }
+
+    #[test]
+    fn manifest_names_are_unique_and_never_pruned() {
+        // #90.11: second-resolution names truncated a same-second earlier
+        // manifest; the pid suffix keeps both.
+        let s = sample().render_apply();
+        assert!(s.contains(".$__ts.$$"), "pid-unique manifest name:\n{s}");
+        // Rollback decides from a path's newest manifest line, so apply
+        // deletes no manifest: without a newer Modified line an old
+        // Created one would let rollback remove an operator's file.
+        assert!(
+            !s.lines()
+                .any(|l| l.contains("anvil/runs") && l.contains("rm ")),
+            "apply removes nothing under the manifest dir:\n{s}"
+        );
+    }
+
+    #[test]
     fn apply_backs_up_before_overwrite() {
         let s = sample().render_apply();
         // Backup precedes the write in source order.
         let bak = s.find("cp -a").expect("backup present");
-        let write = s.find("base64 -d > \"$__path\"").expect("write present");
+        let write = s.find("base64 -d > \"$__tmp\"").expect("write present");
         assert!(bak < write, "must back up before writing");
         assert!(s.contains(BACKUP_SUFFIX));
         assert!(s.contains(MANIFEST_DIR));
@@ -1623,7 +1792,7 @@ mod tests {
         let d = guard(sample()).after_revert("echo put-back");
         let apply = d.render_apply();
         let at = |n: &str| apply.find(n).unwrap_or_else(|| panic!("{n}"));
-        assert!(at("mv -f \"$__r") < at("echo put-back\n"));
+        assert!(at("mv -f -T \"$__r") < at("echo put-back\n"));
         assert!(apply[at("echo put-back\n")..].starts_with("echo put-back\n  exit 1\n"));
         assert!(
             !d.render_rollback().contains("put-back") && !d.render_probe().contains("put-back")
@@ -1741,7 +1910,7 @@ mod tests {
         // The failure branch walks the reverts and moves each backup back.
         let failure = s.rfind(MARK_FAILED).expect("failure branch present");
         let restore = s
-            .find(&format!("mv -f \"$__r{BACKUP_SUFFIX}\" \"$__r\""))
+            .find(&format!("mv -f -T \"$__r{BACKUP_SUFFIX}\" \"$__r\""))
             .expect("backup restore present");
         let exit = s.rfind("exit 1").expect("exit present");
         assert!(
@@ -1837,7 +2006,7 @@ mod tests {
         }
         // Apply still shares the compare/backup/write/chmod/chown logic.
         assert!(apply.contains("cp -a \"$__path\" \"$__path"));
-        assert!(apply.contains("printf '%s\\n' \"$__desired\" > \"$__path\""));
+        assert!(apply.contains("printf '%s\\n' \"$__desired\" > \"$__tmp\""));
         assert!(apply.contains("chmod"));
         assert!(apply.contains("chown"));
     }

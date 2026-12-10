@@ -86,7 +86,8 @@ The test suite includes a `bash -n` gate that parses every generated script —
 quoting/heredoc mistakes fail there.
 
 Mutation testing: `cargo mutants` (config in `.cargo/mutants.toml`; excludes
-the deliberately-thin ssh/local/main layers). CI runs `cargo mutants --in-diff`
+only the deliberately-thin main layer; ssh/local are covered). CI runs
+`cargo mutants --in-diff`
 against the PR diff — new logic whose tests can't fail gets flagged there.
 
 Real host: `scripts/acceptance.sh <user@host>` hardens an existing
@@ -175,8 +176,8 @@ To add a module: create `src/modules/<id>.rs` with a struct wrapping its
   names are the public TOML contract (`deny_unknown_fields`); renaming breaks
   users' configs.
 - **Errors.** Return `AnvilError` (thiserror) via `?`; no `.unwrap()`/
-  `.expect()` outside tests. `anyhow` only at the CLI boundary, mapped to exit
-  codes.
+  `.expect()` outside tests. The CLI boundary boxes errors into
+  `Box<dyn Error>`, mapped to exit codes there.
 - **Marker vocabulary** (`CHANGED:` / `DRIFTED:` / `OK:` / `FAILED:`) is defined
   once in `engine.rs` and parsed by the control plane — don't reword it.
 - **Plugin trust checks are mandatory** (`plugin.rs`, R93): names match

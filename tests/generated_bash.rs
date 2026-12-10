@@ -68,6 +68,15 @@ fn wide_config_covers_every_implemented_module() {
 // (5.x); an older parser is *stricter*, so local runs can only fail early,
 // never falsely pass syntax the target would reject. CI runs on ubuntu with
 // a target-matching bash, which is the authoritative gate.
+/// Skip a tier that the local box cannot run — except in CI, where a
+/// silently skipped tier would fake a green run (#90.15).
+fn skip_or_fail(reason: &str) {
+    if std::env::var_os("CI").is_some() {
+        panic!("skipping is not allowed in CI: {reason}");
+    }
+    eprintln!("skipping: {reason}");
+}
+
 fn bash_available() -> bool {
     Command::new("bash")
         .arg("--version")
@@ -103,7 +112,7 @@ fn bash_parse_ok(script: &str) -> Result<(), String> {
 #[test]
 fn every_generated_script_parses_under_bash_n() {
     if !bash_available() {
-        eprintln!("skipping: bash not available");
+        skip_or_fail("bash not available");
         return;
     }
     let cfg = wide_config();
@@ -209,10 +218,17 @@ fn apply_temp_files_live_under_the_run_dir() {
             let own_trap = lines
                 .get(i + 1)
                 .is_some_and(|n| n.trim_start().starts_with("trap ") && n.ends_with(" EXIT"));
+            // The engine's own write temp lives beside its target (rename
+            // must stay on one filesystem) and is removed by the apply
+            // EXIT trap's `$__tmp` cleanup.
+            let engine_tmp = line.contains(".anvil.XXXXXX")
+                && apply.contains("trap '")
+                && apply.contains("rm -f \"$__tmp\"");
             assert!(
                 line.contains("-p \"$__rundir\"")
                     || line.starts_with("__rundir=$(mktemp -d ")
-                    || own_trap,
+                    || own_trap
+                    || engine_tmp,
                 "module {}: temp file outside $__rundir: {line}",
                 m.id()
             );
@@ -223,7 +239,7 @@ fn apply_temp_files_live_under_the_run_dir() {
 #[test]
 fn rollback_diff_and_score_scripts_parse_under_bash_n() {
     if !bash_available() {
-        eprintln!("skipping: bash not available");
+        skip_or_fail("bash not available");
         return;
     }
     let cfg = wide_config();
@@ -348,7 +364,7 @@ fn computed_file_scripts_parse_and_share_the_generator() {
     );
 
     if !bash_available() {
-        eprintln!("skipping bash -n gate: bash not available");
+        skip_or_fail("bash -n gate: bash not available");
         return;
     }
     for (kind, script) in [
@@ -399,7 +415,7 @@ fn podman_runtime_scripts_parse_and_embed_content() {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
     if !bash_available() {
-        eprintln!("skipping: bash not available");
+        skip_or_fail("bash not available");
         return;
     }
     let mut cfg = podman_host(wide_config());
@@ -541,7 +557,7 @@ fn ephemeral_github_runner_scripts_parse() {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
     if !bash_available() {
-        eprintln!("skipping: bash not available");
+        skip_or_fail("bash not available");
         return;
     }
     for (podman, want) in [(false, 5), (true, 6)] {
@@ -620,7 +636,7 @@ fn ephemeral_forgejo_runner_on(
 #[test]
 fn ephemeral_forgejo_runner_scripts_parse() {
     if !bash_available() {
-        eprintln!("skipping: bash not available");
+        skip_or_fail("bash not available");
         return;
     }
     // Both runtimes; only a sysbox forgejo runner alone owns daemon.json.
@@ -857,7 +873,7 @@ fn stored_rollbacks_never_carry_a_config_secret() {
 #[test]
 fn registry_and_wrapped_rollback_scripts_parse_under_bash_n() {
     if !bash_available() {
-        eprintln!("skipping: bash not available");
+        skip_or_fail("bash not available");
         return;
     }
     let plan = Plan::build(&wide_config()).expect("plan");

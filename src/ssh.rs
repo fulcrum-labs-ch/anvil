@@ -124,6 +124,18 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Option<thread::JoinHandle
     })
 }
 
+/// Send a script to a child's stdin on a background thread (#90.6). A
+/// blocking `write_all` on the main thread would escape `run_child`'s
+/// timeout when the reader stalls; with the write here, the deadline kills
+/// the child, the pipe breaks, and the write fails instead of hanging.
+/// The thread owns stdin, so EOF follows the last byte.
+pub(crate) fn spawn_writer(
+    mut stdin: std::process::ChildStdin,
+    bytes: Vec<u8>,
+) -> thread::JoinHandle<std::io::Result<()>> {
+    thread::spawn(move || stdin.write_all(&bytes))
+}
+
 /// Join a [`drain`] thread, yielding its bytes — empty if the pipe was absent
 /// or the thread panicked.
 fn joined(thr: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
@@ -238,14 +250,22 @@ pub fn run(host: &HostSpec, script: &str, timeout: Option<Duration>) -> Result<R
         .spawn()
         .map_err(|e| AnvilError::Ssh(format!("failed to spawn ssh: {e}")))?;
 
-    child
+    let stdin = child
         .stdin
         .take()
-        .ok_or_else(|| AnvilError::Ssh("ssh stdin unavailable".into()))?
-        .write_all(script.as_bytes())
-        .map_err(|e| AnvilError::Ssh(format!("failed to send script: {e}")))?;
+        .ok_or_else(|| AnvilError::Ssh("ssh stdin unavailable".into()))?;
+    let writer = spawn_writer(stdin, script.as_bytes().to_vec());
 
     let result = run_child(child, timeout, "ssh");
+    // The child is waited/killed by now, so the write has finished or hit a
+    // broken pipe; joining cannot hang. A send failure on an otherwise
+    // successful-looking run means the script may not have arrived whole.
+    let written = writer.join().unwrap_or(Ok(()));
+    let result = match (result, written) {
+        (Err(e), _) => Err(e),
+        (Ok(_out), Err(e)) => Err(AnvilError::Ssh(format!("failed to send script: {e}"))),
+        (Ok(out), Ok(())) => Ok(out),
+    };
     if result.is_err() {
         // A timeout (or spawn failure) — close any lingering master connection.
         close_control_socket(host, &cpath);
@@ -341,6 +361,22 @@ mod tests {
         let h = host();
         let argv = build_ssh_argv(&h, "/run/cm", remote_command(&h.user));
         assert!(argv.contains(&"ServerAliveInterval=30".to_string()));
+    }
+
+    #[test]
+    fn writer_thread_delivers_all_bytes_and_closes_the_pipe() {
+        // #90.6: the script write runs on its own thread so `run_child`'s
+        // timeout bounds it; the thread owns stdin, so the child sees EOF
+        // when the write finishes.
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let writer = spawn_writer(child.stdin.take().unwrap(), b"script-bytes".to_vec());
+        let out = run_child(child, Some(Duration::from_secs(10)), "cat").expect("cat runs");
+        writer.join().expect("writer thread").expect("write");
+        assert_eq!(out.stdout, b"script-bytes");
     }
 
     #[test]

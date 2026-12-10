@@ -5,7 +5,7 @@ fn main() {
     match fulcrum_anvil::cli::run() {
         Ok(code) => std::process::exit(code),
         Err(err) => {
-            eprintln!("error: {err:#}");
+            eprintln!("error: {err}");
             std::process::exit(1);
         }
     }

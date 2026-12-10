@@ -2183,6 +2183,21 @@ fn validate_github_runner(g: &GithubRunnerSection, engine: Engine) -> Result<()>
             "an http(s):// URL",
         ));
     }
+    // Credentials in the proxy URL would land verbatim in the runner unit
+    // (world-readable): reject userinfo (#90.14).
+    let proxy_authority = g
+        .proxy
+        .split("://")
+        .nth(1)
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(rest));
+    if proxy_authority.is_some_and(|a| a.contains('@')) {
+        return Err(AnvilError::Validation(
+            "github_runner.proxy carries credentials (userinfo); use a \
+             credential-less proxy URL — credentials in this value would be \
+             written to the world-readable runner unit"
+                .into(),
+        ));
+    }
     validate_runner_limits(
         "github_runner",
         (g.version.as_deref(), g.sha256.as_deref()),
@@ -2432,6 +2447,34 @@ fn validate_host(h: &HostSpec, index: usize) -> Result<()> {
     if h.user.trim().is_empty() {
         return Err(AnvilError::Validation(format!(
             "host[{index}].user must not be empty"
+        )));
+    }
+    // The destination is built as `{user}@{address}` for ssh argv (#90.13):
+    // a leading `-` would be parsed as ssh's own option (ProxyCommand =
+    // local command execution), and `@`/whitespace would smuggle a second
+    // user or host. Reject anything outside the plain name charsets.
+    let user_ok =
+        h.user
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && h.user.bytes().enumerate().all(|(i, b)| {
+                i == 0 || b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+            });
+    if !user_ok {
+        return Err(AnvilError::Validation(format!(
+            "host[{index}].user {:?} is not a valid user name",
+            h.user
+        )));
+    }
+    let address_ok = !h.address.starts_with('-')
+        && h.address.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']' | b'%')
+        });
+    if !address_ok {
+        return Err(AnvilError::Validation(format!(
+            "host[{index}].address {:?} is not a valid host name or address",
+            h.address
         )));
     }
     validate_port(&format!("host[{index}].port"), h.port)
@@ -3894,6 +3937,14 @@ mod tests {
             "[github_runner]\ndocker = \"group\"\nproxy = \"http://p:3128\"\n{r}"
         ))
         .unwrap();
+        // Credentials in the proxy URL would be written to the
+        // world-readable runner unit (#90.14).
+        let err = validate_body(&format!(
+            "[github_runner]\nproxy = \"http://user:pass@p:3128\"\n{r}"
+        ))
+        .expect_err("userinfo proxy")
+        .to_string();
+        assert!(err.contains("carries credentials"), "{err}");
         validate_body(&format!(
             "[github_runner]\nversion = \"2.400.0\"\nsha256 = \"{}\"\n{r}",
             "a".repeat(64)
@@ -4056,6 +4107,46 @@ mod tests {
     fn missing_host_fails_validation() {
         let c = base("[sshd]\n");
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn host_user_and_address_cannot_smuggle_ssh_options() {
+        // #90.13: the destination is ssh argv `user@address`; a leading
+        // `-` becomes ssh's own option (ProxyCommand = local exec).
+        let cfg = |user: &str, address: &str| -> Result<()> {
+            let c: Config =
+                toml::from_str(&format!("[host]\naddress = {address:?}\nuser = {user:?}\n"))
+                    .expect("parse");
+            c.validate()
+        };
+        for (user, address) in [
+            ("-oProxyCommand=evil", "h"),
+            ("-abc", "h"),
+            (".abc", "h"),
+            ("9abc", "h"),
+            ("a b", "h"),
+            ("a@b", "h"),
+            ("u", "-oProxyCommand=evil"),
+            ("u", "a@b"),
+            ("u", "a b"),
+            ("u", "a/b"),
+            ("u", "-h"),
+        ] {
+            assert!(
+                cfg(user, address).is_err(),
+                "reject user={user:?} address={address:?}"
+            );
+        }
+        for (user, address) in [
+            ("root", "h"),
+            ("deploy_1", "10.0.0.9"),
+            ("_svc", "v6.example"),
+            ("u", "::1"),
+            ("u", "[::1]"),
+        ] {
+            let r = cfg(user, address);
+            assert!(r.is_ok(), "accept user={user:?} address={address:?}: {r:?}");
+        }
     }
 
     #[test]
