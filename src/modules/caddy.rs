@@ -930,17 +930,25 @@ impl Module for CaddyModule {
             decl = decl.after_apply(self.deferred_ufw_adds());
         }
         // Any tailnet site (the host may still run mixed mode's public rules,
-        // which the configured mode no longer declares).
-        if self
-            .cfg
-            .sites
-            .iter()
-            .any(|s| site_listen(&self.cfg, s) == "tailnet")
-        {
-            decl = decl
-                .rollback_first(self.rollback_to_tailnet())
-                .rollback_script(self.removal_drops_tailnet_rules());
-        }
+        // which the configured mode no longer declares). All public: only
+        // when the host still runs a fenced Caddyfile, which an apply of
+        // this config that failed leaves behind (#92). Mixed mode deletes
+        // its tailscale0 rules once the fence loads, so ufw cannot tell.
+        let close = self.rollback_to_tailnet();
+        decl = decl
+            .rollback_first(
+                if self
+                    .cfg
+                    .sites
+                    .iter()
+                    .any(|s| site_listen(&self.cfg, s) == "tailnet")
+                {
+                    close
+                } else {
+                    format!("\nif grep -qsF '@anvil_offnet' {CADDYFILE}; then{close}fi\n")
+                },
+            )
+            .rollback_script(self.removal_drops_tailnet_rules());
         // Its ports are caddy's in the host's record too (#51): a dropped
         // `[[firewall.allow]]` for the same port is then not deleted.
         for (rule, _) in self.ufw_rules().0 {
@@ -1249,7 +1257,8 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         let apply = decl.render_apply();
         assert!(!apply.contains("install -d -m 0750 -o root -g caddy"));
         assert!(!apply.contains("case \"$__f\" in"), "no auth file is kept");
-        assert!(decl.rollback.is_none());
+        // Rollback has the ufw step only (#92), nothing about the auth dir.
+        assert!(!decl.rollback.unwrap_or_default().contains("rmdir"));
     }
 
     #[test]
@@ -2017,7 +2026,50 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         // All on the tailnet now (the host may still have mixed mode's rules):
         // the same close. All public: rollback leaves ufw alone.
         assert!(run(&module(tailnet)).contains("ufw delete allow 443/tcp\n"));
-        assert!(module(|_| {}).declaration().rollback_first.is_none());
+    }
+
+    #[test]
+    fn an_all_public_rollback_closes_the_ports_of_a_host_still_fenced() {
+        // #92: the rollback is stored before the apply runs. An all-public
+        // apply that failed on a mixed host leaves the fenced Caddyfile live,
+        // and this stored rollback is what a later removal runs.
+        let d = module(|_| {}).declaration();
+        let first = d.rollback_first.clone().expect("rollback_first");
+        let rb = d.render_rollback();
+        assert!(
+            rb.find("@anvil_offnet").expect("host check")
+                < rb.find("# rollback: /etc/caddy/Caddyfile")
+                    .expect("restore")
+        );
+        assert!(
+            d.rollback.is_some(),
+            "removal drops the tailnet rules it added"
+        );
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-pub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Caddyfile");
+        let run = |on_disk: &str| {
+            std::fs::write(&file, on_disk).unwrap();
+            let script = format!(
+                "ufw() {{ if [ \"$1 $2\" = 'show added' ]; then printf '%s\\n' 'ufw allow 443/tcp'; else echo \"ufw $*\" >&3; fi; }}\n\
+                 exec 3>&1\n{{ {}\n}} >/dev/null\n",
+                first.replace(CADDYFILE, &file.to_string_lossy())
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // The host runs what this config declares: ufw is left alone.
+        assert_eq!(run("a.example {\n\treverse_proxy 127.0.0.1:1\n}\n"), "");
+        let fenced = run(&module(mixed).caddyfile());
+        assert!(
+            fenced.contains("ufw allow in on tailscale0 to any port 443 proto tcp")
+                && fenced.contains("ufw delete allow 443/tcp\n"),
+            "{fenced}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

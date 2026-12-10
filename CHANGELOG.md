@@ -447,6 +447,15 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[caddy]`: the rollback of an all-public config now closes Caddy's
+  public ports first when the host still runs a fenced Caddyfile (a
+  tailnet site beside a public one). That is the state an apply of the
+  all-public config leaves when it fails before changing Caddy, and the
+  rollback stored for it is what a later removal of `[caddy]` runs.
+  Until now that rollback restored the older Caddyfile with the public
+  ports open, which could expose a tailnet site. An all-public host
+  keeps its ports on rollback, as before (#92).
+
 - `[openbao]`: when a failed apply is about to put the package's config
   back on a unit anvil had taken over, OpenBao is confirmed stopped and
   disabled first, while anvil's loopback config is still on disk. If the
