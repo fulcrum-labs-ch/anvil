@@ -810,16 +810,28 @@ fn reprobe_aligned<'a>(
 
 /// Amend the outcomes of entries the flush re-probe dropped: drift keeps
 /// the aligned `ok` with a note; a failed verification fails the outcome
-/// (and the run) instead of silently leaving the module unrecorded.
-fn note_reprobe_drops(outcomes: &mut [ApplyOutcome], dropped: Vec<(String, String, bool)>) {
-    for (id, reason, failed) in dropped {
+/// (and the run) instead of silently leaving the module unrecorded, and
+/// joins `failed` so later steps stay fenced. Returns true if any drop
+/// was a verification failure.
+fn note_reprobe_drops(
+    outcomes: &mut [ApplyOutcome],
+    failed: &mut Vec<&'static str>,
+    dropped: Vec<(String, String, bool)>,
+) -> bool {
+    let mut any_error = false;
+    for (id, reason, is_error) in dropped {
         if let Some(o) = outcomes.iter_mut().find(|o| o.id == id) {
-            if failed {
+            if is_error {
+                any_error = true;
                 o.status = ApplyStatus::Failed;
+                if !failed.contains(&o.id) {
+                    failed.push(o.id);
+                }
             }
             o.detail = Some(reason);
         }
     }
+    any_error
 }
 
 fn record(
@@ -1245,12 +1257,17 @@ fn apply_host(
             if record_error.is_none() {
                 unrecorded.push((&step.entry, None));
                 let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
-                note_reprobe_drops(&mut outcomes, dropped);
-                match record(host, &entries, config, timeout) {
-                    Ok(()) => unrecorded.clear(),
-                    Err(e) => {
-                        unrecorded.pop();
-                        record_error = Some(e);
+                if note_reprobe_drops(&mut outcomes, &mut failed, dropped) {
+                    unrecorded.pop();
+                    record_error =
+                        Some("flush re-probe failed; step not recorded or applied".into());
+                } else {
+                    match record(host, &entries, config, timeout) {
+                        Ok(()) => unrecorded.clear(),
+                        Err(e) => {
+                            unrecorded.pop();
+                            record_error = Some(e);
+                        }
                     }
                 }
             }
@@ -1260,35 +1277,43 @@ fn apply_host(
         } else if record_error.is_none() {
             unrecorded.push((&step.entry, None));
             let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
-            note_reprobe_drops(&mut outcomes, dropped);
-            let sent = mutating(
-                &registry::record_then_apply(&entries, config, &step.apply),
-                false,
-                lock_wait(timeout),
-            );
-            match exec_script(host, &sent, false, timeout) {
-                // `DONE` mid-output: the record half finished (its
-                // subshell succeeded); what follows is the apply's.
-                Ok(out) if out.stdout.lines().any(|l| l.trim() == registry::DONE) => {
-                    unrecorded.clear();
-                    applied = Some(Ok(out));
-                }
-                // Exit 255 is ssh's own failure, no answer from the host.
-                Ok(out) if out.exit_code != Some(255) => {
-                    unrecorded.pop();
-                    record_error = Some(record_reason(&out));
-                }
-                r => {
-                    // One script: the host may have recorded and applied it.
-                    let e = match r {
-                        Ok(out) => remote_error(&out),
-                        Err(AnvilError::Ssh(e)) => e,
-                        Err(e) => e.to_string(),
-                    };
-                    unrecorded.pop();
-                    let e = format!("outcome unknown, check the host before a re-run: {e}");
-                    record_error = Some(e.clone());
-                    applied = Some(Err(AnvilError::Ssh(e)));
+            if note_reprobe_drops(&mut outcomes, &mut failed, dropped) {
+                // A failed verification fences this step too: neither
+                // record nor apply it in this run.
+                unrecorded.pop();
+                let e = "flush re-probe failed; step not recorded or applied".to_string();
+                record_error = Some(e.clone());
+                applied = Some(Err(AnvilError::Ssh(e)));
+            } else {
+                let sent = mutating(
+                    &registry::record_then_apply(&entries, config, &step.apply),
+                    false,
+                    lock_wait(timeout),
+                );
+                match exec_script(host, &sent, false, timeout) {
+                    // `DONE` mid-output: the record half finished (its
+                    // subshell succeeded); what follows is the apply's.
+                    Ok(out) if out.stdout.lines().any(|l| l.trim() == registry::DONE) => {
+                        unrecorded.clear();
+                        applied = Some(Ok(out));
+                    }
+                    // Exit 255 is ssh's own failure, no answer from the host.
+                    Ok(out) if out.exit_code != Some(255) => {
+                        unrecorded.pop();
+                        record_error = Some(record_reason(&out));
+                    }
+                    r => {
+                        // One script: the host may have recorded and applied it.
+                        let e = match r {
+                            Ok(out) => remote_error(&out),
+                            Err(AnvilError::Ssh(e)) => e,
+                            Err(e) => e.to_string(),
+                        };
+                        unrecorded.pop();
+                        let e = format!("outcome unknown, check the host before a re-run: {e}");
+                        record_error = Some(e.clone());
+                        applied = Some(Err(AnvilError::Ssh(e)));
+                    }
                 }
             }
         }
@@ -1351,7 +1376,7 @@ fn apply_host(
 
     if record_error.is_none() && !unrecorded.is_empty() {
         let (entries, dropped) = reprobe_aligned(&unrecorded, host, timeout);
-        note_reprobe_drops(&mut outcomes, dropped);
+        note_reprobe_drops(&mut outcomes, &mut failed, dropped);
         if let Err(e) = record(host, &entries, config, timeout) {
             outcomes.push(ApplyOutcome {
                 id: "record",
