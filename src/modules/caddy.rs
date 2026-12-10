@@ -736,6 +736,8 @@ impl CaddyModule {
     /// record. Kept open (and dropped from the record, it is theirs now): a
     /// rule `[firewall]` declares, one another module's record owns, and
     /// sshd's port. A line that is not a rule caddy writes never reaches ufw.
+    // shortcut: a rule kept because sshd's listeners could not be read also
+    // leaves the record and stays open; keep such lines if that ever matters.
     fn close_recorded(&self, current: &[String]) -> String {
         let arm = |rules: &[String], then: &str| {
             if rules.is_empty() {
@@ -755,6 +757,8 @@ impl CaddyModule {
              {keep}\
              \x20 [[ \"$__caddy_rule\" =~ $__caddy_re ]] || continue\n\
              {declared}\
+             \x20 # Only the bare rule is caddy's: a commented one on the port is a user's.\n\
+             \x20 if __caddy_has=$(ufw show added 2>/dev/null) && ! printf '%s\\n' \"$__caddy_has\" | grep -xF -- \"ufw $__caddy_rule\" >/dev/null; then continue; fi\n\
              \x20 __caddy_port=${{__caddy_rule#allow }}; __caddy_port=${{__caddy_port%/*}}\n\
              \x20 {{ {delete}\x20 }} >&2\n\
              done 7< {UFW_RECORD}\n\
@@ -1692,6 +1696,11 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         let (calls, rec) = run_record(&m, "theirs", Some(old), &added, &theirs);
         assert_eq!(calls, "ufw delete allow 8443/udp\n");
         assert!(!rec.unwrap().contains("8443"));
+        // A user's commented rule on the old port is not caddy's bare one.
+        let users = ["ufw allow 80/tcp", "ufw allow 8443/tcp comment 'web'"];
+        let (calls, rec) = run_record(&m, "users", Some(old), &users, &[]);
+        assert_eq!(calls, "");
+        assert!(!rec.unwrap().contains("8443"));
         let ssh = "allow 80/tcp\nallow 22/tcp\n";
         let (calls, _) = run_record(&m, "ssh", Some(ssh), &["ufw allow 22/tcp"], &[]);
         assert_eq!(calls, "");
@@ -2236,16 +2245,31 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
                 < rb.find("# rollback: /etc/caddy/Caddyfile")
                     .expect("restore")
         );
-        let public = ["ufw allow 80/tcp", "ufw allow 443/tcp", "ufw allow 443/udp"];
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-rb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("caddy-ufw");
+        let _ = std::fs::remove_file(&record);
+        let public = [
+            "ufw allow 80/tcp",
+            "ufw allow 443/tcp",
+            "ufw allow 443/udp",
+            "ufw allow 8443/tcp",
+        ];
         let run = |m: &CaddyModule| {
             let script = format!(
                 "ufw() {{ if [ \"$1 $2\" = 'show added' ]; then printf '%s\\n' {}; else echo \"ufw $*\" >&3; fi; }}\n\
-                 exec 3>&1\n{{ {}\n}} >/dev/null\n",
+                 ss() {{ echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))'; }}\n\
+                 systemctl() {{ return 1; }}\nsshd() {{ echo 'port 22'; }}\nexec 3>&1\n{{ {}\n}} >/dev/null\n",
                 public.map(shell_escape).join(" "),
-                m.declaration().rollback_first.expect("rollback_first")
+                m.declaration()
+                    .rollback_first
+                    .expect("rollback_first")
+                    .replace(UFW_RECORD, &record.to_string_lossy())
             );
             let out = std::process::Command::new("bash")
                 .args(["-c", &script])
+                .env("ANVIL_STATE_DIR", &dir)
+                .env_remove("SSH_CONNECTION")
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
@@ -2256,6 +2280,11 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
              ufw allow in on tailscale0 to any port 443 proto udp comment anvil caddy\n\
              ufw delete allow 80/tcp\nufw delete allow 443/tcp\nufw delete allow 443/udp\n"
         );
+        // With the host's record: the rule of an earlier port closes too (#88).
+        std::fs::write(&record, "allow 8443/tcp\n").unwrap();
+        assert!(run(&m).ends_with("ufw delete allow 443/udp\nufw delete allow 8443/tcp\n"));
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "");
+        std::fs::remove_file(&record).unwrap();
         // A port [firewall] declares stays open.
         let kept = module(mixed).firewall_allows(&[WallRule {
             port: "443".into(),
@@ -2299,7 +2328,9 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             let script = format!(
                 "ufw() {{ if [ \"$1 $2\" = 'show added' ]; then printf '%s\\n' 'ufw allow 443/tcp'; else echo \"ufw $*\" >&3; fi; }}\n\
                  exec 3>&1\n{{ {}\n}} >/dev/null\n",
-                first.replace(CADDYFILE, &file.to_string_lossy())
+                first
+                    .replace(CADDYFILE, &file.to_string_lossy())
+                    .replace(UFW_RECORD, &dir.join("caddy-ufw").to_string_lossy())
             );
             let out = std::process::Command::new("bash")
                 .args(["-c", &script])

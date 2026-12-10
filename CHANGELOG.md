@@ -455,7 +455,8 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   needs and sshd's port stay open. Each Caddy host shows one drift after
   the upgrade, while its current rules are recorded. Limit: a port
   changed in the same apply as the upgrade is not cleaned, because the
-  old rules were never recorded (#88).
+  old rules were never recorded. A rule kept because sshd's listeners
+  could not be read also leaves the record, and stays open (#88).
 
 - `[caddy]`: the public ports now open only after the new Caddyfile is
   validated and loaded, in every mode. Until now only a config with a
