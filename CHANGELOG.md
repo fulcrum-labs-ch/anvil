@@ -454,9 +454,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   with `another anvil run is working on this host` and sends that host
   nothing further. An interrupted run (Ctrl-C, a lost connection) leaves
   its lease, which expires 120 s after its last step: the next run
-  pauses for up to that long. Limits: a run idle longer than 120 s
-  between two steps can lose the host to another run; an older anvil
-  ignores the lease (#89).
+  pauses for up to that long (or is refused, when half of `--timeout`
+  is shorter). A run that ends in a reboot cannot drop its lease either.
+  Limits: a run idle longer than 120 s between two steps can lose the
+  host to another run; an older anvil ignores the lease (#89).
 
 - `[caddy]`: the rollback of an all-public config now closes Caddy's
   public ports first when the host still runs a fenced Caddyfile (a

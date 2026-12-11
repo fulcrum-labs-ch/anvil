@@ -874,18 +874,23 @@ pub fn run_locked(script: &str, wait: u32, run: &str) -> String {
          # anything but \"<id> <seconds>\", not in the future, is no lease.\n\
          __held() {{\n\
          \x20 local i t n\n\
-         \x20 IFS=' ' read -r i t < \"$__o\" 2>/dev/null || return 1\n\
+         \x20 {{ IFS=' ' read -r i t < \"$__o\"; }} 2>/dev/null || return 1\n\
          \x20 [ \"$i\" != {id} ] || return 1\n\
          \x20 case \"$t\" in ''|0*|*[!0-9]*|????????????*) return 1 ;; esac\n\
          \x20 n=$(date +%s)\n\
          \x20 [ \"$t\" -le \"$n\" ] && [ $((n - t)) -lt {RUN_LEASE} ]\n\
          }}\n\
          __own() {{ printf '%s %s\\n' {id} \"$(date +%s)\" > \"$__o\"; }}\n\
+         # One bound for the lock and the lease together: `wait` seconds from\n\
+         # the start of this shell, the slept seconds counted with them.\n\
          __w=0\n\
+         __left() {{ local e=$SECONDS; [ \"$e\" -ge \"$__w\" ] || e=$__w; e=$(({wait} - e)); [ \"$e\" -gt 0 ] || e=0; printf '%s' \"$e\"; }}\n\
          while __held; do\n\
-         \x20 [ \"$__w\" -lt {wait} ] || {{ printf 'FAILED: %s (waited {wait}s; a run that stopped frees the host {RUN_LEASE}s after its last step)\\n' {held}; exit 1; }}\n\
-         \x20 flock -u 8; sleep 5; __w=$((__w + 5))\n\
-         \x20 flock -w {wait} 8 || {{ printf 'FAILED: another anvil run holds %s (waited {wait}s)\\n' \"$__l\"; exit 1; }}\n\
+         \x20 __s=$(__left)\n\
+         \x20 [ \"$__s\" -gt 0 ] || {{ printf 'FAILED: %s (waited {wait}s; a run that stopped frees the host {RUN_LEASE}s after its last step)\\n' {held}; exit 1; }}\n\
+         \x20 [ \"$__s\" -le 5 ] || __s=5\n\
+         \x20 flock -u 8; sleep \"$__s\"; __w=$((__w + __s))\n\
+         \x20 flock -w \"$(__left)\" 8 || {{ printf 'FAILED: another anvil run holds %s (waited {wait}s)\\n' \"$__l\"; exit 1; }}\n\
          done\n\
          __own\n\
          set +e\n\
@@ -922,7 +927,7 @@ pub fn render_release(run: &str) -> String {
         "__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"\n\
          if [ -f \"$__l\" ] && exec 8>>\"$__l\" && flock -w 10 8; then\n\
          \x20 __i=''\n\
-         \x20 IFS=' ' read -r __i __t < \"${{__l%/*}}/run.owner\" 2>/dev/null || true\n\
+         \x20 {{ IFS=' ' read -r __i __t < \"${{__l%/*}}/run.owner\"; }} 2>/dev/null || true\n\
          \x20 [ \"$__i\" != {id} ] || rm -f \"${{__l%/*}}/run.owner\"\n\
          fi\n\
          printf '%s\\n' {done}\n",
@@ -1038,10 +1043,47 @@ mod tests {
             .env("ANVIL_STATE_DIR", dir)
             .output()
             .unwrap();
+        // Nothing of the lease reaches stderr, which leads a failure's reason.
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
         (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
+    }
+
+    #[test]
+    fn the_wait_for_a_lease_ends_with_the_lock_wait() {
+        // Half of `--timeout` at most: a refusal must reach the client
+        // before it gives up, or the script would run after the failure
+        // was reported. Real clock and real sleep; only `flock` is stubbed.
+        let dir = std::env::temp_dir().join(format!("anvil-lease-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(dir.join("run.owner"), format!("run-b {now}\n")).unwrap();
+        let started = std::time::Instant::now();
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &format!("flock() {{ :; }}\n{}", run_locked("echo ran\n", 2, "run-a")),
+            ])
+            .env("ANVIL_STATE_DIR", &dir)
+            .output()
+            .unwrap();
+        let took = started.elapsed().as_secs();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.status.success() && text.contains(HELD) && !text.contains("ran\n"),
+            "{text}"
+        );
+        assert!((2..5).contains(&took), "waited {took}s for a 2s bound");
+        // Each new try for the lock gets what is left of the bound, not all of it.
+        let s = run_locked("echo ran\n", 2, "run-a");
+        assert!(s.contains("flock -w \"$(__left)\" 8"), "{s}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

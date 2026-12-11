@@ -4396,6 +4396,20 @@ mod tests {
     }
 
     #[test]
+    fn a_run_has_an_id_of_its_own() {
+        // The lease compares it: an empty or a constant id would make every
+        // run the owner of every lease.
+        let id = run_id();
+        let (pid, tail) = id.split_once('-').expect("pid-nanos");
+        assert_eq!(pid, std::process::id().to_string());
+        assert!(
+            tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{id}"
+        );
+        assert_eq!(run_id(), id);
+    }
+
+    #[test]
     fn steps_that_change_a_host_take_its_run_lock() {
         let locked = registry::run_locked("echo x\n", registry::RUN_LOCK_WAIT, run_id());
         assert_eq!(mutating("echo x\n", false, lock_wait(None)), locked);

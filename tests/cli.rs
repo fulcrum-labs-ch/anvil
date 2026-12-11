@@ -3480,6 +3480,36 @@ fn a_run_releases_its_lease_and_stops_when_another_run_holds_the_host() {
         "{v}"
     );
     assert!(!tmpdir().join("shim-lease-rb-held/releases").exists());
+
+    // Held is per host: the other host gets its steps and its release.
+    let fleet = dir.join("lease-fleet.toml");
+    std::fs::write(
+        &fleet,
+        "[[hosts]]\naddress = \"alpha\"\nuser = \"admin\"\n[[hosts]]\naddress = \"beta\"\n\
+         user = \"admin\"\n[sshd]\n[kernel]\n",
+    )
+    .unwrap();
+    let per_host = format!(
+        "case \"$*\" in *alpha*) {held} ;; *) echo 'CHANGED: x'; echo; echo 'anvil-registry: done' ;; esac"
+    );
+    let path = registry_shim("lease-fleet", ":", REC_OK, REC_OK, &per_host);
+    let out = Command::new(bin())
+        .env("PATH", &path)
+        .env("FAKE_REGISTRY", "body")
+        .args(["rollback", "--output", "json", "-c"])
+        .arg(&fleet)
+        .output()
+        .unwrap();
+    let log = shim_log("lease-fleet");
+    assert_eq!(
+        log.matches("rollback\n").count(),
+        3,
+        "alpha one, beta two: {log}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[1]["modules"][1]["status"], "changed", "{v}");
+    let releases = std::fs::read_to_string(tmpdir().join("shim-lease-fleet/releases")).unwrap();
+    assert_eq!(releases, "release\n", "beta's only");
 }
 
 #[test]
