@@ -73,7 +73,7 @@ fn exec_script(
     timeout: Option<Duration>,
 ) -> crate::error::Result<ssh::RemoteOutput> {
     if !local {
-        return ssh::run(host, script, timeout);
+        return run_remote(host, script, timeout);
     }
     let mut runs = LOCAL_RUNS.lock().unwrap_or_else(|p| p.into_inner());
     runs.entry(script.to_string())
@@ -87,6 +87,63 @@ fn exec_script(
         .map_err(AnvilError::Ssh)
 }
 
+/// Hosts this run sent a step that changes them (its lease may be theirs),
+/// and whether another run's lease refused one (#89).
+static LEASES: Mutex<Vec<(HostSpec, bool)>> = Mutex::new(Vec::new());
+
+/// A step for the host itself. After another run's lease refused one, no
+/// later step that changes the host is sent: each would wait as long and
+/// fail the same way.
+fn run_remote(
+    host: &HostSpec,
+    script: &str,
+    timeout: Option<Duration>,
+) -> crate::error::Result<ssh::RemoteOutput> {
+    if !script.contains(registry::RUN_BODY) {
+        return ssh::run(host, script, timeout);
+    }
+    let known = |leases: &[(HostSpec, bool)]| {
+        leases
+            .iter()
+            .position(|(h, _)| h.address == host.address && h.port == host.port)
+    };
+    {
+        let mut leases = LEASES.lock().unwrap_or_else(|p| p.into_inner());
+        match known(&leases) {
+            Some(i) if leases[i].1 => {
+                return Err(AnvilError::Ssh(format!("not sent: {}", registry::HELD)));
+            }
+            Some(_) => {}
+            None => leases.push((host.clone(), false)),
+        }
+    }
+    let out = ssh::run(host, script, timeout);
+    if out
+        .as_ref()
+        .is_ok_and(|o| o.stdout.contains(registry::HELD))
+    {
+        let mut leases = LEASES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = known(&leases) {
+            leases[i].1 = true;
+        }
+    }
+    out
+}
+
+/// Drop this run's lease on every host it changed: the next run need not
+/// wait for it to expire. Best effort, and never part of the outcome (a
+/// host that just rebooted does not answer).
+fn release_hosts() {
+    let leases = std::mem::take(&mut *LEASES.lock().unwrap_or_else(|p| p.into_inner()));
+    for (host, _) in leases.iter().filter(|(_, held)| !held) {
+        let _ = ssh::run(
+            host,
+            &registry::render_release(run_id()),
+            Some(Duration::from_secs(20)),
+        );
+    }
+}
+
 /// What goes to the host for a step that changes it: under the host run
 /// lock (#89), waiting `wait` seconds at most, unless it runs on the
 /// operator's machine. The wait is always bounded: an unbounded `flock`
@@ -96,7 +153,18 @@ fn mutating(script: &str, local: bool, wait: u32) -> String {
     if local {
         return script.to_string();
     }
-    registry::run_locked(script, wait)
+    registry::run_locked(script, wait, run_id())
+}
+
+/// This process's run, as hosts know it in their lease (#89).
+fn run_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        format!("{}-{nanos:08x}", std::process::id())
+    })
 }
 
 /// A bounded wait for the run lock: half of `timeout` at most, so a held
@@ -451,6 +519,12 @@ pub struct ListingArgs {
 /// Parse args and dispatch. Returns the process exit code (R100).
 pub fn run() -> Result<i32> {
     let cli = Cli::parse();
+    let code = dispatch(cli);
+    release_hosts();
+    code
+}
+
+fn dispatch(cli: Cli) -> Result<i32> {
     match cli.command {
         Commands::Validate(a) => cmd_validate(&a.config),
         Commands::Init(a) => cmd_init(a),
@@ -4323,7 +4397,7 @@ mod tests {
 
     #[test]
     fn steps_that_change_a_host_take_its_run_lock() {
-        let locked = registry::run_locked("echo x\n", registry::RUN_LOCK_WAIT);
+        let locked = registry::run_locked("echo x\n", registry::RUN_LOCK_WAIT, run_id());
         assert_eq!(mutating("echo x\n", false, lock_wait(None)), locked);
         assert_ne!(locked, "echo x\n");
         // hetzner/netcup run on the operator's machine: no host lock there.

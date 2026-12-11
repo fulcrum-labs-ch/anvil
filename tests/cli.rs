@@ -64,8 +64,9 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
         &shim,
         format!(
             "#!/usr/bin/env bash\n__in=$(cat)\n\
-             __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __lk=locked; case \"$(printf '%s\\n' \"$__in\" | sed -n 3p)\" in 'flock -w '*) __lk=bounded ;; esac; __in=$(printf '%s\\n' \"$__in\" | sed 1,3d) ;; esac\n\
+             __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __lk=locked; case \"$(printf '%s\\n' \"$__in\" | sed -n 3p)\" in 'flock -w '*) __lk=bounded ;; esac; __in=$(printf '%s\\n' \"$__in\" | sed '1,/^# anvil-run: body$/d') ;; esac\n\
              __reg=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil registry: //p' | head -n 1)\n\
+             if [ \"$__reg\" = release ]; then echo release >> \"$(dirname \"$0\")/releases\"; echo 'anvil-registry: done'; exit 0; fi\n\
              __k=$__reg; [ -n \"$__k\" ] || case \"$__in\" in 'set +e'*) __k=rollback ;; *__manifest=*) __k=apply ;; *) __k=probe ;; esac\n\
              __full=$__in; __combined=; case \"$__in\" in *'# anvil registry: record'*__manifest=*) __combined=1; __in=$(printf '%s\\n' \"$__in\" | sed '1,/^)$/d') ;; esac\n\
              if [ -n \"$__combined\" ]; then\n\
@@ -3394,6 +3395,91 @@ fn apply_records_a_module_before_its_first_change_and_fails_closed() {
     assert_eq!(v[0]["modules"][0]["status"], "ok");
     assert_eq!(v[0]["modules"][1]["module"], "record");
     assert_eq!(v[0]["modules"][1]["status"], "failed");
+}
+
+#[test]
+fn a_run_releases_its_lease_and_stops_when_another_run_holds_the_host() {
+    // #89: a run holds a host between its steps by a lease.
+    let dir = tmpdir();
+    let cfg = dir.join("lease.toml");
+    std::fs::write(
+        &cfg,
+        "[host]\naddress = \"10.0.0.9\"\nuser = \"admin\"\n[sshd]\n[kernel]\n",
+    )
+    .unwrap();
+    let run = |test: &str, args: &[&str], record: &str| {
+        let path = registry_shim(
+            test,
+            "echo 'DRIFTED: x'",
+            record,
+            REC_OK,
+            "echo 'CHANGED: x'",
+        );
+        let out = Command::new(bin())
+            .env("PATH", &path)
+            .env("FAKE_REGISTRY", "body")
+            .args(args)
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let releases = std::fs::read_to_string(tmpdir().join(format!("shim-{test}/releases")))
+            .unwrap_or_default();
+        (out, shim_log(test), releases)
+    };
+    let apply = ["apply", "--output", "json", "-c"];
+    // It changed the host: one release, after the last step.
+    let (out, log, releases) = run("lease-ok", &apply, REC_OK);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(log.matches("apply\n").count(), 2, "{log}");
+    assert_eq!(releases, "release\n");
+    let (_, _, releases) = run("lease-rb", &["rollback", "--output", "json", "-c"], REC_OK);
+    assert_eq!(releases, "release\n");
+    // It changed nothing: no lease was taken, none is released.
+    let (_, _, releases) = run("lease-check", &["check", "-c"], REC_OK);
+    assert_eq!(releases, "");
+    let (out, _, releases) = run("lease-dry", &["apply", "--dry-run", "-c"], REC_OK);
+    assert_eq!(releases, "");
+    // The lease is the transport's: a dry run shows none of it.
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !shown.contains("run.owner") && !shown.contains("anvil-run:"),
+        "{shown}"
+    );
+
+    // Another run holds the host: the first step that would change it is
+    // refused, no later one is sent, and the lease is not this run's to drop.
+    let held = "echo 'FAILED: another anvil run is working on this host (waited 240s)'; exit 1";
+    let (out, log, releases) = run("lease-held", &apply, held);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(log.matches("record\n").count(), 1, "{log}");
+    assert!(!log.contains("apply\n"), "{log}");
+    assert_eq!(releases, "");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = v[0]["modules"].to_string();
+    assert!(
+        rows.contains("another anvil run is working on this host"),
+        "{rows}"
+    );
+    // A rollback sends each module's step by itself: the second is not sent.
+    let path = registry_shim("lease-rb-held", ":", REC_OK, REC_OK, held);
+    let out = Command::new(bin())
+        .env("PATH", &path)
+        .env("FAKE_REGISTRY", "body")
+        .args(["rollback", "--output", "json", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let log = shim_log("lease-rb-held");
+    assert_eq!(log.matches("rollback\n").count(), 1, "{log}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v[0]["modules"][1]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("not sent: another anvil run is working")),
+        "{v}"
+    );
+    assert!(!tmpdir().join("shim-lease-rb-held/releases").exists());
 }
 
 #[test]
