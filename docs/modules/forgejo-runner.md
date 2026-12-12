@@ -117,7 +117,10 @@ memory_max = "4G"
 `anvil-forgejo-runner.service` on `/run/user/<uid>/forgejo-runner/podman.sock`
 (`DOCKER_HOST`; job containers never get it). Containers are children of
 that service: they stay in the unit's cgroup and caps (`Delegate=yes` hands
-that cgroup to the runner user, else podman moves itself into a user scope). Images live in
+that cgroup to the runner user, else podman moves itself into a user scope;
+`DelegateSubgroup=runner` puts the unit's own processes one level down, so a
+container with a limit of its own, such as `--memory` or the `PidsLimit`
+a Docker CLI sends, gets its cgroup inside the unit). Images live in
 `/var/lib/forgejo-runner/.local/share/containers`.
 
 To run rootless Podman the unit drops `NoNewPrivileges`, the empty

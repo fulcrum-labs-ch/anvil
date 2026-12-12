@@ -932,7 +932,7 @@ mod tests {
             "\nExecStartPre=/bin/sh -c 'f=/run/user/ANVIL_RUNNER_UID/libpod/tmp/pause.pid; ",
             "\nExecReload=/bin/kill -s HUP $MAINPID\nExecStartPre=/bin/mkdir -p -m 0700 /run/user/ANVIL_RUNNER_UID/forgejo-runner\n",
             "\nEnvironment=DOCKER_HOST=unix:///run/user/ANVIL_RUNNER_UID/forgejo-runner/podman.sock\n",
-            "\nKillMode=mixed\nDelegate=yes\nSlice=ci.slice\n",
+            "\nKillMode=mixed\nDelegate=yes\nDelegateSubgroup=runner\nSlice=ci.slice\n",
         ] {
             assert!(u.contains(want), "missing {want:?}:\n{u}");
         }

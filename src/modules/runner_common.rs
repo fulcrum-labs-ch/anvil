@@ -323,6 +323,10 @@ pub fn pause_pid_cleanup() -> String {
 /// does not own its cgroup moves itself (and every container) into a user
 /// scope, out of `ci.slice`, the caps and `KillMode`. With
 /// `--cgroup-manager=cgroupfs` the containers' cgroups are children of it.
+/// `DelegateSubgroup=`: podman gives a container with a limit (`--memory`,
+/// or the `PidsLimit` every Docker CLI sends) a cgroup beside its own, and
+/// beside the unit is `ci.slice`, which the runner cannot write. With the
+/// unit's processes one level down, beside them is the delegated cgroup.
 pub fn podman_service(runtime_dir: &str) -> String {
     let (rt, sock) = (podman_runtime(runtime_dir), podman_socket(runtime_dir));
     let pause = pause_pid_cleanup();
@@ -336,7 +340,8 @@ pub fn podman_service(runtime_dir: &str) -> String {
          Environment=DOCKER_HOST=unix://{sock}\n\
          Environment=CONTAINER_HOST=unix://{sock}\n\
          KillMode=mixed\n\
-         Delegate=yes\n"
+         Delegate=yes\n\
+         DelegateSubgroup=runner\n"
     )
 }
 
@@ -767,7 +772,7 @@ mod tests {
              Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/ANVIL_RUNNER_UID/bus\n\
              Environment=DOCKER_HOST=unix:///run/user/ANVIL_RUNNER_UID/demo/podman.sock\n\
              Environment=CONTAINER_HOST=unix:///run/user/ANVIL_RUNNER_UID/demo/podman.sock\n\
-             KillMode=mixed\nDelegate=yes\n"
+             KillMode=mixed\nDelegate=yes\nDelegateSubgroup=runner\n"
         );
     }
 

@@ -114,7 +114,9 @@ range, resolves short image names on Docker Hub (as Docker does), and starts
 `CONTAINER_HOST`). The `/var/run/docker.sock` the runner mounts into job
 and service containers is that rootless socket (bound over `/run/podman` in
 the unit only). Containers are children of that service: they stay in the
-runner's cgroup (`Delegate=yes` hands it to `github-runner`), so
+runner's cgroup (`Delegate=yes` hands it to `github-runner`;
+`DelegateSubgroup=runner` lets a container with a limit of its own get its
+cgroup inside the unit), so
 `[ci_resources]` and the runner's caps hold. Images live
 in the runner's home, not on the `disk_max` volume.
 

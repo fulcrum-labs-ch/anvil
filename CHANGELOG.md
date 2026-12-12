@@ -465,6 +465,15 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   keyring on its next apply, without a reinstall. Found by the acceptance
   run on a real host.
 
+- `[forgejo_runner]`, `[github_runner]` with `docker = "podman"`: a job
+  container with a limit of its own failed to start (`mkdir
+  /sys/fs/cgroup/ci.slice/<id>: permission denied`). That is every
+  container a current Docker CLI starts through the runner's socket, since
+  it sends a `PidsLimit`, and any with `--memory` or `--pids-limit`. The
+  unit now has `DelegateSubgroup=runner`, so such a cgroup is made inside
+  the unit; the next apply restarts the runner. Found by the acceptance run
+  on a real host.
+
 - Two anvil runs against one host no longer interleave between their
   steps. A run that changes a host now holds it by a lease
   (`/var/lib/anvil/run.owner`) from its first changing step to its end.
