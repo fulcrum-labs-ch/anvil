@@ -991,7 +991,13 @@ impl CaddyModule {
                 // or of tailscaled after it, is kept in `__caddy_fail` and
                 // fails the reload at its end, so the guard reverts and
                 // nothing after it runs.
-                + &format!("__caddy_fail=0; if [ -f {CADDYFILE} ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
+                // A rollback that restored the package's own Caddyfile (anvil
+                // installed caddy; dpkg knows the file's checksum) stops it
+                // too: that file is the welcome page on :80 (#63).
+                + &format!("__caddy_fail=0; __caddy_pkg=0; if ! declare -p __creates >/dev/null 2>&1 && [ -f {CADDYFILE} ] \
+                     && [ \"$(dpkg-query -W -f='${{Conffiles}}' caddy 2>/dev/null | awk -v f={CADDYFILE} '$1 == f {{ print $2 }}')\" \
+                     = \"$(md5sum < {CADDYFILE} | cut -d' ' -f1)\" ]; then __caddy_pkg=1; fi; \
+                     if [ -f {CADDYFILE} ] && [ \"$__caddy_pkg\" = 0 ]; then systemctl enable caddy >/dev/null 2>&1 || true; \
                      if ! systemctl is-active --quiet caddy || [ \"${{__caddy_restart:-0}}\" = 1 ]; \
                      then systemctl restart caddy && __caddy_did=1 || __caddy_fail=1; \
                      elif ! declare -p __creates >/dev/null 2>&1 \
@@ -3149,6 +3155,36 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             return;
         };
         assert_eq!(calls, "disable --now caddy\n");
+    }
+
+    #[test]
+    fn rollback_stops_caddy_when_the_packages_own_caddyfile_came_back() {
+        // #63: anvil installed caddy, so the backup was the package's welcome
+        // page on :80. dpkg knows that file's checksum; an operator's own
+        // Caddyfile differs and keeps serving. d41d…: md5 of the empty file.
+        let reload = module(|_| {}).reload_guard().reload;
+        let dpkg = |md5: &str| {
+            format!(
+                "dpkg-query() {{ printf ' %s {md5}\\n' \"$(dirname \"$(command -v systemctl)\")/Caddyfile\"; }}"
+            )
+        };
+        let Some(calls) = run_reload_of(&reload, &dpkg("d41d8cd98f00b204e9800998ecf8427e"), true)
+        else {
+            return;
+        };
+        assert_eq!(calls, "disable --now caddy\n");
+        let own = run_reload_of(&reload, &dpkg("0123456789abcdef0123456789abcdef"), true).unwrap();
+        assert!(
+            own.contains("enable caddy") && !own.contains("disable"),
+            "{own}"
+        );
+        // An apply never stops it: the Caddyfile there is anvil's.
+        let apply = format!(
+            "__creates=(); __reverts=(); {}",
+            dpkg("d41d8cd98f00b204e9800998ecf8427e")
+        );
+        let calls = run_reload_of(&reload, &apply, true).unwrap();
+        assert!(!calls.contains("disable"), "{calls}");
     }
 
     #[test]
