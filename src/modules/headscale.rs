@@ -496,6 +496,37 @@ impl HeadscaleModule {
         )
     }
 
+    /// Rollback, before anything is undone: the config it would restore must
+    /// pass the installed headscale's `configtest`. After an upgrade the
+    /// backup is the older package's file, and anvil does not downgrade the
+    /// package (#59). A copy named `.yaml` beside the config: headscale
+    /// tells the format by the extension and resolves relative paths from
+    /// the file's directory. Not beside a daemon still on the binary the
+    /// package replaced, which serves the database: the guarded reload
+    /// stops that one first and tests then. `configtest` migrates the database the file names,
+    /// as the validated reload after the restore would: floors first.
+    /// The engine runs the items' first hooks before this one, so pre-auth
+    /// keys are expired by then: the message says so.
+    fn rollback_precheck() -> String {
+        format!(
+            "\n# rollback (before files): the restored config must suit the installed headscale\n\
+             {raise}\
+             if [ -f {CONFIG_PATH}{BACKUP_SUFFIX} ] && command -v headscale >/dev/null 2>&1 \\\n\
+             \x20\x20 && {{ ! systemctl is-active --quiet headscale || {RUNS_INSTALLED}; }}; then\n\
+             \x20 __hs_bak=$(mktemp -p \"$(dirname {CONFIG_PATH})\" --suffix=.yaml .anvil-rollback-check.XXXXXX)\n\
+             \x20 cat {CONFIG_PATH}{BACKUP_SUFFIX} > \"$__hs_bak\" && chown headscale \"$__hs_bak\"\n\
+             \x20 __hs_rc=0\n\
+             \x20 {{ __hs_raise && {HS} configtest -c \"$__hs_bak\" >/dev/null 2>&1; }} || __hs_rc=1\n\
+             \x20 rm -f \"$__hs_bak\"\n\
+             \x20 if [ \"$__hs_rc\" != 0 ]; then\n\
+             \x20\x20 printf '{MARK_FAILED} headscale: rollback would restore a config the installed headscale rejects (written for another version); no file was changed, and pre-auth keys this rollback expired are issued again by the next apply\\n'\n\
+             \x20\x20 exit 1\n\
+             \x20 fi\n\
+             fi\n",
+            raise = Self::raise_fn(),
+        )
+    }
+
     /// `__hs_raise`: raise every database's floor in SERVED_PATH to the
     /// installed minor. Rollback's `configtest` runs it on whatever database
     /// the restored config names, which the record cannot tell; if that
@@ -598,7 +629,12 @@ impl HeadscaleModule {
         let (amd64, arm64) = (shell_escape(&amd64), shell_escape(&arm64));
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
         // pipe early and trips `pipefail` via SIGPIPE on the producer.
-        let detect = format!("headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1");
+        // A package dpkg left unpacked (an interrupted or failed install) is
+        // not installed, though the binary already answers with the version.
+        let detect = format!(
+            "headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1 \
+             && case \"$(dpkg-query -W -f='${{Status}}' headscale 2>/dev/null)\" in ''|*' ok installed') ;; *) false ;; esac"
+        );
         // Record the minor as started before dpkg runs: what it installs
         // migrates the database at its first start. With it, the served minor
         // the gate proved (`$__hs_old`, perhaps only from the running daemon,
@@ -636,7 +672,9 @@ impl HeadscaleModule {
              \x20 chmod 0755 {POLICY_RC}\n\
              fi\n\
              __hs_rc=0\n\
-             dpkg -i \"$__hs_tmp\" || apt-get -f install -y || __hs_rc=$?\n\
+             DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold \"$__hs_tmp\" </dev/null \\\n\
+             \x20 || DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Options::=--force-confold -f install -y </dev/null \\\n\
+             \x20 || __hs_rc=$?\n\
              if [ \"$__hs_own\" = 1 ]; then rm -f {POLICY_RC}; fi\n\
              rm -f \"$__hs_tmp\"\n\
              [ \"$__hs_rc\" = 0 ] || exit \"$__hs_rc\""
@@ -1154,8 +1192,8 @@ impl Module for HeadscaleModule {
         // Rollback has no change registers: restart headscale on the
         // restored files instead of leaving the old config served. The
         // reload drops the record before that restart (see `reload_script`).
-        let mut first =
-            "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\n".to_string();
+        let mut first = Self::rollback_precheck()
+            + "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\n";
         if self.podman() {
             // Stop while the Quadlet exists (ExecStop removes the container).
             first.push_str(&format!(
@@ -1441,6 +1479,104 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("INSTALLED") && !prc.exists(), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #59: config.yaml is a conffile anvil rewrote, so a newer package asks
+    /// which one to keep, on a stdin that is not there, and dpkg fails. Ours
+    /// is kept (anvil writes it right after); a package such a stop left
+    /// unconfigured is not installed, whatever `headscale version` prints.
+    #[test]
+    fn an_upgrade_never_stops_at_dpkgs_conffile_prompt() {
+        let c = module(|_| {}).install_command();
+        for want in [
+            "DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold \"$__hs_tmp\" </dev/null ",
+            "|| DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Options::=--force-confold -f install -y </dev/null ",
+            "|| __hs_rc=$?\n",
+        ] {
+            assert!(c.converge.contains(want), "missing {want:?}:\n{}", c.converge);
+        }
+        let half = |status: &str| {
+            std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "headscale() {{ echo {DEFAULT_VERSION}; }}; dpkg-query() {{ printf %s '{status}'; }}; {}",
+                    c.detect
+                ))
+                .status()
+                .unwrap()
+                .success()
+        };
+        // No package at all is a binary someone else installed: left alone.
+        // A held package is installed too.
+        assert_eq!(
+            [
+                "install ok installed",
+                "hold ok installed",
+                "install ok unpacked",
+                ""
+            ]
+            .map(half),
+            [true, true, false, true]
+        );
+    }
+
+    /// #59: after an upgrade the backup is the older package's config, which
+    /// the installed headscale may reject. Rollback finds that out before it
+    /// undoes anything, instead of leaving a config that cannot start.
+    #[test]
+    fn rollback_refuses_a_backup_the_installed_headscale_rejects() {
+        // GNU mktemp (`--suffix`), as on the hosts anvil manages.
+        if !std::process::Command::new("mktemp")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("anvil-hs-precheck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy();
+        let run = |backup: bool, configtest_rc: u8, old_daemon: bool| {
+            let bak = dir.join("config.yaml.anvil.bak");
+            let _ = std::fs::remove_file(&bak);
+            if backup {
+                std::fs::write(&bak, "x").unwrap();
+            }
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "( dpkg-query() {{ :; }}; command() {{ :; }}; chown() {{ :; }}\n\
+                     systemctl() {{ {old_daemon}; }}; readlink() {{ echo '/usr/bin/headscale (deleted)'; }}\n\
+                     runuser() {{ dirname \"$7\" > {d}/seen; return {configtest_rc}; }}\n{}\n)\necho RC=$?",
+                    HeadscaleModule::rollback_precheck()
+                        .replace(CONFIG_PATH, &format!("{d}/config.yaml"))
+                        .replace("/var/lib/anvil", &format!("{d}/anvil"))
+                ))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let refused = run(true, 1, false);
+        assert!(
+            refused.contains("FAILED: headscale: rollback would restore a config")
+                && refused.ends_with("RC=1\n"),
+            "{refused}"
+        );
+        // The copy sits beside the config: relative paths in it still resolve.
+        assert_eq!(std::fs::read_to_string(dir.join("seen")).unwrap().trim(), d);
+        assert_eq!(run(true, 0, false), "RC=0\n");
+        // A daemon still on the binary the package replaced serves the
+        // database: no configtest beside it (the guarded reload stops it first).
+        std::fs::remove_file(dir.join("seen")).unwrap();
+        assert_eq!(run(true, 1, true), "RC=0\n");
+        assert!(!dir.join("seen").exists());
+        // Nothing to restore (anvil created the config): nothing to test.
+        assert_eq!(run(false, 1, false), "RC=0\n");
+        // It runs before the daemon is touched and before any file is undone.
+        let rb = module(|_| {}).declaration().render_rollback();
+        let at = rb.find("rollback would restore a config").unwrap();
+        assert!(at < rb.find("# rollback:").unwrap(), "before files");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

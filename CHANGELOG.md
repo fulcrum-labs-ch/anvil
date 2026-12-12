@@ -458,6 +458,26 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   says so: upstream changed it and the pin needs a bump. Found by the
   acceptance run on a real host.
 
+- `[headscale]`: an upgrade no longer fails at dpkg's question about
+  `config.yaml` ("Modified since installation ... end of file on stdin at
+  conffile prompt"). anvil's file is kept and written right after. That
+  failure left the package unpacked while `headscale version` already
+  printed the new version, so the next apply reported it installed; such a
+  package now counts as not installed and is installed again. Found by a
+  real-host upgrade from 0.28.0 to 0.29.8 (#59).
+
+- `[headscale]`: `rollback` after an upgrade no longer leaves a config
+  the installed headscale cannot start with. The backup is the older
+  package's file; rollback now tests it with the installed headscale before
+  it restores any file and refuses with a clear message when it is rejected
+  (anvil does not downgrade the package). Found on a real host after an
+  upgrade from 0.28.0 to 0.29.8 (#59).
+
+- `[caddy]`: a rollback that brings back the package's own Caddyfile (anvil
+  installed caddy, so the backup was the welcome page on `:80`) now stops
+  and disables caddy instead of serving that page. An operator's own
+  Caddyfile differs from the packaged one and keeps serving (#63).
+
 - `[coding_agents]`: `build_cache_max` works with Cargo 1.100 and later.
   That Cargo keeps one directory per build unit, which cargo-sweep 0.8.0
   does not see: the run reported success and removed nothing. anvil now
