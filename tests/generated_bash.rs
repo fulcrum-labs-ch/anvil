@@ -904,8 +904,11 @@ fn registry_and_wrapped_rollback_scripts_parse_under_bash_n() {
     }
     scripts.extend(entries.iter().filter_map(|e| e.script.clone()));
     for script in scripts {
-        if let Err(err) = bash_parse_ok(&script) {
-            panic!("registry script failed bash -n:\n{err}\n---\n{script}");
+        // As sent, and as a step under the run lock and lease (#89).
+        for script in [run_locked(&script, RUN_LOCK_WAIT, "r1"), script] {
+            if let Err(err) = bash_parse_ok(&script) {
+                panic!("registry script failed bash -n:\n{err}\n---\n{script}");
+            }
         }
     }
 }

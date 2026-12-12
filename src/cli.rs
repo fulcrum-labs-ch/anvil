@@ -120,7 +120,7 @@ fn run_remote(
     let out = ssh::run(host, script, timeout);
     if out
         .as_ref()
-        .is_ok_and(|o| o.stdout.contains(registry::HELD))
+        .is_ok_and(|o| o.stdout.contains(&format!("FAILED: {}", registry::HELD)))
     {
         let mut leases = LEASES.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(i) = known(&leases) {
