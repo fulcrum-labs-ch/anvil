@@ -75,6 +75,12 @@ directory can fill the root filesystem. With `build_cache_max` set (whole
   agent's capped slice (`anvil-build-cache.timer`; the interval is fixed). A
   path is a Cargo project root, under `~/` (the agent's home) or absolute;
   one that does not exist yet is skipped. The cap is per project.
+- Cargo 1.100 and later keep one directory per build unit
+  (`target/<profile>/build/<package>/<hash>/`), which cargo-sweep 0.8.0
+  does not see. In the same run anvil removes those itself, whole and least
+  recently used first, until the project is under the cap; Cargo builds a
+  removed unit again when it is next needed. cargo-sweep still covers
+  projects built by an older toolchain.
 - turns incremental compilation off for `agent` (`CARGO_INCREMENTAL=0` in
   the login profile and the Orca server unit) and removes
   `target/*/incremental` on every run. cargo-sweep never removes that cache,
@@ -86,7 +92,8 @@ It is a **soft** cap. Leave headroom on the disk for all of these:
 | | |
 |---|---|
 | Between runs | a build can grow past the cap for up to 15 minutes |
-| Lands above the cap | cargo-sweep removes whole artifacts, oldest first by access time, and stops before the one that would take it below the cap: a run ends less than one artifact above it. It can skip a large old artifact and remove smaller newer ones instead |
+| Lands above the cap | with a toolchain before Cargo 1.100, cargo-sweep removes whole artifacts, oldest first by access time, and stops before the one that would take it below the cap: a run ends less than one artifact above it. It can skip a large old artifact and remove smaller newer ones instead. From Cargo 1.100 a run ends under the cap |
+| Build running | a profile directory with a build running (Cargo's build lock is held) keeps its build units for that run |
 | Not removed | the final binaries in `target/<profile>/` count toward the size but are never removed: set the cap well above them |
 | Incremental left on | a build started with `CARGO_INCREMENTAL=1`, or from a process that has neither the profile nor the Orca unit's environment, writes the cache again and a later run removes it. A project with a build running (Cargo's build lock is held) keeps its incremental cache for that run; cargo-sweep still runs on it |
 | Own `target-dir` | cargo-sweep follows the project's `.cargo/config.toml`; the incremental cache is only removed from `<project>/target` |

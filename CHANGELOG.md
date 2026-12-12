@@ -458,6 +458,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   says so: upstream changed it and the pin needs a bump. Found by the
   acceptance run on a real host.
 
+- `[coding_agents]`: `build_cache_max` works with Cargo 1.100 and later.
+  That Cargo keeps one directory per build unit, which cargo-sweep 0.8.0
+  does not see: the run reported success and removed nothing. anvil now
+  removes those units itself, least recently used first, until the project
+  is under the cap. Found by the acceptance run on a real host.
+
 - `[vector]`: the apt repository is verified against Vector's own signing
   key (`FBC8 3025 C7F2 6E39 DBCC DCD9 ED51 8768 DAA6 1968`), which upstream
   now signs it with instead of the shared Datadog key: a fresh install

@@ -521,8 +521,8 @@ grep -qx '  export CARGO_INCREMENTAL=0' /etc/profile.d/anvil-coding-agents.sh \
 as bash -c 'set -e; export CARGO_INCREMENTAL=0; mkdir -p ~/anvil-accept; cd ~/anvil-accept
 for p in over under; do [ -d $p ] || cargo new -q --vcs none $p; (cd $p && cargo build -q); done
 t=over/target/debug
-for i in $(seq 1 12); do x=$(printf "%016x" $i); mkdir -p $t/.fingerprint/junk$i-$x; : > $t/.fingerprint/junk$i-$x/x
-  touch -a -d "$i days ago" $t/.fingerprint/junk$i-$x/x; truncate -s 100M $t/deps/libjunk$i-$x.rlib; done
+for i in $(seq 1 12); do u=$t/build/junk$i/$(printf "%016x" $i); mkdir -p $u/fingerprint $u/out; : > $u/fingerprint/x
+  touch -a -d "$i days ago" $u/fingerprint/x; truncate -s 100M $u/out/libjunk$i.rlib; done
 mkdir -p $t/incremental/left-over; truncate -s 100M $t/incremental/left-over/x'
 sz() { du -sb --apparent-size "$h/anvil-accept/$1/target" | cut -f1; }
 # Cargo creates an empty incremental/ even with incremental off; the service removes it.
@@ -533,12 +533,15 @@ a=$(sz over) ua=$(sz under)
 [ ! -e "$h/anvil-accept/over/target/debug/incremental" ] && echo "ok: incremental cache removed" || { echo "FAIL: incremental cache still there"; rc=1; }
 echo "over: $b -> $a bytes (cap $cap); under: $ub -> $ua"
 [ "$ua" = "$ub" ] && echo "ok: project under the cap untouched" || { echo "FAIL: under-cap project changed"; rc=1; }
-# cargo-sweep 0.8.0 removes whole artifacts, oldest first, and stops before
-# the one that would take it below the cap: it ends less than one artifact above.
-[ "$a" -lt "$b" ] && [ "$a" -le $((cap + art)) ] && echo "ok: over-cap project within one artifact of the cap" || { echo "FAIL: over-cap project not swept to the cap"; rc=1; }
-d="$h/anvil-accept/over/target/debug/deps"
-[ ! -e "$d/libjunk12-$(printf '%016x' 12).rlib" ] && [ -e "$d/libjunk1-$(printf '%016x' 1).rlib" ] \
-  && echo "ok: oldest artifact gone, newest kept" || { echo "FAIL: not oldest-first"; rc=1; }
+# Cargo 1.100's layout (one directory per build unit), which cargo-sweep
+# 0.8.0 does not see: anvil removes whole units, least recently used first,
+# until the project is under the cap, so it ends less than one unit below.
+[ "$a" -le "$cap" ] && [ "$a" -gt $((cap - art)) ] && echo "ok: over-cap project just under the cap" || { echo "FAIL: over-cap project not swept to the cap"; rc=1; }
+d="$h/anvil-accept/over/target/debug/build"
+[ ! -e "$d/junk12/$(printf '%016x' 12)" ] && [ -e "$d/junk1/$(printf '%016x' 1)" ] \
+  && echo "ok: oldest unit gone, newest kept" || { echo "FAIL: not oldest-first"; rc=1; }
+as bash -c 'cd ~/anvil-accept/over && CARGO_INCREMENTAL=0 cargo build -q' \
+  && echo "ok: the swept project still builds" || { echo "FAIL: build after the sweep"; rc=1; }
 exit $rc
 CAEOF
 )

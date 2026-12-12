@@ -683,6 +683,9 @@ impl CodingAgentsModule {
              # Managed by anvil — do not edit by hand\n\
              # Brings each Cargo project's build directory down to build_cache_max:\n\
              # cargo-sweep removes the oldest build artifacts first (a soft cap).\n\
+             # Cargo 1.100 keeps one directory per build unit instead, which\n\
+             # cargo-sweep {SWEEP_VERSION} does not see: of those the least recently used\n\
+             # go, whole, until the project is under the cap.\n\
              # It never removes the incremental cache, so that goes first: anvil\n\
              # sets CARGO_INCREMENTAL=0 for this user, nothing should be using it.\n\
              # A build that still has it on holds Cargo's lock: skipped this run.\n\
@@ -695,6 +698,14 @@ impl CodingAgentsModule {
              \x20\x20 [ ! -d \"$i\" ] || flock -n \"${{i%/*}}/.cargo-lock\" rm -rf -- \"$i\" || :\n\
              \x20 done\n\
              \x20 (cd -- \"$d\" && cargo-sweep sweep --maxsize {max}B .) || rc=1\n\
+             \x20 t=$(du -sb -- \"$d/target\" 2>/dev/null | cut -f1)\n\
+             \x20 find \"$d/target\" -mindepth 6 -maxdepth 7 -type f -path '*/build/*/*/fingerprint/*' -printf '%A@ %h\\n' 2>/dev/null \\\n\
+             \x20\x20 | awk '{{ a = $1; sub(/^[^ ]+ /, \"\"); if (a + 0 > n[$0]) {{ n[$0] = a + 0; m[$0] = a }} }} END {{ for (u in m) print m[u], u }}' \\\n\
+             \x20\x20 | sort -n | while read -r _ f; do\n\
+             \x20\x20\x20 [ \"${{t:-0}}\" -gt {max} ] || break\n\
+             \x20\x20\x20 u=${{f%/fingerprint}}; s=$(du -sb -- \"$u\" | cut -f1)\n\
+             \x20\x20\x20 flock -n \"${{u%/build/*/*}}/.cargo-lock\" rm -rf -- \"$u\" && t=$((t - s)) || :\n\
+             \x20 done\n\
              done\n\
              exit \"$rc\"\n",
             dirs = dirs.join(" "),
@@ -1732,6 +1743,27 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         ] {
             std::fs::create_dir_all(ok.join(p)).unwrap();
         }
+        // Cargo 1.100: one directory per build unit, which cargo-sweep 0.8.0
+        // does not see. 400M each (sparse), 1.6G under a 1G cap; days since use.
+        let day = std::time::Duration::from_secs(86_400);
+        for (unit, age) in [
+            ("debug/build/a/1", 3),
+            ("debug/build/b/2", 1),
+            ("some-triple/release/build/c/3", 2),
+            ("busy/build/d/4", 9),
+        ] {
+            let u = ok.join(unit);
+            std::fs::create_dir_all(u.join("fingerprint")).unwrap();
+            std::fs::create_dir_all(u.join("out")).unwrap();
+            let big = std::fs::File::create(u.join("out/lib.rlib")).unwrap();
+            big.set_len(400 << 20).unwrap();
+            let used = std::time::SystemTime::now() - day * age;
+            for (f, at) in [("invoked.timestamp", used - day), ("lib-x", used)] {
+                let f = std::fs::File::create(u.join("fingerprint").join(f)).unwrap();
+                f.set_times(std::fs::FileTimes::new().set_accessed(at))
+                    .unwrap();
+            }
+        }
         // A running build holds Cargo's lock on its profile directory.
         let out = std::process::Command::new("bash")
             .args(["-c", "exec 9>\"$1\"; flock 9; bash -c \"$2\"", "bash"])
@@ -1746,6 +1778,12 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             left("some-triple/release/incremental"),
             left("debug/deps"),
             left("busy/incremental"),
+        );
+        let units = (
+            left("debug/build/a/1"),
+            left("debug/build/b/2"),
+            left("some-triple/release/build/c/3"),
+            left("busy/build/d/4"),
         );
         let calls = std::fs::read_to_string(home.join("calls")).unwrap();
         let h = home.display();
@@ -1763,6 +1801,11 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             kept,
             (false, false, true, true),
             "only an idle incremental cache goes"
+        );
+        assert_eq!(
+            units,
+            (false, true, false, true),
+            "least recently used first, down to the cap; never under a running build"
         );
     }
 
