@@ -16,7 +16,7 @@ disposable box and reinstall it after the run.
 
 ## Preconditions
 
-- **A fresh, disposable Debian 13 or Ubuntu 26.04 box** that nothing else
+- **A fresh, disposable Ubuntu 26.04 box** that nothing else
   depends on. Use the provider's plain image, not a box with your own config.
   You need the provider's web console in case SSH breaks.
 - **Key login on port 22** as `root` or as a user with passwordless sudo,
@@ -673,7 +673,7 @@ again.
 
 - **`[hetzner]`.** smoke.sh was its only real-host test. It needs a Hetzner
   server and token, and this script is provider-neutral.
-- **Debian 12 / Ubuntu 24.04.** The script does not refuse them, but the
-  release gate is Debian 13 + Ubuntu 26.04.
+- **Debian and Ubuntu 24.04.** The script does not refuse them, but the
+  release gate is Ubuntu 26.04. Debian is out of scope for now.
 - **The fail2ban/crowdsec ban path.** `[crowdsec]` is not in the CIS profile,
   and no step tries to get banned on purpose.

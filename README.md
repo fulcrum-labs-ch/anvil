@@ -7,7 +7,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2021-DEA584?logo=rust&logoColor=black" alt="Rust 2021">
-  <img src="https://img.shields.io/badge/Debian%2012%2B%20%C2%B7%20Ubuntu%2022.04%2B-A81D33?logo=debian&logoColor=white" alt="Debian 12 or newer, Ubuntu 22.04 or newer">
+  <img src="https://img.shields.io/badge/Ubuntu%2022.04%2B-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu 22.04 or newer">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/SSH%20only-no%20agent-2EA44F" alt="SSH only, no agent">
 </p>
@@ -44,7 +44,7 @@ none by itself establishes CIS certification or full benchmark compliance.
   (drift) and `rollback` are built in, not written per playbook.
 - **Compared with a hardening script or cloud-init:** safe to re-run, reports
   drift later, and can restore the files and settings it changed.
-- **Use something else if** your servers are not Debian or Ubuntu, you need
+- **Use something else if** your servers are not Ubuntu, you need
   general configuration management or app deployment, one config must give
   different hosts different modules (today: one config per role), or you need
   certified CIS compliance.
@@ -52,8 +52,9 @@ none by itself establishes CIS certification or full benchmark compliance.
 ## Requirements
 
 On **your machine** (the operator machine): Git, a Rust toolchain with Cargo,
-and an OpenSSH client. The **target server** must run Debian 12+ or Ubuntu
-22.04+. You need key-based SSH as root or as a user with passwordless sudo.
+and an OpenSSH client. The **target server** must run Ubuntu 22.04+.
+Debian is out of scope for now: its code paths are still there, but they
+are no longer tested. You need key-based SSH as root or as a user with passwordless sudo.
 For a password-only fresh VPS,
 [bootstrap key access first](docs/01_tutorial.md#1-get-key-access).
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/acceptance.sh — real-host acceptance test against an EXISTING,
-# DISPOSABLE Debian 13 / Ubuntu 26.04 box. It hardens the box for good: read
+# DISPOSABLE Ubuntu 26.04 box. It hardens the box for good: read
 # docs/design/acceptance.md (every step and what it does to the host) first.
 #
 #   scripts/acceptance.sh --dry-run root@203.0.113.10   # print every command, touch nothing

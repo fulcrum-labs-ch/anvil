@@ -1,4 +1,4 @@
-//! Fulcrum Anvil — a declarative Debian/Ubuntu server-hardening CLI.
+//! Fulcrum Anvil — a declarative Ubuntu server-hardening CLI.
 //!
 //! The crate is organized around a small declarative engine (`engine`): modules
 //! (`modules`) declare the files and commands they own, and the engine renders
