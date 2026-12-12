@@ -458,6 +458,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   says so: upstream changed it and the pin needs a bump. Found by the
   acceptance run on a real host.
 
+- `[vector]`: the apt repository is verified against Vector's own signing
+  key (`FBC8 3025 C7F2 6E39 DBCC DCD9 ED51 8768 DAA6 1968`), which upstream
+  now signs it with instead of the shared Datadog key: a fresh install
+  failed with `NO_PUBKEY`. A host that already has Vector gets the new
+  keyring on its next apply, without a reinstall. Found by the acceptance
+  run on a real host.
+
 - Two anvil runs against one host no longer interleave between their
   steps. A run that changes a host now holds it by a lease
   (`/var/lib/anvil/run.owner`) from its first changing step to its end.

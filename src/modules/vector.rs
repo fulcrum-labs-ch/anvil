@@ -30,13 +30,24 @@ pub const UNIT_PATH: &str = "/etc/systemd/system/vector.service";
 const KEYRING_PATH: &str = "/usr/share/keyrings/vector-archive-keyring.gpg";
 /// The pinned apt source referencing [`KEYRING_PATH`] via `signed-by=`.
 const APT_LIST_PATH: &str = "/etc/apt/sources.list.d/vector.list";
-/// Official Vector (Datadog) apt signing key.
-const SIGNING_KEY_URL: &str = "https://keys.datadoghq.com/DATADOG_APT_KEY_CURRENT.public";
+/// Official Vector apt signing key ("Vector Package Signing"): the repository
+/// is no longer signed with the shared Datadog key.
+const SIGNING_KEY_URL: &str = "https://install.datadoghq.com/vector/keys/vector-packages.asc";
 /// Primary fingerprint of that key. The dearmored key is verified against
 /// this pin before the source is trusted (#90.8).
-const SIGNING_KEY_FPR: &str = "5F1E256061D813B125E156E8E6266D4AC0962C7D";
+const SIGNING_KEY_FPR: &str = "FBC83025C7F26E39DBCCDCD9ED518768DAA61968";
 /// Official Vector apt repository layout: `<url> <suite> <component>`.
 const APT_REPO: &str = "https://apt.vector.dev/ stable vector-0";
+
+/// `0` when the keyring at `path` holds the pinned key. Read-only, so no
+/// gpg (it writes a keybox to list a key): the key's self-signature carries
+/// the primary fingerprint as raw bytes. The strict check is the converge's.
+fn key_present(path: &str) -> String {
+    format!(
+        "[ -n \"$(od -An -v -tx1 {} 2>/dev/null | tr -d ' \\n' | grep -io {SIGNING_KEY_FPR})\" ]",
+        crate::escape::shell_escape(path)
+    )
+}
 
 pub struct VectorModule {
     cfg: VectorSection,
@@ -307,24 +318,37 @@ impl VectorModule {
         )
     }
 
-    /// Install Vector from its official apt repository, pinned to the vendor
-    /// signing key via `signed-by=` — no vendor script is ever piped to a
-    /// shell. Bootstraps `curl`/`gnupg` first (a minimal image carries
-    /// neither), with dpkg lock-wait (R109) on every apt call.
-    fn install_command(&self) -> ManagedCommand {
+    /// The vendor signing key, verified against the pin. A command of its
+    /// own: a host that installed Vector under an earlier key gets this one
+    /// without a reinstall. Bootstraps `curl`/`gnupg` first (a minimal image
+    /// carries neither).
+    fn key_command(&self) -> ManagedCommand {
         ManagedCommand::new(
-            "install vector (keyring-pinned apt repo)",
-            "command -v vector >/dev/null 2>&1",
+            "vector apt signing key (pinned fingerprint)",
+            key_present(KEYRING_PATH),
             format!(
                 "command -v curl >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 || {{ {bootstrap}; }}\n\
                  install -d -m 0755 /usr/share/keyrings\n\
                  curl -fsSL {SIGNING_KEY_URL} | gpg --dearmor --yes -o {KEYRING_PATH}\n\
                  {key_check}\
-                 printf 'deb [signed-by={KEYRING_PATH}] {APT_REPO}\\n' > {APT_LIST_PATH}\n\
-                 chmod 0644 {KEYRING_PATH} {APT_LIST_PATH}\n\
-                 {install}",
+                 chmod 0644 {KEYRING_PATH}",
                 bootstrap = apt_install(&["curl", "gnupg"]),
                 key_check = apt_key_fingerprint_check(KEYRING_PATH, SIGNING_KEY_FPR, "vector"),
+            ),
+        )
+    }
+
+    /// Install Vector from its official apt repository, pinned to the key of
+    /// [`Self::key_command`] via `signed-by=` — no vendor script is ever piped
+    /// to a shell. dpkg lock-wait (R109) on every apt call.
+    fn install_command(&self) -> ManagedCommand {
+        ManagedCommand::new(
+            "install vector (keyring-pinned apt repo)",
+            "command -v vector >/dev/null 2>&1",
+            format!(
+                "printf 'deb [signed-by={KEYRING_PATH}] {APT_REPO}\\n' > {APT_LIST_PATH}\n\
+                 chmod 0644 {KEYRING_PATH} {APT_LIST_PATH}\n\
+                 {install}",
                 install = apt_install(&["vector"]),
             ),
         )
@@ -388,6 +412,7 @@ impl Module for VectorModule {
             ),
         };
         Declaration::new("vector")
+            .command(self.key_command())
             .command(self.install_command())
             .command(self.journal_access_command())
             .command(self.service_state_command())
@@ -669,8 +694,11 @@ mod tests {
         // #90.8: the dearmored key must match the pinned fingerprint
         // before the source or install run.
         let fpr = apply
-            .find("5F1E256061D813B125E156E8E6266D4AC0962C7D")
+            .find("'FBC83025C7F26E39DBCCDCD9ED518768DAA61968' ]; then")
             .expect("pinned vector key fingerprint");
+        assert!(apply.contains(
+            "curl -fsSL https://install.datadoghq.com/vector/keys/vector-packages.asc | gpg --dearmor"
+        ));
         assert!(
             apply[..fpr].contains("--show-keys") && fpr < install,
             "fingerprint check before install:\n{apply}"
@@ -681,6 +709,42 @@ mod tests {
         );
         assert!(apply.contains("apt-get -o DPkg::Lock::Timeout=600 update -qq"));
         assert!(apply.contains("apt-get -o DPkg::Lock::Timeout=600 install -y -- 'vector'"));
+    }
+
+    /// A host that installed Vector under an earlier key has `vector` but
+    /// the wrong keyring: the key is a command of its own, and its detect
+    /// only reads (gpg writes a keybox to list a key).
+    #[test]
+    fn a_keyring_without_the_pinned_key_is_drift_found_without_gpg() {
+        let decl = module(|_| {}).declaration();
+        let probe = decl.render_probe();
+        assert!(!probe.contains("gpg --") && probe.contains(&key_present(KEYRING_PATH)));
+        let apply = decl.render_apply();
+        let at = |s: &str| apply.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
+        assert!(at("gpg --dearmor") < at("command -v vector >/dev/null"));
+        // The detect, on real files.
+        let dir = std::env::temp_dir().join(format!("anvil-vector-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fpr: Vec<u8> = (0..20)
+            .map(|i| u8::from_str_radix(&SIGNING_KEY_FPR[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        std::fs::write(
+            dir.join("pinned"),
+            [b"\x99\n ".as_slice(), &fpr, b"\n\x00"].concat(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("other"), SIGNING_KEY_FPR.replace('F', "E")).unwrap();
+        let found = |f: &str| {
+            std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c"])
+                .arg(key_present(&dir.join(f).display().to_string()))
+                .status()
+                .unwrap()
+                .success()
+        };
+        let got = (found("pinned"), found("other"), found("missing"));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(got, (true, false, false));
     }
 
     #[test]
