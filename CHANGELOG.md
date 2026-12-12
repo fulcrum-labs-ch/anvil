@@ -457,7 +457,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   the upgrade, while its current rules are recorded. Limit: a port
   changed in the same apply as the upgrade is not cleaned, because the
   old rules were never recorded. A rule kept because sshd's listeners
-  could not be read also leaves the record, and stays open (#88).
+  could not be read also leaves the record, and stays open. A rule that
+  was already open when anvil recorded it is noted
+  (`/var/lib/anvil/caddy-ufw.before`), and a rollback of a config whose
+  sites are all public opens it again: the Caddyfile from before anvil
+  comes back and may serve that port. This includes a rule an earlier
+  anvil opened, since nothing tells the two apart (#88).
 
 - `[caddy]`: the public ports now open only after the new Caddyfile is
   validated and loaded, in every mode. Until now only a config with a

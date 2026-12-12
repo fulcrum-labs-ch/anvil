@@ -140,6 +140,7 @@ pub fn opens_public_ports(c: &CaddySection) -> bool {
 const LOADED_STAMP: &str = "/var/lib/anvil/caddy-loaded.sha256";
 /// The public ufw rules caddy opened, one `allow <port>/<proto>` a line
 /// (#88): a later config with other ports cannot name the old ones.
+/// Beside it, `.before`: those that were already open when recorded.
 const UFW_RECORD: &str = "/var/lib/anvil/caddy-ufw";
 /// The Caddyfile this module owns (Fixed Contract for drift/rollback).
 pub const CADDYFILE: &str = "/etc/caddy/Caddyfile";
@@ -714,9 +715,16 @@ impl CaddyModule {
                 format!(
                     "( for __r in {list}; do grep -qxF -- \"$__r\" {UFW_RECORD} 2>/dev/null || exit 1; done )"
                 ),
+                // A rule already there was open before caddy took it: noted,
+                // so a rollback gives it back (the opens come after this).
                 format!(
                     "mkdir -p \"$(dirname {UFW_RECORD})\"\n\
-                     for __r in {list}; do grep -qxF -- \"$__r\" {UFW_RECORD} 2>/dev/null || printf '%s\\n' \"$__r\" >> {UFW_RECORD}; done"
+                     __caddy_has=$(ufw show added 2>/dev/null) || __caddy_has=''\n\
+                     for __r in {list}; do\n\
+                     \x20 ! grep -qxF -- \"$__r\" {UFW_RECORD} 2>/dev/null || continue\n\
+                     \x20 if printf '%s\\n' \"$__caddy_has\" | grep -xF -- \"ufw $__r\" >/dev/null && ! grep -qxF -- \"$__r\" {UFW_RECORD}.before 2>/dev/null; then printf '%s\\n' \"$__r\" >> {UFW_RECORD}.before; fi\n\
+                     \x20 printf '%s\\n' \"$__r\" >> {UFW_RECORD}\n\
+                     done"
                 ),
             ));
             format!(
@@ -778,6 +786,26 @@ impl CaddyModule {
                 "$__caddy_rule",
                 Some("\"$__caddy_port\""),
             ),
+        )
+    }
+
+    /// Rollback of an all-public config: the Caddyfile that comes back is
+    /// the one from before anvil, so the rules that were open before caddy
+    /// recorded them are opened again; a port change may have closed them.
+    // shortcut: a rule an anvil without the record opened counts as open
+    // before; it is reopened too, as every rollback before #88 left it.
+    // The list outlives the rollback: the record still names its rules.
+    fn reopen_before() -> String {
+        format!(
+            "if [ -f {UFW_RECORD}.before ] && command -v ufw >/dev/null 2>&1; then\n\
+             __caddy_re='^allow [0-9]+/(tcp|udp)$'\n\
+             while IFS= read -r __caddy_rule <&7; do\n\
+             \x20 [[ \"$__caddy_rule\" =~ $__caddy_re ]] || continue\n\
+             \x20 if ! ufw show added 2>/dev/null | grep -xF -- \"ufw $__caddy_rule\" >/dev/null; then\n\
+             \x20\x20 ufw $__caddy_rule >/dev/null; printf 'CHANGED: firewall reopened %s (caddy rollback)\\n' \"$__caddy_rule\"\n\
+             \x20 fi\n\
+             done 7< {UFW_RECORD}.before\n\
+             fi\n"
         )
     }
 
@@ -1046,7 +1074,10 @@ impl Module for CaddyModule {
                 {
                     close
                 } else {
-                    format!("\nif grep -qsF '@anvil_offnet' {CADDYFILE}; then{close}fi\n")
+                    format!(
+                        "\nif grep -qsF '@anvil_offnet' {CADDYFILE}; then{close}else\n{}fi\n",
+                        Self::reopen_before()
+                    )
                 },
             )
             .rollback_script(self.removal_drops_tailnet_rules());
@@ -1759,6 +1790,103 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
                 .expect("record")
                 < apply.find("ufw allow 443/tcp >/dev/null").expect("open")
         );
+    }
+
+    #[test]
+    fn a_rollback_reopens_what_was_open_before_caddy_took_the_port() {
+        // #88: `https_port = 8443` on a host whose own Caddyfile served it,
+        // then 443, then rollback: the file that comes back needs its port.
+        let dir = std::env::temp_dir().join(format!("anvil-caddy-before-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |f: &str| dir.join(f).to_string_lossy().into_owned();
+        let run = |body: String| {
+            let script = format!(
+                "U={u}\nufw() {{ if [ \"$1 $2\" = 'show added' ]; then cat \"$U\"; \
+                 elif [ \"$1\" = delete ]; then shift; grep -vxF -- \"ufw $*\" \"$U\" > \"$U.t\" || true; mv \"$U.t\" \"$U\"; \
+                 else grep -qxF -- \"ufw $*\" \"$U\" || echo \"ufw $*\" >> \"$U\"; fi; }}\n\
+                 ss() {{ echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))'; }}\n\
+                 systemctl() {{ return 1; }}\nsshd() {{ echo 'port 22'; }}\n{{ {body}\n}} >/dev/null\n",
+                u = shell_escape(&at("ufw")),
+            )
+            .replace(UFW_RECORD, &at("caddy-ufw"))
+            .replace(CADDYFILE, &at("Caddyfile"));
+            let out = std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", &script])
+                .env("ANVIL_STATE_DIR", &dir)
+                .env_remove("SSH_CONNECTION")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut rules: Vec<String> = std::fs::read_to_string(at("ufw"))
+                .unwrap()
+                .lines()
+                .map(|l| l.trim_start_matches("ufw ").to_string())
+                .collect();
+            rules.sort_unstable();
+            rules
+        };
+        let apply = |m: &CaddyModule| {
+            let mut s = String::new();
+            for c in m.record_commands() {
+                s.push_str(&format!(
+                    "if ! {{ {}; }}; then\n{}\nfi\n",
+                    c.detect, c.converge
+                ));
+            }
+            s.push_str(&m.deferred_ufw_adds());
+            s.push_str(&m.close_recorded(&m.public_rules()));
+            run(s)
+        };
+        let rollback =
+            |m: &CaddyModule| run(m.declaration().rollback_first.expect("rollback_first"));
+        let on = |port: u16| module(move |c| c.https_port = port);
+        let public = "a.example {\n\treverse_proxy 127.0.0.1:1\n}\n";
+
+        std::fs::write(at("ufw"), "ufw allow 8443/tcp\n").unwrap();
+        std::fs::write(at("Caddyfile"), public).unwrap();
+        assert_eq!(
+            apply(&on(8443)),
+            ["allow 80/tcp", "allow 8443/tcp", "allow 8443/udp"]
+        );
+        // The move closes both: caddy serves the port, whoever opened it.
+        assert_eq!(
+            apply(&on(443)),
+            ["allow 443/tcp", "allow 443/udp", "allow 80/tcp"]
+        );
+        // Back comes the rule that was there before, not the one caddy added.
+        assert_eq!(
+            rollback(&on(443)),
+            [
+                "allow 443/tcp",
+                "allow 443/udp",
+                "allow 80/tcp",
+                "allow 8443/tcp"
+            ]
+        );
+        // Nothing to do a second time, and nothing but a rule reaches ufw.
+        std::fs::write(
+            at("caddy-ufw.before"),
+            "allow 8443/tcp\nallow 22\nlimit 9/tcp\n",
+        )
+        .unwrap();
+        assert_eq!(rollback(&on(443)).len(), 4);
+
+        // Fail closed: a fenced Caddyfile on disk, or a config with a
+        // tailnet site, reopens nothing.
+        std::fs::write(at("ufw"), "ufw allow 443/tcp\n").unwrap();
+        std::fs::write(at("Caddyfile"), module(mixed).caddyfile()).unwrap();
+        assert!(rollback(&on(443)).iter().all(|r| r.contains("tailscale0")));
+        std::fs::write(at("Caddyfile"), public).unwrap();
+        std::fs::write(at("ufw"), "ufw allow 443/tcp\n").unwrap();
+        assert!(rollback(&module(mixed))
+            .iter()
+            .all(|r| r.contains("tailscale0")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
