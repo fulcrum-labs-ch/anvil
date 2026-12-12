@@ -852,13 +852,92 @@ pub const RUN_LOCK_WAIT: u32 = 240;
 /// shell exits: a killed run leaves nothing to clean up.
 /// shortcut: a background child that inherits fd 8 holds the lock on; the
 /// bounded wait and the file named in the message are the way out.
-pub fn run_locked(script: &str, wait: u32) -> String {
+///
+/// The lock covers one script; a run is several. Between them the host is
+/// held by a lease (#89): `run`, the id of this run, and the time of its
+/// last step, in `run.owner` beside the lock. A step that meets another
+/// run's live lease waits for it within `wait`, then fails with [`HELD`]
+/// before its script runs, as does one that cannot write its own. The
+/// lease is renewed when the script ends,
+/// however it ends, and dropped by [`render_release`]; a run that died
+/// frees the host [`RUN_LEASE`] seconds after its last step.
+/// shortcut: a renewal that fails after the script is not reported (the
+/// step is done; the lease then counts from its start).
+/// shortcut: a run idle longer than the lease between two steps can lose
+/// the host to another; a lock held by a live ssh session would need no
+/// such age, once that can be tried on real hosts.
+pub fn run_locked(script: &str, wait: u32, run: &str) -> String {
+    let id = shell_escape(run);
     format!(
         "__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"\n\
          {{ mkdir -p \"${{__l%/*}}\" && (umask 077 && : >> \"$__l\") && chmod 600 \"$__l\" && exec 8>>\"$__l\"; }} || {{ printf 'FAILED: cannot open %s\\n' \"$__l\"; exit 1; }}\n\
          flock -w {wait} 8 || {{ printf 'FAILED: another anvil run holds %s (waited {wait}s)\\n' \"$__l\"; exit 1; }}\n\
-         {script}"
+         __o=\"${{__l%/*}}/run.owner\"\n\
+         # True while another run's lease is live. The file is host data:\n\
+         # anything but \"<id> <seconds>\", not in the future, is no lease.\n\
+         __held() {{\n\
+         \x20 local i t n\n\
+         \x20 {{ IFS=' ' read -r i t < \"$__o\"; }} 2>/dev/null || return 1\n\
+         \x20 [ \"$i\" != {id} ] || return 1\n\
+         \x20 case \"$t\" in ''|0*|*[!0-9]*|????????????*) return 1 ;; esac\n\
+         \x20 n=$(date +%s)\n\
+         \x20 [ \"$t\" -le \"$n\" ] && [ $((n - t)) -lt {RUN_LEASE} ]\n\
+         }}\n\
+         __own() {{ {{ printf '%s %s\\n' {id} \"$(date +%s)\" > \"$__o\"; }} 2>/dev/null; }}\n\
+         # One bound for the lock and the lease together: `wait` seconds from\n\
+         # the start of this shell, the slept seconds counted with them.\n\
+         __w=0\n\
+         __left() {{ local e=$SECONDS; [ \"$e\" -ge \"$__w\" ] || e=$__w; e=$(({wait} - e)); [ \"$e\" -gt 0 ] || e=0; printf '%s' \"$e\"; }}\n\
+         while __held; do\n\
+         \x20 __s=$(__left)\n\
+         \x20 [ \"$__s\" -gt 0 ] || {{ printf 'FAILED: %s (waited {wait}s; a run that stopped frees the host {RUN_LEASE}s after its last step)\\n' {held}; exit 1; }}\n\
+         \x20 [ \"$__s\" -le 5 ] || __s=5\n\
+         \x20 flock -u 8; sleep \"$__s\"; __w=$((__w + __s))\n\
+         \x20 flock -w \"$(__left)\" 8 || {{ printf 'FAILED: %s (waited {wait}s; it holds %s)\\n' {held} \"$__l\"; exit 1; }}\n\
+         done\n\
+         __own || {{ printf 'FAILED: cannot write %s\\n' \"$__o\"; exit 1; }}\n\
+         set +e\n\
+         (\n\
+         {RUN_BODY}\n\
+         {script}\n\
+         )\n\
+         __rc=$?\n\
+         __own\n\
+         exit \"$__rc\"\n",
+        held = shell_escape(HELD),
     )
+}
+
+/// Seconds a run's lease on a host lasts after its last step (#89). Shorter
+/// than [`RUN_LOCK_WAIT`]: a run that was interrupted costs the next one a
+/// pause, not a refusal.
+pub const RUN_LEASE: u32 = 120;
+
+/// In the `FAILED:` line of a step refused because another run's lease on
+/// the host stayed live for the whole wait.
+pub const HELD: &str = "another anvil run is working on this host";
+
+/// The line before the script in [`run_locked`]: what precedes it is the
+/// lock and the lease.
+pub const RUN_BODY: &str = "# anvil-run: body";
+
+/// Drop the lease of `run` on the host, if it is still that run's: the
+/// last step of a run that changed the host. Best effort: a lease that is
+/// left expires.
+pub fn render_release(run: &str) -> String {
+    let mut s = prologue("release");
+    s.push_str(&format!(
+        "__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"\n\
+         if [ -f \"$__l\" ] && exec 8>>\"$__l\" && flock -w 10 8; then\n\
+         \x20 __i=''\n\
+         \x20 {{ IFS=' ' read -r __i __t < \"${{__l%/*}}/run.owner\"; }} 2>/dev/null || true\n\
+         \x20 [ \"$__i\" != {id} ] || rm -f \"${{__l%/*}}/run.owner\"\n\
+         fi\n\
+         printf '%s\\n' {done}\n",
+        id = shell_escape(run),
+        done = shell_escape(DONE),
+    ));
+    s
 }
 
 /// Run a rollback script in a subshell and print [`DONE`] only after it
@@ -890,7 +969,7 @@ mod tests {
 
     #[test]
     fn a_mutating_script_runs_under_the_host_run_lock() {
-        let s = run_locked("echo ran\n", 7);
+        let s = run_locked("echo ran\n", 7, "r1");
         let lock = s.find("flock -w 7 8").expect("bounded wait on fd 8");
         assert!(s.find("exec 8>").unwrap() < lock);
         assert!(lock < s.find("echo ran").unwrap(), "lock before the script");
@@ -926,7 +1005,7 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        let o = run(&run_locked("echo ran\n", 1));
+        let o = run(&run_locked("echo ran\n", 1, "r1"));
         assert_eq!(String::from_utf8_lossy(&o.stdout), "ran\n");
         // Another run holds it: wait, then fail loudly, never run.
         let mut holder = std::process::Command::new("bash")
@@ -946,11 +1025,200 @@ mod tests {
             &mut line,
         )
         .unwrap();
-        let o = run(&run_locked("echo ran\n", 1));
+        let o = run(&run_locked("echo ran\n", 1, "r1"));
         holder.wait().unwrap();
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(!o.status.success() && !out.contains("ran\n"), "{out}");
         assert!(out.contains("FAILED: another anvil run holds"), "{out}");
+    }
+
+    /// Runs a locked step for real in `dir`. No `flock` (macOS has none);
+    /// the clock is the file `clock`, and `sleep` moves it on.
+    fn step(dir: &Path, script: &str) -> (bool, String) {
+        let clock = dir.join("clock");
+        let s = format!(
+            "flock() {{ :; }}\ndate() {{ cat {c}; }}\n\
+             sleep() {{ echo $(( $(cat {c}) + $1 )) > {c}; }}\n{script}",
+            c = shell_escape(&clock.to_string_lossy())
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &s])
+            .env("ANVIL_STATE_DIR", dir)
+            .output()
+            .unwrap();
+        // Nothing of the lease reaches stderr, which leads a failure's reason.
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    #[test]
+    fn a_step_stops_before_its_script_when_the_host_cannot_be_held() {
+        // #89: a lease that cannot be written (a full disk) is no lease;
+        // and a lock lost while waiting for a lease is the same refusal.
+        let dir = std::env::temp_dir().join(format!("anvil-lease-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("run.owner")).unwrap();
+        std::fs::write(dir.join("clock"), "1000\n").unwrap();
+        let (ok, out) = step(&dir, &run_locked("echo ran\n", 0, "run-a"));
+        assert!(
+            !ok && out.starts_with("FAILED: cannot write ") && !out.contains("ran\n"),
+            "{out}"
+        );
+
+        std::fs::remove_dir(dir.join("run.owner")).unwrap();
+        std::fs::write(dir.join("run.owner"), "run-b 1000\n").unwrap();
+        let again =
+            "flock() { [ \"$1\" = -u ] || { __n=$((${__n:-0} + 1)); [ \"$__n\" -lt 2 ]; }; }\n";
+        let s = run_locked("echo ran\n", 20, "run-a").replacen(
+            "flock -w",
+            &format!("{again}flock -w"),
+            1,
+        );
+        let (ok, out) = step(&dir, &s);
+        assert!(
+            !ok && out.starts_with(&format!("FAILED: {HELD} (")) && !out.contains("ran\n"),
+            "{out}"
+        );
+
+        // The script keeps its own errexit inside the lease, and the lease
+        // is renewed however it ends.
+        std::fs::remove_file(dir.join("run.owner")).unwrap();
+        let (ok, out) = step(&dir, &run_locked("set -e\nfalse\necho ran\n", 0, "run-a"));
+        assert!(!ok && out.is_empty(), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("run.owner")).unwrap(),
+            "run-a 1005\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wait_for_a_lease_ends_with_the_lock_wait() {
+        // Half of `--timeout` at most: a refusal must reach the client
+        // before it gives up, or the script would run after the failure
+        // was reported. Real clock and real sleep; only `flock` is stubbed.
+        let dir = std::env::temp_dir().join(format!("anvil-lease-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(dir.join("run.owner"), format!("run-b {now}\n")).unwrap();
+        let started = std::time::Instant::now();
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &format!("flock() {{ :; }}\n{}", run_locked("echo ran\n", 2, "run-a")),
+            ])
+            .env("ANVIL_STATE_DIR", &dir)
+            .output()
+            .unwrap();
+        let took = started.elapsed().as_secs();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.status.success() && text.contains(HELD) && !text.contains("ran\n"),
+            "{text}"
+        );
+        assert!((2..5).contains(&took), "waited {took}s for a 2s bound");
+        // Each new try for the lock gets what is left of the bound, not all of it.
+        let s = run_locked("echo ran\n", 2, "run-a");
+        assert!(s.contains("flock -w \"$(__left)\" 8"), "{s}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_holds_the_host_between_its_steps() {
+        // #89: the lock covers one script, the lease the run.
+        let dir = std::env::temp_dir().join(format!("anvil-lease-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |t: u32| std::fs::write(dir.join("clock"), format!("{t}\n")).unwrap();
+        let owner = || std::fs::read_to_string(dir.join("run.owner")).unwrap_or_default();
+        let a = |wait| run_locked("echo ran-a\n", wait, "run-a");
+        let b = |wait| run_locked("echo ran-b\n", wait, "run-b");
+
+        // A fresh host, then the run's own next step.
+        at(1000);
+        assert_eq!(step(&dir, &a(0)), (true, "ran-a\n".into()));
+        assert_eq!(owner(), "run-a 1000\n");
+        at(1050);
+        assert_eq!(step(&dir, &a(0)), (true, "ran-a\n".into()));
+        assert_eq!(owner(), "run-a 1050\n");
+
+        // Another run meets the live lease: its script never runs, and
+        // the lease stays the first run's.
+        at(1060);
+        let (ok, out) = step(&dir, &b(20));
+        assert!(!ok && !out.contains("ran-b"), "{out}");
+        assert!(
+            out.starts_with(&format!("FAILED: {HELD} (waited 20s")),
+            "{out}"
+        );
+        assert_eq!(owner(), "run-a 1050\n");
+        // The record of a combined step is refused with it.
+        let e = Entry::new(&Declaration::new("demo"), "app");
+        let both = record_then_apply(&[&e], Path::new("h.toml"), "echo APPLIED");
+        at(1060);
+        let (ok, out) = step(&dir, &run_locked(&both, 0, "run-b"));
+        assert!(
+            !ok && !out.contains("APPLIED") && !out.contains(DONE),
+            "{out}"
+        );
+        assert!(!dir.join("applied").exists());
+
+        // It waits for a lease that runs out: an interrupted run costs a
+        // pause, and its own next step is then the one refused.
+        at(1060);
+        let wait = RUN_LEASE + 10;
+        assert_eq!(step(&dir, &b(wait)), (true, "ran-b\n".into()));
+        let taken = owner();
+        assert!(taken.starts_with("run-b "), "{taken}");
+        let (ok, out) = step(&dir, &a(0));
+        assert!(!ok && !out.contains("ran-a"), "{out}");
+
+        // A lease is as old as the end of the last step, however that
+        // step ended: a long one does not let another run in behind it.
+        at(5000);
+        let long = format!(
+            "echo {} > {}; exit 3\n",
+            5000 + RUN_LEASE * 3,
+            dir.join("clock").display()
+        );
+        let (ok, _) = step(&dir, &run_locked(&long, 0, "run-b"));
+        assert!(!ok);
+        assert_eq!(owner(), format!("run-b {}\n", 5000 + RUN_LEASE * 3));
+        let (ok, out) = step(&dir, &a(0));
+        assert!(!ok && out.contains(HELD), "{out}");
+
+        // Released by its run only.
+        step(&dir, &render_release("run-a"));
+        assert!(owner().starts_with("run-b "));
+        let (ok, out) = step(&dir, &render_release("run-b"));
+        assert!(ok && completed(true, &out) && owner().is_empty(), "{out}");
+        assert_eq!(step(&dir, &a(0)), (true, "ran-a\n".into()));
+        step(&dir, &render_release("run-a"));
+        assert!(step(&dir, &render_release("run-a")).0, "nothing to release");
+
+        // The file is host data: nothing in it may lock the host out.
+        at(9000);
+        for junk in [
+            "",
+            "run-x\n",
+            "run-x soon\n",
+            "run-x 9999\n",
+            "run-x 08990\n",
+            "run-x 999999999999999999999999\n",
+            "run-x 8990; reboot\n",
+            "run-x 8990",
+        ] {
+            std::fs::write(dir.join("run.owner"), junk).unwrap();
+            assert_eq!(step(&dir, &a(0)), (true, "ran-a\n".into()), "{junk:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

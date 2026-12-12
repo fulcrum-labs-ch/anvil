@@ -447,6 +447,18 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- Two anvil runs against one host no longer interleave between their
+  steps. A run that changes a host now holds it by a lease
+  (`/var/lib/anvil/run.owner`) from its first changing step to its end.
+  Another run waits for the lease within the usual lock wait, then fails
+  with `another anvil run is working on this host` and sends that host
+  nothing further. An interrupted run (Ctrl-C, a lost connection) leaves
+  its lease, which expires 120 s after its last step: the next run
+  pauses for up to that long (or is refused, when half of `--timeout`
+  is shorter). A run that ends in a reboot cannot drop its lease either.
+  Limits: a run idle longer than 120 s between two steps can lose the
+  host to another run; an older anvil ignores the lease (#89).
+
 - `[caddy]`: changing `http_port` or `https_port` now closes the ufw
   rules of the old port. anvil records the public rules Caddy opened on
   the host (`/var/lib/anvil/caddy-ufw`) and closes recorded rules the

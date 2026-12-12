@@ -322,9 +322,15 @@ probes are not recorded.
   sharing one script is load-bearing: the remote shell outlives a killed
   ssh, so a separate apply waiting without a bound could run after its
   timeout was reported failed, while one refused after its record would
-  leave the new rollback recorded for the old config. Probes, listings and
-  registry steps take no run lock, so two runs can still interleave between
-  their ssh calls; a lock held across a whole apply is out of scope here.
+  leave the new rollback recorded for the old config. Between the ssh
+  calls of one run the host is held by a lease in
+  `/var/lib/anvil/run.owner` (the run's id and the time of its last step,
+  renewed when each script ends): another run waits for it, then is
+  refused. It expires 120 s after the last step, so an interrupted run
+  costs the next one a pause. Limits: a run idle for longer than that
+  between two steps can lose the host and is then refused itself; probes
+  and listings take neither lock nor lease; an anvil from before the lease
+  ignores it.
 - **What is stored.** The config and the apply script are never written to
   the host. `rollback.sh` is stored for every remote module, root-only, next
   to the files that already hold the same names (domains, accounts, project

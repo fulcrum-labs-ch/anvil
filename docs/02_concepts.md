@@ -93,6 +93,14 @@ half: the host records and converges, or does neither. When the answer is
 lost that way, anvil reports the module as `outcome unknown`: check the
 host before a re-run.
 
+Between the scripts of one run the host is held by a lease:
+`/var/lib/anvil/run.owner` names the run and the time of its last step.
+Another run that meets a live lease waits for it within the same bound,
+then fails with `another anvil run is working on this host` and sends
+nothing further to that host. A run drops its lease when it ends. A run
+that was interrupted leaves it, and it expires 120 s after that run's
+last step: the next run pauses for that long, then proceeds.
+
 `/var/lib/anvil/applied/<module>/` (root-only) records which modules `apply`
 reached on this host: `meta` (anvil version, time, class, config file name,
 a fingerprint of the module's rollback) and that rollback as `rollback.sh`.
