@@ -649,6 +649,7 @@ fn registry_record_replaces_entries_and_delete_needs_the_same_hash() {
     };
     use std::path::Path;
     if !ready() {
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let state = format!("{}/state", scratch("registry"));
@@ -742,6 +743,7 @@ fn registry_record_replaces_entries_and_delete_needs_the_same_hash() {
 fn wrapped_rollback_prints_done_only_after_the_script_returned_zero() {
     use fulcrum_anvil::registry::{rollback_completed, wrap_rollback};
     if !ready() {
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let state = scratch("wrap");
@@ -872,6 +874,7 @@ fn registry_list_reports_every_entry_and_survives_hostile_names() {
     use fulcrum_anvil::registry::{completed, parse_list, render_list, render_record, Entry};
     use std::path::Path;
     if !ready() {
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let state = format!("{}/state", scratch("list"));
@@ -966,6 +969,7 @@ fn stored_rollbacks_run_only_when_trusted_and_unchanged() {
     };
     use std::path::Path;
     if !ready() {
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let dir = scratch("run");
@@ -1053,6 +1057,7 @@ fn registry_items_are_recorded_listed_kept_and_staged_ones_discarded() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     if !ready() {
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let state = format!("{}/state", scratch("items"));
@@ -1260,6 +1265,7 @@ fn an_item_is_shown_run_and_forgotten_by_itself() {
     };
     use std::path::Path;
     if !ready() {
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     let state = format!("{}/state", scratch("item-steps"));
@@ -1403,6 +1409,7 @@ fn a_record_lists_what_its_parts_own() {
     use fulcrum_anvil::registry::{completed, render_record, Entry};
     use std::path::Path;
     if !ready() {
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     // #51: a ufw rule's rollback reads these lines to see who else needs it.
@@ -1438,6 +1445,7 @@ fn a_failing_record_check_refuses_the_whole_record_step() {
     use fulcrum_anvil::registry::{completed, parse_listing, render_list, render_record, Entry};
     use std::path::Path;
     if !ready() {
+        skip_or_fail("needs bash + GNU stat");
         return;
     }
     // #51: a module's own check runs before anything is written.
