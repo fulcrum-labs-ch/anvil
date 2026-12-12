@@ -469,7 +469,7 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 - `[headscale]`: `rollback` after an upgrade no longer leaves a config
   the installed headscale cannot start with. The backup is the older
   package's file; rollback now tests it with the installed headscale before
-  it undoes anything and refuses with a clear message when it is rejected
+  it restores any file and refuses with a clear message when it is rejected
   (anvil does not downgrade the package). Found on a real host after an
   upgrade from 0.28.0 to 0.29.8 (#59).
 

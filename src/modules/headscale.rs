@@ -502,18 +502,20 @@ impl HeadscaleModule {
     /// package (#59). A copy named `.yaml`: headscale tells the format by
     /// the extension. `configtest` migrates the database the file names,
     /// as the validated reload after the restore would: floors first.
+    /// The engine runs the items' first hooks before this one, so pre-auth
+    /// keys are expired by then: the message says so.
     fn rollback_precheck() -> String {
         format!(
             "\n# rollback (before files): the restored config must suit the installed headscale\n\
              {raise}\
              if [ -f {CONFIG_PATH}{BACKUP_SUFFIX} ] && command -v headscale >/dev/null 2>&1; then\n\
              \x20 __hs_bak=$(mktemp --suffix=.yaml)\n\
-             \x20 cat {CONFIG_PATH}{BACKUP_SUFFIX} > \"$__hs_bak\" && chmod 0644 \"$__hs_bak\"\n\
+             \x20 cat {CONFIG_PATH}{BACKUP_SUFFIX} > \"$__hs_bak\" && chown headscale \"$__hs_bak\"\n\
              \x20 __hs_rc=0\n\
              \x20 {{ __hs_raise && {HS} configtest -c \"$__hs_bak\" >/dev/null 2>&1; }} || __hs_rc=1\n\
              \x20 rm -f \"$__hs_bak\"\n\
              \x20 if [ \"$__hs_rc\" != 0 ]; then\n\
-             \x20\x20 printf '{MARK_FAILED} headscale: rollback would restore a config the installed headscale %s rejects (written for another version); nothing was changed\\n' \"$(headscale version 2>/dev/null | head -n1)\"\n\
+             \x20\x20 printf '{MARK_FAILED} headscale: rollback would restore a config the installed headscale %s rejects (written for another version); no file was changed, and pre-auth keys this rollback expired are issued again by the next apply\\n' \"$(headscale version 2>/dev/null | head -n1)\"\n\
              \x20\x20 exit 1\n\
              \x20 fi\n\
              fi\n",
@@ -1532,7 +1534,7 @@ mod tests {
             let out = std::process::Command::new("bash")
                 .arg("-c")
                 .arg(format!(
-                    "( dpkg-query() {{ :; }}; command() {{ :; }}; runuser() {{ echo CONFIGTEST; return {configtest_rc}; }}\n{}\n)\necho RC=$?",
+                    "( dpkg-query() {{ :; }}; command() {{ :; }}; chown() {{ :; }}; runuser() {{ echo CONFIGTEST; return {configtest_rc}; }}\n{}\n)\necho RC=$?",
                     HeadscaleModule::rollback_precheck()
                         .replace(CONFIG_PATH, &format!("{d}/config.yaml"))
                         .replace("/var/lib/anvil", &format!("{d}/anvil"))
