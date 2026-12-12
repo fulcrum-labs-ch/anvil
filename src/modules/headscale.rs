@@ -496,6 +496,31 @@ impl HeadscaleModule {
         )
     }
 
+    /// Rollback, before anything is undone: the config it would restore must
+    /// pass the installed headscale's `configtest`. After an upgrade the
+    /// backup is the older package's file, and anvil does not downgrade the
+    /// package (#59). A copy named `.yaml`: headscale tells the format by
+    /// the extension. `configtest` migrates the database the file names,
+    /// as the validated reload after the restore would: floors first.
+    fn rollback_precheck() -> String {
+        format!(
+            "\n# rollback (before files): the restored config must suit the installed headscale\n\
+             {raise}\
+             if [ -f {CONFIG_PATH}{BACKUP_SUFFIX} ] && command -v headscale >/dev/null 2>&1; then\n\
+             \x20 __hs_bak=$(mktemp --suffix=.yaml)\n\
+             \x20 cat {CONFIG_PATH}{BACKUP_SUFFIX} > \"$__hs_bak\" && chmod 0644 \"$__hs_bak\"\n\
+             \x20 __hs_rc=0\n\
+             \x20 {{ __hs_raise && {HS} configtest -c \"$__hs_bak\" >/dev/null 2>&1; }} || __hs_rc=1\n\
+             \x20 rm -f \"$__hs_bak\"\n\
+             \x20 if [ \"$__hs_rc\" != 0 ]; then\n\
+             \x20\x20 printf '{MARK_FAILED} headscale: rollback would restore a config the installed headscale %s rejects (written for another version); nothing was changed\\n' \"$(headscale version 2>/dev/null | head -n1)\"\n\
+             \x20\x20 exit 1\n\
+             \x20 fi\n\
+             fi\n",
+            raise = Self::raise_fn(),
+        )
+    }
+
     /// `__hs_raise`: raise every database's floor in SERVED_PATH to the
     /// installed minor. Rollback's `configtest` runs it on whatever database
     /// the restored config names, which the record cannot tell; if that
@@ -1161,8 +1186,8 @@ impl Module for HeadscaleModule {
         // Rollback has no change registers: restart headscale on the
         // restored files instead of leaving the old config served. The
         // reload drops the record before that restart (see `reload_script`).
-        let mut first =
-            "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\n".to_string();
+        let mut first = Self::rollback_precheck()
+            + "\n# rollback: restart headscale on the restored config\n__hs_rollback=1\n";
         if self.podman() {
             // Stop while the Quadlet exists (ExecStop removes the container).
             first.push_str(&format!(
@@ -1488,6 +1513,48 @@ mod tests {
             .map(half),
             [true, true, false, true]
         );
+    }
+
+    /// #59: after an upgrade the backup is the older package's config, which
+    /// the installed headscale may reject. Rollback finds that out before it
+    /// undoes anything, instead of leaving a config that cannot start.
+    #[test]
+    fn rollback_refuses_a_backup_the_installed_headscale_rejects() {
+        let dir = std::env::temp_dir().join(format!("anvil-hs-precheck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy();
+        let run = |backup: bool, configtest_rc: u8| {
+            let bak = dir.join("config.yaml.anvil.bak");
+            let _ = std::fs::remove_file(&bak);
+            if backup {
+                std::fs::write(&bak, "x").unwrap();
+            }
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "( dpkg-query() {{ :; }}; command() {{ :; }}; runuser() {{ echo CONFIGTEST; return {configtest_rc}; }}\n{}\n)\necho RC=$?",
+                    HeadscaleModule::rollback_precheck()
+                        .replace(CONFIG_PATH, &format!("{d}/config.yaml"))
+                        .replace("/var/lib/anvil", &format!("{d}/anvil"))
+                ))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let refused = run(true, 1);
+        assert!(
+            refused.contains("FAILED: headscale: rollback would restore a config")
+                && refused.ends_with("RC=1\n"),
+            "{refused}"
+        );
+        assert_eq!(run(true, 0), "RC=0\n");
+        // Nothing to restore (anvil created the config): nothing to test.
+        assert_eq!(run(false, 1), "RC=0\n");
+        // It runs before the daemon is touched and before any file is undone.
+        let rb = module(|_| {}).declaration().render_rollback();
+        let at = rb.find("rollback would restore a config").unwrap();
+        assert!(at < rb.find("# rollback:").unwrap(), "before files");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
