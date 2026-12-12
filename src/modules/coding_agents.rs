@@ -110,7 +110,7 @@ const CLAUDE: Installer = Installer {
     install: "__inst=$(mktemp)\n\
               trap 'rm -f \"$__inst\"' EXIT\n\
               curl --proto '=https' --proto-redir '=https' -fsSL https://claude.ai/install.sh -o \"$__inst\"\n\
-              printf '%s  %s\\n' '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44' \"$__inst\" | sha256sum -c - >/dev/null\n\
+              printf '%s  %s\\n' '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44' \"$__inst\" | sha256sum -c - >/dev/null 2>&1 || { echo \"https://claude.ai/install.sh no longer matches its pinned checksum: upstream changed it, and anvil's pin needs a bump\"; exit 1; }\n\
               bash \"$__inst\" \"$@\"\n\
               rm -f \"$__inst\"",
     owned: &[".local/bin/claude", ".local/share/claude"],
@@ -125,7 +125,7 @@ const OPENCODE: Installer = Installer {
     install: "__inst=$(mktemp)\n\
               trap 'rm -f \"$__inst\"' EXIT\n\
               curl --proto '=https' --proto-redir '=https' -fsSL https://opencode.ai/v2/install -o \"$__inst\"\n\
-              printf '%s  %s\\n' '64b7f16c3c7113a5d088435c355027b0e83ff42d1362780a491a48a4ecd7e255' \"$__inst\" | sha256sum -c - >/dev/null\n\
+              printf '%s  %s\\n' 'd29b6c2dd5b05c554f9fdf30641f94f5ecdd595ceaafa91b74fa5b352800004a' \"$__inst\" | sha256sum -c - >/dev/null 2>&1 || { echo \"https://opencode.ai/v2/install no longer matches its pinned checksum: upstream changed it, and anvil's pin needs a bump\"; exit 1; }\n\
               bash \"$__inst\" \"$@\"\n\
               mkdir -p \"$HOME/.local/bin\"\n\
               ln -sfn ../../.opencode/bin/opencode \"$HOME/.local/bin/opencode\"\n\
@@ -1343,6 +1343,30 @@ impl Module for CodingAgentsModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_changed_installer_script_says_so_and_never_runs() {
+        // Upstream rotates its installer script; the pin then needs a bump,
+        // and the failure has to say that, not just "exit 1".
+        for i in [&CLAUDE, &OPENCODE] {
+            let script = format!(
+                "set -euo pipefail\nsha256sum() {{ shasum -a 256 \"$@\"; }}\n\
+                 curl() {{ while [ $# -gt 1 ]; do shift; done; echo 'echo ran' > \"$1\"; }}\n{}",
+                i.install
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(!out.status.success(), "{}", i.name);
+            assert!(
+                text.contains("its pinned checksum") && !text.contains("ran\n"),
+                "{}: {text}",
+                i.name
+            );
+        }
+    }
+
     use super::*;
 
     fn module(extra: &str) -> CodingAgentsModule {

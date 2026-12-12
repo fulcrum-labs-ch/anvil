@@ -452,6 +452,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[coding_agents]`: the pinned checksum of the OpenCode installer script
+  follows upstream's new script; a fresh install failed with only
+  `installer failed (exit 1)`. A script that no longer matches its pin now
+  says so: upstream changed it and the pin needs a bump. Found by the
+  acceptance run on a real host.
+
 - Two anvil runs against one host no longer interleave between their
   steps. A run that changes a host now holds it by a lease
   (`/var/lib/anvil/run.owner`) from its first changing step to its end.
