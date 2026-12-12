@@ -64,7 +64,7 @@ fn fake_ssh(test: &str, body: &str) -> std::ffi::OsString {
         &shim,
         format!(
             "#!/usr/bin/env bash\n__in=$(cat)\n\
-             __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __lk=locked; case \"$(printf '%s\\n' \"$__in\" | sed -n 3p)\" in 'flock -w '*) __lk=bounded ;; esac; __in=$(printf '%s\\n' \"$__in\" | sed '1,/^# anvil-run: body$/d') ;; esac\n\
+             __lk=open; case \"$__in\" in '__l=\"${{ANVIL_STATE_DIR:-/var/lib/anvil}}/run.lock\"'*) __lk=locked; case \"$(printf '%s\\n' \"$__in\" | sed -n 3p)\" in 'flock -w '*) __lk=bounded ;; esac; __in=$(printf '%s\\n' \"$__in\" | sed '1,/^# anvil-run: body$/d'); __t=$'\\n)\\n'; __in=${{__in%\"$__t\"*}} ;; esac\n\
              __reg=$(printf '%s\\n' \"$__in\" | sed -n 's/^# anvil registry: //p' | head -n 1)\n\
              if [ \"$__reg\" = release ]; then echo release >> \"$(dirname \"$0\")/releases\"; echo 'anvil-registry: done'; exit 0; fi\n\
              __k=$__reg; [ -n \"$__k\" ] || case \"$__in\" in 'set +e'*) __k=rollback ;; *__manifest=*) __k=apply ;; *) __k=probe ;; esac\n\
