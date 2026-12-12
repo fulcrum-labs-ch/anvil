@@ -382,7 +382,7 @@ ssh ops@<host> 'systemctl is-active anvil-github-runner-accept-1.service; sudo -
 # a sandbox started with the slot unit's NoNewPrivileges; runner runs rootless alpine inside,
 # then again on a `podman network create` bridge (netavark sysctls, as job services: use)
 ssh ops@<host> 'sudo -n systemd-run --wait --pipe -p NoNewPrivileges=… podman run … <image> … podman run --rm [--network anvil-selftest] docker.io/library/alpine:3 true'
-anvil rollback -c $WORK/podman-v2.toml --only github_runner
+anvil rollback -c $WORK/podman-v2.toml --only containers,github_runner
 ```
 
 **Host:** adds the `containers:` range to `/etc/subuid`/`/etc/subgid`,

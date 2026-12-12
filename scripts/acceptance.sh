@@ -1388,7 +1388,7 @@ sudo -n systemd-run --quiet --wait --pipe --collect -p NoNewPrivileges="$nnp" \
   runuser -u runner -- env XDG_RUNTIME_DIR=/run/user/1001 sh -ec \"podman run --rm docker.io/library/alpine:3 true; \
   podman network create anvil-selftest >/dev/null; podman run --rm --network anvil-selftest docker.io/library/alpine:3 true\""'
   step "podman: v2 sandbox runs a rootless container as runner (unit's NoNewPrivileges)" rssh "$OPS" 22 "$V2_SELFTEST"
-  step "podman: v2 rollback --only github_runner" rollback_only podman-v2.toml podman-v2-rollback github_runner
+  step "podman: v2 rollback --only containers,github_runner" rollback_only podman-v2.toml podman-v2-rollback containers,github_runner
   step "podman: v2 slot, image and profile gone, podman kept" rssh "$OPS" 22 \
     "! systemctl cat $V2_UNIT >/dev/null 2>&1 && ! sudo -n podman image ls localhost/anvil-github-runner --format '{{.Tag}}' | grep -q . && ! test -e /etc/apparmor.d/$V2_AA && command -v podman >/dev/null"
   runner_on_docker_refused() { # docker = "podman" needs a Podman host
