@@ -37,7 +37,7 @@ disagree, one of them is wrong — fix whichever it is in the same change.
 
 ## 1. Overview, goals, non-goals
 
-Fulcrum Anvil hardens Debian/Ubuntu servers from a single declarative config file.
+Fulcrum Anvil hardens Ubuntu servers from a single declarative config file.
 It connects over SSH, brings each enabled subsystem to a desired state
 idempotently, and can preview, verify, score, and roll back its changes.
 

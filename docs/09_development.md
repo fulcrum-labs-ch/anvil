@@ -37,7 +37,7 @@ base64-embedded into the apply script.
 
 Everything above mocks `ssh`. `scripts/acceptance.sh` is the one test that
 talks to a real apt, sshd and systemd. It runs against an existing,
-**disposable** Debian 13 or Ubuntu 26.04 box reachable with key login on port
+**disposable** Ubuntu 26.04 box reachable with key login on port
 22. It applies tutorial step 1 (creating the sudo user `ops`), checks
 idempotency (re-apply all `ok`, `check` exit 0, `diff` empty), applies CIS
 Level 1 and records the Lynis score, reboots, runs a pamtester lockout test,
@@ -120,7 +120,7 @@ Commit the HTML and the fresh PNG together.
 - `cargo nextest run`, clippy, fmt — green.
 - `cargo mutants` full run — no *new* missed mutants outside the catalogued
   near-equivalents.
-- `scripts/acceptance.sh` green on Debian 13 and Ubuntu 26.04.
+- `scripts/acceptance.sh` green on Ubuntu 26.04.
 - `anvil init --full | anvil validate -c /dev/stdin` still passes.
 - Docs updated: `docs/05_configuration.md` for schema changes,
   `docs/04_modules.md` for behavior/path changes, `DESIGN.md` for contract

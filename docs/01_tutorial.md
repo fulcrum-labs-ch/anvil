@@ -1,6 +1,6 @@
 # Tutorial: harden a fresh VPS
 
-From a brand-new Debian/Ubuntu server with root and a password to a hardened
+From a brand-new Ubuntu server with root and a password to a hardened
 server you can check, re-apply and roll back. Every output below comes from a
 real run against a fresh Debian 13 VPS (address and keys replaced). Allow about
 15 minutes.

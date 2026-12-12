@@ -369,6 +369,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Changed
 
+- Debian is out of scope for now. The README, the contributor docs and the
+  release gate name Ubuntu only (22.04+ supported, 26.04 the acceptance
+  target). No code was removed: the Debian code paths are still there,
+  but they are no longer tested.
+
 - `[greptimedb] max_restarts` (#83, default 5): after this many failed
   restarts the container stays stopped instead of crash-looping; the next
   `apply` or a reboot starts it. Docker: compose `restart: "on-failure:5"`

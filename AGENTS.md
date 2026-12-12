@@ -1,6 +1,6 @@
 # Working in anvil
 
-`anvil` is a declarative server-hardening CLI for Debian/Ubuntu. A single Rust
+`anvil` is a declarative server-hardening CLI for Ubuntu. A single Rust
 binary reads a TOML file, connects over SSH, and converges each enabled subsystem
 to a desired state — idempotently, previewable with `diff`, and reversible with
 `rollback`. No agent, no daemon, no Python, no YAML.
@@ -91,7 +91,7 @@ only the deliberately-thin main layer; ssh/local are covered). CI runs
 against the PR diff — new logic whose tests can't fail gets flagged there.
 
 Real host: `scripts/acceptance.sh <user@host>` hardens an existing
-disposable Debian 13 / Ubuntu 26.04 box (apply, idempotency, CIS, reboot, PAM,
+disposable Ubuntu 26.04 box (apply, idempotency, CIS, reboot, PAM,
 drift, port move, rollback; `--dry-run` prints every command). It is the only
 test that touches a real apt/sshd/systemd — run it after changing any module's
 install or detect logic. Agents: only when asked (see Never). Every step's host

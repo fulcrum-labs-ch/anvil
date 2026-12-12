@@ -5,7 +5,7 @@ edition = "2021"
 description = "Fulcrum Anvil — declarative Linux server-hardening CLI"
 license = "Apache-2.0"
 readme = "README.md"
-keywords = ["security", "hardening", "ssh", "debian", "cli"]
+keywords = ["security", "hardening", "ssh", "ubuntu", "cli"]
 categories = ["command-line-utilities"]
 repository = "https://github.com/fulcrum-labs-ch/anvil"
 
