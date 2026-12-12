@@ -96,8 +96,11 @@ It is a **soft** cap. Leave headroom on the disk for all of these:
 | Build running | a profile directory with a build running (Cargo's build lock is held) keeps its build units for that run |
 | Not removed | the final binaries in `target/<profile>/` count toward the size but are never removed: set the cap well above them |
 | Incremental left on | a build started with `CARGO_INCREMENTAL=1`, or from a process that has neither the profile nor the Orca unit's environment, writes the cache again and a later run removes it. A project with a build running (Cargo's build lock is held) keeps its incremental cache for that run; cargo-sweep still runs on it |
-| Own `target-dir` | cargo-sweep follows the project's `.cargo/config.toml`; the incremental cache is only removed from `<project>/target` |
+| Own `target-dir` | cargo-sweep follows the project's `.cargo/config.toml`; the incremental cache and Cargo 1.100's build units are only removed from `<project>/target` |
 | `noatime` mounts | "oldest" is then the oldest built, not the least recently used |
+
+Real host: `scripts/acceptance.sh --coding-agents` passes all 19 steps on
+Ubuntu 26.04 with Cargo 1.100.1 (Hetzner CPX42, 2026-12-12).
 
 `systemctl list-timers anvil-build-cache.timer` shows the runs,
 `journalctl -u anvil-build-cache` what each removed. Unsetting the field
