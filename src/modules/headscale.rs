@@ -515,7 +515,7 @@ impl HeadscaleModule {
              \x20 {{ __hs_raise && {HS} configtest -c \"$__hs_bak\" >/dev/null 2>&1; }} || __hs_rc=1\n\
              \x20 rm -f \"$__hs_bak\"\n\
              \x20 if [ \"$__hs_rc\" != 0 ]; then\n\
-             \x20\x20 printf '{MARK_FAILED} headscale: rollback would restore a config the installed headscale %s rejects (written for another version); no file was changed, and pre-auth keys this rollback expired are issued again by the next apply\\n' \"$(headscale version 2>/dev/null | head -n1)\"\n\
+             \x20\x20 printf '{MARK_FAILED} headscale: rollback would restore a config the installed headscale rejects (written for another version); no file was changed, and pre-auth keys this rollback expired are issued again by the next apply\\n'\n\
              \x20\x20 exit 1\n\
              \x20 fi\n\
              fi\n",
