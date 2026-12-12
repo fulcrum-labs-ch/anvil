@@ -836,6 +836,8 @@ docker run -d --name $MO_CTR --log-driver=journald $MO_IMG sh -c 'echo anvil-mon
     "SELECT count(*) FROM vector_logs WHERE message = 'anvil-monitoring-ctr-$MO_TAG' AND \"CONTAINER_NAME\" = '$MO_CTR'"
   step "5. cgroup CPU metrics for the container" mo_poll "container cgroup" \
     "SELECT count(*) FROM host_cgroup_cpu_usage_seconds_total WHERE cgroup = 'system.slice/docker-${MO_ID:-<id>}.scope'"
+  # The slice exists only while a unit runs in it: none on a host without runners.
+  step "5. a unit in ci.slice" mo_root "systemd-run --quiet --collect --slice=ci.slice --unit anvil-monitoring-ci-$MO_TAG sleep 900"
   step "5. cgroup CPU metrics for ci.slice" mo_poll "ci.slice" \
     "SELECT count(*) FROM host_cgroup_cpu_usage_seconds_total WHERE cgroup = 'ci.slice'"
   step "5. an err-priority line (logger -p user.err)" mo_root "logger -p user.err -t anvil-monitoring anvil-monitoring-err-$MO_TAG"
@@ -880,7 +882,7 @@ exit \$rc"
   step "6. rollback: no GreptimeDB container, Vector stopped and disabled, configs gone" mo_rollback
   # Vector's journal checkpoint too: the real config later starts from scratch.
   step "6. remove the probe container, test data dir, Vector state, images" mo_root \
-    "docker rm -f $MO_CTR >/dev/null 2>&1 || true; rm -rf $MO_DATA; find /var/lib/vector -mindepth 1 -delete 2>/dev/null || true
+    "systemctl stop anvil-monitoring-ci-$MO_TAG.service 2>/dev/null || true; docker rm -f $MO_CTR >/dev/null 2>&1 || true; rm -rf $MO_DATA; find /var/lib/vector -mindepth 1 -delete 2>/dev/null || true
 docker image rm $MO_IMG greptime/greptimedb:v1.3.0 >/dev/null 2>&1 || true"
   CLEAN_EXIT=1
   exit 0

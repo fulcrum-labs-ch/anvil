@@ -578,12 +578,12 @@ and dockerd are not touched: the container uses `--log-driver=journald`.
 | 2 | `SHOW CREATE DATABASE public` shows the 7d TTL; `HostConfig.Memory` = 2 GiB; `/v1/dashboards` lists `anvil-host`, `anvil-errors`, `anvil-containers`, `anvil-ci` |
 | 3 | A `systemd-run` unit's line is in `vector_logs` with its `_SYSTEMD_UNIT` (polls up to 10 min: Vector ships the retained journal first) |
 | 4 | A busybox container's line is in `vector_logs` with `CONTAINER_NAME` |
-| 5 | `host_cgroup_cpu_usage_seconds_total` has rows for the container's `system.slice/docker-<id>.scope` and for `ci.slice` (needs `[ci_resources]`); a `logger -p user.err` line matches the errors dashboard's `PRIORITY` filter |
+| 5 | `host_cgroup_cpu_usage_seconds_total` has rows for the container's `system.slice/docker-<id>.scope` and for `ci.slice`, where the step starts a `sleep` unit of its own (the slice exists only while a unit runs in it); a `logger -p user.err` line matches the errors dashboard's `PRIORITY` filter |
 | 7 (before 6) | apply `--only vector` with `log_rate_limit = 20`: `vector` changed; `vector.toml` has `[transforms.logs_throttle]` between the filter and the remap with `threshold = 20`; `vector validate` passes. A `systemd-run` unit prints 200 lines at once: the journal has all 200, `vector_logs` has between 1 and 20 |
 | 6 | rollback: no `greptimedb` container, compose project, Vector config/unit or dashboard files; `vector` inactive and disabled |
 
 **Host:** pulls busybox 1.37 and GreptimeDB; Vector's package and apt
-source stay. **Reverted?** Step 6 removes the probe container, the test data
+source stay. **Reverted?** Step 6 stops the `ci.slice` unit and removes the probe container, the test data
 dir, Vector's state dir and both images. **Lockout risk:** none.
 
 ## `--forgejo-sandbox` (alone, on a Docker box in use)
