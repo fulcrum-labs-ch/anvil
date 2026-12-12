@@ -4670,6 +4670,10 @@ fn apply_at_a_terminal(
     env: &[(&str, &str)],
 ) -> Option<(Option<i32>, String)> {
     if Command::new("script").arg("--version").output().is_err() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "skipping is not allowed in CI: no script(1)"
+        );
         eprintln!("skipping: no script(1)");
         return None;
     }
