@@ -459,6 +459,30 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   Limits: a run idle longer than 120 s between two steps can lose the
   host to another run; an older anvil ignores the lease (#89).
 
+- `[caddy]`: changing `http_port` or `https_port` now closes the ufw
+  rules of the old port. anvil records the public rules Caddy opened on
+  the host (`/var/lib/anvil/caddy-ufw`) and closes recorded rules the
+  config no longer opens, in apply and where rollback already closes the
+  public ports. With public sites the old port closes only after the new
+  Caddyfile is loaded, so a failed reload leaves it reachable. A rule `[firewall]` declares, a rule another module
+  needs and sshd's port stay open. Each Caddy host shows one drift after
+  the upgrade, while its current rules are recorded. Limit: a port
+  changed in the same apply as the upgrade is not cleaned, because the
+  old rules were never recorded. A rule kept because sshd's listeners
+  could not be read also leaves the record, and stays open. A rule that
+  was already open when anvil recorded it is noted
+  (`/var/lib/anvil/caddy-ufw.before`), and a rollback of a config whose
+  sites are all public opens it again: the Caddyfile from before anvil
+  comes back and may serve that port. This includes a rule an earlier
+  anvil opened, since nothing tells the two apart (#88).
+
+- `[caddy]`: the public ports now open only after the new Caddyfile is
+  validated and loaded, in every mode. Until now only a config with a
+  tailnet site beside a public one waited. Switching a host from
+  all-tailnet to all-public opened the ports first, and a reload that
+  then failed put the unfenced tailnet Caddyfile back with the ports
+  open. A failed reload now leaves them closed.
+
 - `[caddy]`: the rollback of an all-public config now closes Caddy's
   public ports first when the host still runs a fenced Caddyfile (a
   tailnet site beside a public one). That is the state an apply of the
