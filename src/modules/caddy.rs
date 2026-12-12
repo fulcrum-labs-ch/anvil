@@ -1004,7 +1004,8 @@ impl CaddyModule {
                      || [ \"${{#__creates[@]}}\" -gt 0 ] || [ \"${{#__reverts[@]}}\" -gt 0 ] \
                      || [ \"${{__caddy_fence_pending:-0}}\" = 1 ]; \
                      then {{ systemctl reload caddy || systemctl restart caddy; }} && __caddy_did=1 || __caddy_fail=1; fi; \
-                     else systemctl disable --now caddy >/dev/null 2>&1 || true; rm -f {LOADED_STAMP}; fi")
+                     else systemctl disable --now caddy >/dev/null 2>&1 || true; rm -f {LOADED_STAMP}; \
+                     if systemctl is-active --quiet caddy; then __caddy_fail=1; fi; fi")
                 + &(if self.uses_tailscale_certs() {
                     Self::tailscaled_restart()
                 } else {
@@ -3154,7 +3155,9 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         let Some(calls) = run_reload_of(&reload, ":", false) else {
             return;
         };
-        assert_eq!(calls, "disable --now caddy\n");
+        assert_eq!(calls, "disable --now caddy\nis-active --quiet caddy\n");
+        // A caddy still up after the stop fails the rollback: it serves.
+        assert!(!reload_outcome(&reload, ":", true).unwrap().0);
     }
 
     #[test]
@@ -3168,11 +3171,11 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
                 "dpkg-query() {{ printf ' %s {md5}\\n' \"$(dirname \"$(command -v systemctl)\")/Caddyfile\"; }}"
             )
         };
-        let Some(calls) = run_reload_of(&reload, &dpkg("d41d8cd98f00b204e9800998ecf8427e"), true)
+        let Some(calls) = run_reload_of(&reload, &dpkg("d41d8cd98f00b204e9800998ecf8427e"), false)
         else {
             return;
         };
-        assert_eq!(calls, "disable --now caddy\n");
+        assert_eq!(calls, "disable --now caddy\nis-active --quiet caddy\n");
         let own = run_reload_of(&reload, &dpkg("0123456789abcdef0123456789abcdef"), true).unwrap();
         assert!(
             own.contains("enable caddy") && !own.contains("disable"),

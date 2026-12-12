@@ -602,7 +602,7 @@ impl HeadscaleModule {
         // not installed, though the binary already answers with the version.
         let detect = format!(
             "headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1 \
-             && case \"$(dpkg-query -W -f='${{Status}}' headscale 2>/dev/null)\" in ''|'install ok installed') ;; *) false ;; esac"
+             && case \"$(dpkg-query -W -f='${{Status}}' headscale 2>/dev/null)\" in ''|*' ok installed') ;; *) false ;; esac"
         );
         // Record the minor as started before dpkg runs: what it installs
         // migrates the database at its first start. With it, the served minor
@@ -1477,13 +1477,16 @@ mod tests {
                 .success()
         };
         // No package at all is a binary someone else installed: left alone.
+        // A held package is installed too.
         assert_eq!(
-            (
-                half("install ok installed"),
-                half("install ok unpacked"),
-                half("")
-            ),
-            (true, false, true)
+            [
+                "install ok installed",
+                "hold ok installed",
+                "install ok unpacked",
+                ""
+            ]
+            .map(half),
+            [true, true, false, true]
         );
     }
 
