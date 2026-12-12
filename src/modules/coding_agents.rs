@@ -700,10 +700,11 @@ impl CodingAgentsModule {
              \x20 (cd -- \"$d\" && cargo-sweep sweep --maxsize {max}B .) || rc=1\n\
              \x20 t=$(du -sb -- \"$d/target\" 2>/dev/null | cut -f1)\n\
              \x20 find \"$d/target\" -mindepth 6 -maxdepth 7 -type f -path '*/build/*/*/fingerprint/*' -printf '%A@ %h\\n' 2>/dev/null \\\n\
-             \x20\x20 | awk '{{ a = $1; sub(/^[^ ]+ /, \"\"); if (a + 0 > n[$0]) {{ n[$0] = a + 0; m[$0] = a }} }} END {{ for (u in m) print m[u], u }}' \\\n\
+             \x20\x20 | awk '{{ a = $1; sub(/^[^ ]+ /, \"\"); if (!($0 in m) || a + 0 > n[$0]) {{ n[$0] = a + 0; m[$0] = a }} }} END {{ for (u in m) print m[u], u }}' \\\n\
              \x20\x20 | sort -n | while read -r _ f; do\n\
              \x20\x20\x20 [ \"${{t:-0}}\" -gt {max} ] || break\n\
-             \x20\x20\x20 u=${{f%/fingerprint}}; s=$(du -sb -- \"$u\" | cut -f1)\n\
+             \x20\x20\x20 # A file Cargo also linked into the profile directory frees nothing.\n\
+             \x20\x20\x20 u=${{f%/fingerprint}}; s=$(find \"$u\" -type f -links 1 -printf '%s\\n' | awk '{{ s += $1 }} END {{ print s + 0 }}')\n\
              \x20\x20\x20 flock -n \"${{u%/build/*/*}}/.cargo-lock\" rm -rf -- \"$u\" && t=$((t - s)) || :\n\
              \x20 done\n\
              done\n\

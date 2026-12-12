@@ -329,11 +329,16 @@ impl VectorModule {
             format!(
                 "command -v curl >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 || {{ {bootstrap}; }}\n\
                  install -d -m 0755 /usr/share/keyrings\n\
-                 curl -fsSL {SIGNING_KEY_URL} | gpg --dearmor --yes -o {KEYRING_PATH}\n\
+                 curl -fsSL {SIGNING_KEY_URL} | gpg --dearmor --yes -o {KEYRING_PATH}.new\n\
                  {key_check}\
-                 chmod 0644 {KEYRING_PATH}",
+                 chmod 0644 {KEYRING_PATH}.new\n\
+                 mv -f {KEYRING_PATH}.new {KEYRING_PATH}",
                 bootstrap = apt_install(&["curl", "gnupg"]),
-                key_check = apt_key_fingerprint_check(KEYRING_PATH, SIGNING_KEY_FPR, "vector"),
+                key_check = apt_key_fingerprint_check(
+                    &format!("{KEYRING_PATH}.new"),
+                    SIGNING_KEY_FPR,
+                    "vector"
+                ),
             ),
         )
     }
@@ -722,6 +727,14 @@ mod tests {
         let apply = decl.render_apply();
         let at = |s: &str| apply.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
         assert!(at("gpg --dearmor") < at("command -v vector >/dev/null"));
+        // Checked beside the keyring, moved in only after: an interrupted
+        // run never leaves an unchecked key where apt trusts it.
+        let new = format!("{KEYRING_PATH}.new");
+        assert!(
+            at(&format!("gpg --dearmor --yes -o {new}\n")) < at(&format!("--with-colons '{new}'"))
+                && at(&format!("rm -f '{new}'")) < at(&format!("mv -f {new} {KEYRING_PATH}\n"))
+                && !apply.contains(&format!("-o {KEYRING_PATH}\n"))
+        );
         // The detect, on real files.
         let dir = std::env::temp_dir().join(format!("anvil-vector-key-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
