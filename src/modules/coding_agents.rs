@@ -110,7 +110,7 @@ const CLAUDE: Installer = Installer {
     install: "__inst=$(mktemp)\n\
               trap 'rm -f \"$__inst\"' EXIT\n\
               curl --proto '=https' --proto-redir '=https' -fsSL https://claude.ai/install.sh -o \"$__inst\"\n\
-              printf '%s  %s\\n' '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44' \"$__inst\" | sha256sum -c - >/dev/null\n\
+              printf '%s  %s\\n' '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44' \"$__inst\" | sha256sum -c - >/dev/null 2>&1 || { echo \"https://claude.ai/install.sh no longer matches its pinned checksum: upstream changed it, and anvil's pin needs a bump\"; exit 1; }\n\
               bash \"$__inst\" \"$@\"\n\
               rm -f \"$__inst\"",
     owned: &[".local/bin/claude", ".local/share/claude"],
@@ -125,7 +125,7 @@ const OPENCODE: Installer = Installer {
     install: "__inst=$(mktemp)\n\
               trap 'rm -f \"$__inst\"' EXIT\n\
               curl --proto '=https' --proto-redir '=https' -fsSL https://opencode.ai/v2/install -o \"$__inst\"\n\
-              printf '%s  %s\\n' '64b7f16c3c7113a5d088435c355027b0e83ff42d1362780a491a48a4ecd7e255' \"$__inst\" | sha256sum -c - >/dev/null\n\
+              printf '%s  %s\\n' 'd29b6c2dd5b05c554f9fdf30641f94f5ecdd595ceaafa91b74fa5b352800004a' \"$__inst\" | sha256sum -c - >/dev/null 2>&1 || { echo \"https://opencode.ai/v2/install no longer matches its pinned checksum: upstream changed it, and anvil's pin needs a bump\"; exit 1; }\n\
               bash \"$__inst\" \"$@\"\n\
               mkdir -p \"$HOME/.local/bin\"\n\
               ln -sfn ../../.opencode/bin/opencode \"$HOME/.local/bin/opencode\"\n\
@@ -683,6 +683,9 @@ impl CodingAgentsModule {
              # Managed by anvil — do not edit by hand\n\
              # Brings each Cargo project's build directory down to build_cache_max:\n\
              # cargo-sweep removes the oldest build artifacts first (a soft cap).\n\
+             # Cargo 1.100 keeps one directory per build unit instead, which\n\
+             # cargo-sweep {SWEEP_VERSION} does not see: of those the least recently used\n\
+             # go, whole, until the project is under the cap.\n\
              # It never removes the incremental cache, so that goes first: anvil\n\
              # sets CARGO_INCREMENTAL=0 for this user, nothing should be using it.\n\
              # A build that still has it on holds Cargo's lock: skipped this run.\n\
@@ -695,6 +698,15 @@ impl CodingAgentsModule {
              \x20\x20 [ ! -d \"$i\" ] || flock -n \"${{i%/*}}/.cargo-lock\" rm -rf -- \"$i\" || :\n\
              \x20 done\n\
              \x20 (cd -- \"$d\" && cargo-sweep sweep --maxsize {max}B .) || rc=1\n\
+             \x20 t=$(du -sb -- \"$d/target\" 2>/dev/null | cut -f1)\n\
+             \x20 find \"$d/target\" -mindepth 6 -maxdepth 7 -type f -path '*/build/*/*/fingerprint/*' -printf '%A@ %h\\n' 2>/dev/null \\\n\
+             \x20\x20 | awk '{{ a = $1; sub(/^[^ ]+ /, \"\"); if (!($0 in m) || a + 0 > n[$0]) {{ n[$0] = a + 0; m[$0] = a }} }} END {{ for (u in m) print m[u], u }}' \\\n\
+             \x20\x20 | sort -n | while read -r _ f; do\n\
+             \x20\x20\x20 [ \"${{t:-0}}\" -gt {max} ] || break\n\
+             \x20\x20\x20 # A file Cargo also linked into the profile directory frees nothing.\n\
+             \x20\x20\x20 u=${{f%/fingerprint}}; s=$(find \"$u\" -type f -links 1 -printf '%s\\n' | awk '{{ s += $1 }} END {{ print s + 0 }}')\n\
+             \x20\x20\x20 flock -n \"${{u%/build/*/*}}/.cargo-lock\" rm -rf -- \"$u\" && t=$((t - s)) || :\n\
+             \x20 done\n\
              done\n\
              exit \"$rc\"\n",
             dirs = dirs.join(" "),
@@ -1343,6 +1355,30 @@ impl Module for CodingAgentsModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_changed_installer_script_says_so_and_never_runs() {
+        // Upstream rotates its installer script; the pin then needs a bump,
+        // and the failure has to say that, not just "exit 1".
+        for i in [&CLAUDE, &OPENCODE] {
+            let script = format!(
+                "set -euo pipefail\nsha256sum() {{ shasum -a 256 \"$@\"; }}\n\
+                 curl() {{ while [ $# -gt 1 ]; do shift; done; echo 'echo ran' > \"$1\"; }}\n{}",
+                i.install
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(!out.status.success(), "{}", i.name);
+            assert!(
+                text.contains("its pinned checksum") && !text.contains("ran\n"),
+                "{}: {text}",
+                i.name
+            );
+        }
+    }
+
     use super::*;
 
     fn module(extra: &str) -> CodingAgentsModule {
@@ -1708,6 +1744,27 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         ] {
             std::fs::create_dir_all(ok.join(p)).unwrap();
         }
+        // Cargo 1.100: one directory per build unit, which cargo-sweep 0.8.0
+        // does not see. 400M each (sparse), 1.6G under a 1G cap; days since use.
+        let day = std::time::Duration::from_secs(86_400);
+        for (unit, age) in [
+            ("debug/build/a/1", 3),
+            ("debug/build/b/2", 1),
+            ("some-triple/release/build/c/3", 2),
+            ("busy/build/d/4", 9),
+        ] {
+            let u = ok.join(unit);
+            std::fs::create_dir_all(u.join("fingerprint")).unwrap();
+            std::fs::create_dir_all(u.join("out")).unwrap();
+            let big = std::fs::File::create(u.join("out/lib.rlib")).unwrap();
+            big.set_len(400 << 20).unwrap();
+            let used = std::time::SystemTime::now() - day * age;
+            for (f, at) in [("invoked.timestamp", used - day), ("lib-x", used)] {
+                let f = std::fs::File::create(u.join("fingerprint").join(f)).unwrap();
+                f.set_times(std::fs::FileTimes::new().set_accessed(at))
+                    .unwrap();
+            }
+        }
         // A running build holds Cargo's lock on its profile directory.
         let out = std::process::Command::new("bash")
             .args(["-c", "exec 9>\"$1\"; flock 9; bash -c \"$2\"", "bash"])
@@ -1722,6 +1779,12 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             left("some-triple/release/incremental"),
             left("debug/deps"),
             left("busy/incremental"),
+        );
+        let units = (
+            left("debug/build/a/1"),
+            left("debug/build/b/2"),
+            left("some-triple/release/build/c/3"),
+            left("busy/build/d/4"),
         );
         let calls = std::fs::read_to_string(home.join("calls")).unwrap();
         let h = home.display();
@@ -1739,6 +1802,11 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             kept,
             (false, false, true, true),
             "only an idle incremental cache goes"
+        );
+        assert_eq!(
+            units,
+            (false, true, false, true),
+            "least recently used first, down to the cap; never under a running build"
         );
     }
 

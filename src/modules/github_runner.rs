@@ -1221,7 +1221,7 @@ mod tests {
             "exec /opt/github-runner/b/bin/runsvc.sh'\n",
             "\nExecStartPre=/bin/mkdir -p -m 0700 /run/user/ANVIL_RUNNER_UID/anvil-github-runner-b\n",
             "\nEnvironment=CONTAINER_HOST=unix:///run/user/ANVIL_RUNNER_UID/anvil-github-runner-b/podman.sock\n",
-            "\nKillMode=mixed\nDelegate=yes\nKillSignal=SIGTERM\n",
+            "\nKillMode=mixed\nDelegate=yes\nDelegateSubgroup=runner\nKillSignal=SIGTERM\n",
         ] {
             assert!(u.contains(want), "missing {want:?}:\n{u}");
         }

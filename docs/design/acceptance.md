@@ -382,7 +382,7 @@ ssh ops@<host> 'systemctl is-active anvil-github-runner-accept-1.service; sudo -
 # a sandbox started with the slot unit's NoNewPrivileges; runner runs rootless alpine inside,
 # then again on a `podman network create` bridge (netavark sysctls, as job services: use)
 ssh ops@<host> 'sudo -n systemd-run --wait --pipe -p NoNewPrivileges=… podman run … <image> … podman run --rm [--network anvil-selftest] docker.io/library/alpine:3 true'
-anvil rollback -c $WORK/podman-v2.toml --only github_runner
+anvil rollback -c $WORK/podman-v2.toml --only containers,github_runner
 ```
 
 **Host:** adds the `containers:` range to `/etc/subuid`/`/etc/subgid`,
@@ -510,7 +510,7 @@ other modules keeps its config.
 | 9 | `user-<uid>.slice` shows 2 s CPU/s, 4 GiB, 512 tasks; 700 `sleep`s in a unit in that slice stop at 512 (`pids.events` max rises); a fresh login works |
 | 11 | apply `coding-agents-docker.toml`; in a login shell as `agent`: `DOCKER_HOST` is under `/run/user/<uid>/`, `docker info` reports rootless, `docker run --rm busybox` works, a container with `/etc` mounted can't read `shadow` |
 | 12 | `/etc/tmpfiles.d/anvil-coding-agents.conf` holds the 7d rule for `~agent/.cache/tmp`; `systemd-tmpfiles --clean` on it succeeds and keeps a new file; the same line pointed at a scratch directory with the age cut to 2s removes a 4 s old file and keeps a new one. The 7 days themselves are not exercised (a file's ctime cannot be backdated) |
-| 13 | Without cargo for `agent`: applying `coding-agents-cache.toml` reports `coding_agents` failed with `build_cache_max needs cargo` (skipped if it has cargo). Then rustup (minimal) as `agent`; apply ok, re-apply all ok, `check` 0, `diff` empty; `cargo-sweep 0.8.0` in `~/.cargo/bin`; `anvil-build-cache.timer` enabled and active, its service `User=agent`, `Nice=19`, in `user-<uid>.slice`; the profile sets `CARGO_INCREMENTAL=0`. One start of the service: project `over` (12 sparse 100M artifacts, 12 to 1 days old, 1.2G) ends below 1G + 100M with its `incremental/` and the oldest artifact gone and the newest kept; project `under` is byte-for-byte the same size. cargo-sweep stops less than one artifact **above** the cap, so "under the cap" is not asserted |
+| 13 | Without cargo for `agent`: applying `coding-agents-cache.toml` reports `coding_agents` failed with `build_cache_max needs cargo` (skipped if it has cargo). Then rustup (minimal) as `agent`; apply ok, re-apply all ok, `check` 0, `diff` empty; `cargo-sweep 0.8.0` in `~/.cargo/bin`; `anvil-build-cache.timer` enabled and active, its service `User=agent`, `Nice=19`, in `user-<uid>.slice`; the profile sets `CARGO_INCREMENTAL=0`. One start of the service: project `over` (12 sparse 100M build units in Cargo 1.100's layout, 12 to 1 days old, 1.2G) ends under 1G and above 1G - 100M with its `incremental/` and the oldest unit gone and the newest kept, and still builds; project `under` is byte-for-byte the same size |
 | 10 | `rollback --only coding_agents` (with the cache fixture): the tmpfiles rule, `anvil-build-cache.{timer,service}` and its script gone, the timer inactive, `~/.cargo/bin/cargo-sweep` gone unless it was there before; linger, caps drop-in, marker, `anvil-docker-rootless.service` gone, the agent's `/etc/subuid` range gone if anvil added it (kept if `useradd` gave one); `~/.local/bin/claude`, `~/.local/share/claude`, `~/.opencode/bin`, `~/.local/bin/opencode` gone unless they were there before; NodeSource key, source and pin gone; `~/.agents/skills`, `~/.claude` and `/usr/bin/node` kept |
 
 **Host:** adds the user `agent`, the NodeSource apt source and its Node 24
@@ -578,12 +578,12 @@ and dockerd are not touched: the container uses `--log-driver=journald`.
 | 2 | `SHOW CREATE DATABASE public` shows the 7d TTL; `HostConfig.Memory` = 2 GiB; `/v1/dashboards` lists `anvil-host`, `anvil-errors`, `anvil-containers`, `anvil-ci` |
 | 3 | A `systemd-run` unit's line is in `vector_logs` with its `_SYSTEMD_UNIT` (polls up to 10 min: Vector ships the retained journal first) |
 | 4 | A busybox container's line is in `vector_logs` with `CONTAINER_NAME` |
-| 5 | `host_cgroup_cpu_usage_seconds_total` has rows for the container's `system.slice/docker-<id>.scope` and for `ci.slice` (needs `[ci_resources]`); a `logger -p user.err` line matches the errors dashboard's `PRIORITY` filter |
+| 5 | `host_cgroup_cpu_usage_seconds_total` has rows for the container's `system.slice/docker-<id>.scope` and for `ci.slice`, where the step starts a `sleep` unit of its own (the slice exists only while a unit runs in it); a `logger -p user.err` line matches the errors dashboard's `PRIORITY` filter |
 | 7 (before 6) | apply `--only vector` with `log_rate_limit = 20`: `vector` changed; `vector.toml` has `[transforms.logs_throttle]` between the filter and the remap with `threshold = 20`; `vector validate` passes. A `systemd-run` unit prints 200 lines at once: the journal has all 200, `vector_logs` has between 1 and 20 |
 | 6 | rollback: no `greptimedb` container, compose project, Vector config/unit or dashboard files; `vector` inactive and disabled |
 
 **Host:** pulls busybox 1.37 and GreptimeDB; Vector's package and apt
-source stay. **Reverted?** Step 6 removes the probe container, the test data
+source stay. **Reverted?** Step 6 stops the `ci.slice` unit and removes the probe container, the test data
 dir, Vector's state dir and both images. **Lockout risk:** none.
 
 ## `--forgejo-sandbox` (alone, on a Docker box in use)

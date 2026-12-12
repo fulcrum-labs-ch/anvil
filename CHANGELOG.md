@@ -452,6 +452,34 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[coding_agents]`: the pinned checksum of the OpenCode installer script
+  follows upstream's new script; a fresh install failed with only
+  `installer failed (exit 1)`. A script that no longer matches its pin now
+  says so: upstream changed it and the pin needs a bump. Found by the
+  acceptance run on a real host.
+
+- `[coding_agents]`: `build_cache_max` works with Cargo 1.100 and later.
+  That Cargo keeps one directory per build unit, which cargo-sweep 0.8.0
+  does not see: the run reported success and removed nothing. anvil now
+  removes those units itself, least recently used first, until the project
+  is under the cap. Found by the acceptance run on a real host.
+
+- `[vector]`: the apt repository is verified against Vector's own signing
+  key (`FBC8 3025 C7F2 6E39 DBCC DCD9 ED51 8768 DAA6 1968`), which upstream
+  now signs it with instead of the shared Datadog key: a fresh install
+  failed with `NO_PUBKEY`. A host that already has Vector gets the new
+  keyring on its next apply, without a reinstall. Found by the acceptance
+  run on a real host.
+
+- `[forgejo_runner]`, `[github_runner]` with `docker = "podman"`: a job
+  container with a limit of its own failed to start (`mkdir
+  /sys/fs/cgroup/ci.slice/<id>: permission denied`). That is every
+  container a current Docker CLI starts through the runner's socket, since
+  it sends a `PidsLimit`, and any with `--memory` or `--pids-limit`. The
+  unit now has `DelegateSubgroup=runner`, so such a cgroup is made inside
+  the unit; the next apply restarts the runner. Found by the acceptance run
+  on a real host.
+
 - Two anvil runs against one host no longer interleave between their
   steps. A run that changes a host now holds it by a lease
   (`/var/lib/anvil/run.owner`) from its first changing step to its end.

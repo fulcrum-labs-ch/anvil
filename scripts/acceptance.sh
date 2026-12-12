@@ -521,8 +521,8 @@ grep -qx '  export CARGO_INCREMENTAL=0' /etc/profile.d/anvil-coding-agents.sh \
 as bash -c 'set -e; export CARGO_INCREMENTAL=0; mkdir -p ~/anvil-accept; cd ~/anvil-accept
 for p in over under; do [ -d $p ] || cargo new -q --vcs none $p; (cd $p && cargo build -q); done
 t=over/target/debug
-for i in $(seq 1 12); do x=$(printf "%016x" $i); mkdir -p $t/.fingerprint/junk$i-$x; : > $t/.fingerprint/junk$i-$x/x
-  touch -a -d "$i days ago" $t/.fingerprint/junk$i-$x/x; truncate -s 100M $t/deps/libjunk$i-$x.rlib; done
+for i in $(seq 1 12); do u=$t/build/junk$i/$(printf "%016x" $i); mkdir -p $u/fingerprint $u/out; : > $u/fingerprint/x
+  touch -a -d "$i days ago" $u/fingerprint/x; truncate -s 100M $u/out/libjunk$i.rlib; done
 mkdir -p $t/incremental/left-over; truncate -s 100M $t/incremental/left-over/x'
 sz() { du -sb --apparent-size "$h/anvil-accept/$1/target" | cut -f1; }
 # Cargo creates an empty incremental/ even with incremental off; the service removes it.
@@ -533,12 +533,15 @@ a=$(sz over) ua=$(sz under)
 [ ! -e "$h/anvil-accept/over/target/debug/incremental" ] && echo "ok: incremental cache removed" || { echo "FAIL: incremental cache still there"; rc=1; }
 echo "over: $b -> $a bytes (cap $cap); under: $ub -> $ua"
 [ "$ua" = "$ub" ] && echo "ok: project under the cap untouched" || { echo "FAIL: under-cap project changed"; rc=1; }
-# cargo-sweep 0.8.0 removes whole artifacts, oldest first, and stops before
-# the one that would take it below the cap: it ends less than one artifact above.
-[ "$a" -lt "$b" ] && [ "$a" -le $((cap + art)) ] && echo "ok: over-cap project within one artifact of the cap" || { echo "FAIL: over-cap project not swept to the cap"; rc=1; }
-d="$h/anvil-accept/over/target/debug/deps"
-[ ! -e "$d/libjunk12-$(printf '%016x' 12).rlib" ] && [ -e "$d/libjunk1-$(printf '%016x' 1).rlib" ] \
-  && echo "ok: oldest artifact gone, newest kept" || { echo "FAIL: not oldest-first"; rc=1; }
+# Cargo 1.100's layout (one directory per build unit), which cargo-sweep
+# 0.8.0 does not see: anvil removes whole units, least recently used first,
+# until the project is under the cap, so it ends less than one unit below.
+[ "$a" -le "$cap" ] && [ "$a" -gt $((cap - art)) ] && echo "ok: over-cap project just under the cap" || { echo "FAIL: over-cap project not swept to the cap"; rc=1; }
+d="$h/anvil-accept/over/target/debug/build"
+[ ! -e "$d/junk12/$(printf '%016x' 12)" ] && [ -e "$d/junk1/$(printf '%016x' 1)" ] \
+  && echo "ok: oldest unit gone, newest kept" || { echo "FAIL: not oldest-first"; rc=1; }
+as bash -c 'cd ~/anvil-accept/over && CARGO_INCREMENTAL=0 cargo build -q' \
+  && echo "ok: the swept project still builds" || { echo "FAIL: build after the sweep"; rc=1; }
 exit $rc
 CAEOF
 )
@@ -833,6 +836,8 @@ docker run -d --name $MO_CTR --log-driver=journald $MO_IMG sh -c 'echo anvil-mon
     "SELECT count(*) FROM vector_logs WHERE message = 'anvil-monitoring-ctr-$MO_TAG' AND \"CONTAINER_NAME\" = '$MO_CTR'"
   step "5. cgroup CPU metrics for the container" mo_poll "container cgroup" \
     "SELECT count(*) FROM host_cgroup_cpu_usage_seconds_total WHERE cgroup = 'system.slice/docker-${MO_ID:-<id>}.scope'"
+  # The slice exists only while a unit runs in it: none on a host without runners.
+  step "5. a unit in ci.slice" mo_root "systemd-run --quiet --collect --slice=ci.slice --unit anvil-monitoring-ci-$MO_TAG sleep 900"
   step "5. cgroup CPU metrics for ci.slice" mo_poll "ci.slice" \
     "SELECT count(*) FROM host_cgroup_cpu_usage_seconds_total WHERE cgroup = 'ci.slice'"
   step "5. an err-priority line (logger -p user.err)" mo_root "logger -p user.err -t anvil-monitoring anvil-monitoring-err-$MO_TAG"
@@ -877,7 +882,7 @@ exit \$rc"
   step "6. rollback: no GreptimeDB container, Vector stopped and disabled, configs gone" mo_rollback
   # Vector's journal checkpoint too: the real config later starts from scratch.
   step "6. remove the probe container, test data dir, Vector state, images" mo_root \
-    "docker rm -f $MO_CTR >/dev/null 2>&1 || true; rm -rf $MO_DATA; find /var/lib/vector -mindepth 1 -delete 2>/dev/null || true
+    "systemctl stop anvil-monitoring-ci-$MO_TAG.service 2>/dev/null || true; docker rm -f $MO_CTR >/dev/null 2>&1 || true; rm -rf $MO_DATA; find /var/lib/vector -mindepth 1 -delete 2>/dev/null || true
 docker image rm $MO_IMG greptime/greptimedb:v1.3.0 >/dev/null 2>&1 || true"
   CLEAN_EXIT=1
   exit 0
@@ -1385,7 +1390,7 @@ sudo -n systemd-run --quiet --wait --pipe --collect -p NoNewPrivileges="$nnp" \
   runuser -u runner -- env XDG_RUNTIME_DIR=/run/user/1001 sh -ec \"podman run --rm docker.io/library/alpine:3 true; \
   podman network create anvil-selftest >/dev/null; podman run --rm --network anvil-selftest docker.io/library/alpine:3 true\""'
   step "podman: v2 sandbox runs a rootless container as runner (unit's NoNewPrivileges)" rssh "$OPS" 22 "$V2_SELFTEST"
-  step "podman: v2 rollback --only github_runner" rollback_only podman-v2.toml podman-v2-rollback github_runner
+  step "podman: v2 rollback --only containers,github_runner" rollback_only podman-v2.toml podman-v2-rollback containers,github_runner
   step "podman: v2 slot, image and profile gone, podman kept" rssh "$OPS" 22 \
     "! systemctl cat $V2_UNIT >/dev/null 2>&1 && ! sudo -n podman image ls localhost/anvil-github-runner --format '{{.Tag}}' | grep -q . && ! test -e /etc/apparmor.d/$V2_AA && command -v podman >/dev/null"
   runner_on_docker_refused() { # docker = "podman" needs a Podman host
