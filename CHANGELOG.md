@@ -458,6 +458,14 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   says so: upstream changed it and the pin needs a bump. Found by the
   acceptance run on a real host.
 
+- `[headscale]`: an upgrade no longer fails at dpkg's question about
+  `config.yaml` ("Modified since installation ... end of file on stdin at
+  conffile prompt"). anvil's file is kept and written right after. That
+  failure left the package unpacked while `headscale version` already
+  printed the new version, so the next apply reported it installed; such a
+  package now counts as not installed and is installed again. Found by a
+  real-host upgrade from 0.28.0 to 0.29.8 (#59).
+
 - `[caddy]`: a rollback that brings back the package's own Caddyfile (anvil
   installed caddy, so the backup was the welcome page on `:80`) now stops
   and disables caddy instead of serving that page. An operator's own

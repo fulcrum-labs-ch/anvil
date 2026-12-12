@@ -598,7 +598,12 @@ impl HeadscaleModule {
         let (amd64, arm64) = (shell_escape(&amd64), shell_escape(&arm64));
         // Plain `grep -F` (not `-q`) reads all input, so it never closes the
         // pipe early and trips `pipefail` via SIGPIPE on the producer.
-        let detect = format!("headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1");
+        // A package dpkg left unpacked (an interrupted or failed install) is
+        // not installed, though the binary already answers with the version.
+        let detect = format!(
+            "headscale version 2>/dev/null | grep -F -- {ver} >/dev/null 2>&1 \
+             && case \"$(dpkg-query -W -f='${{Status}}' headscale 2>/dev/null)\" in ''|'install ok installed') ;; *) false ;; esac"
+        );
         // Record the minor as started before dpkg runs: what it installs
         // migrates the database at its first start. With it, the served minor
         // the gate proved (`$__hs_old`, perhaps only from the running daemon,
@@ -636,7 +641,9 @@ impl HeadscaleModule {
              \x20 chmod 0755 {POLICY_RC}\n\
              fi\n\
              __hs_rc=0\n\
-             dpkg -i \"$__hs_tmp\" || apt-get -f install -y || __hs_rc=$?\n\
+             DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold \"$__hs_tmp\" </dev/null \\\n\
+             \x20 || DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Options::=--force-confold -f install -y </dev/null \\\n\
+             \x20 || __hs_rc=$?\n\
              if [ \"$__hs_own\" = 1 ]; then rm -f {POLICY_RC}; fi\n\
              rm -f \"$__hs_tmp\"\n\
              [ \"$__hs_rc\" = 0 ] || exit \"$__hs_rc\""
@@ -1442,6 +1449,42 @@ mod tests {
         );
         assert!(!out.contains("INSTALLED") && !prc.exists(), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #59: config.yaml is a conffile anvil rewrote, so a newer package asks
+    /// which one to keep, on a stdin that is not there, and dpkg fails. Ours
+    /// is kept (anvil writes it right after); a package such a stop left
+    /// unconfigured is not installed, whatever `headscale version` prints.
+    #[test]
+    fn an_upgrade_never_stops_at_dpkgs_conffile_prompt() {
+        let c = module(|_| {}).install_command();
+        for want in [
+            "DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold \"$__hs_tmp\" </dev/null ",
+            "|| DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Options::=--force-confold -f install -y </dev/null ",
+            "|| __hs_rc=$?\n",
+        ] {
+            assert!(c.converge.contains(want), "missing {want:?}:\n{}", c.converge);
+        }
+        let half = |status: &str| {
+            std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "headscale() {{ echo {DEFAULT_VERSION}; }}; dpkg-query() {{ printf %s '{status}'; }}; {}",
+                    c.detect
+                ))
+                .status()
+                .unwrap()
+                .success()
+        };
+        // No package at all is a binary someone else installed: left alone.
+        assert_eq!(
+            (
+                half("install ok installed"),
+                half("install ok unpacked"),
+                half("")
+            ),
+            (true, false, true)
+        );
     }
 
     #[test]
