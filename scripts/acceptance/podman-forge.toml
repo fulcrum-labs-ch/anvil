@@ -1,0 +1,26 @@
+# Acceptance fixture (--podman, no ANVIL_ACCEPT_FORGEJO_TOKEN): the stage's
+# own Forgejo again (podman-services.toml's kept DB and secrets), with
+# Actions, behind Caddy's local CA for loopback clients only, so the runner
+# fixture has an https:// instance to register with.
+include = ["host.toml"]
+
+[podman]
+
+[caddy]
+ca = "internal"
+
+[[caddy.site]]
+domain = "git.accept.invalid"
+upstream = "127.0.0.1:3000"
+allow = ["127.0.0.1"]
+
+[forgejo]
+domain = "git.accept.invalid"
+deploy = "quadlet"
+actions = true
+secret_key = "accept-secret-key-not-secret"
+internal_token = "accept-internal-token-not-secret"
+jwt_secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+admin_username = "accept-admin"
+admin_email = "admin@accept.invalid"
+admin_password = "accept-password-not-secret"
