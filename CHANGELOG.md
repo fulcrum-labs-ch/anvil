@@ -609,7 +609,7 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   restored before the firewall, whose rollback then allows the restored port
   (it ran first and allowed the old one).
 - `[suid]`: an allowlisted path that is a symlink also allows its target, so the sweep no longer strips sudo-rs on Ubuntu 26.04 (`/usr/bin/sudo` → `/usr/lib/cargo/bin/sudo`).
-- `[suid]`: the `su` that sudo-rs ships on Ubuntu 26.04 (`/usr/lib/cargo/bin/su`) is on the stock allowlist, so `check` no longer reports `suid` drifted after every sudo-rs upgrade. A copy already stripped stays stripped until the next sudo-rs upgrade or `rollback --only suid` (#105).
+- `[suid]`: the `su` that sudo-rs ships on Ubuntu 26.04 (`/usr/lib/cargo/bin/su`) is on the stock allowlist, so `check` no longer reports `suid` drifted after every sudo-rs upgrade. A copy already stripped stays stripped until the next sudo-rs upgrade restores it (#105).
 - `[github_runner]` rollback no longer ends with `FAILED: github runner
   services restored config did not validate or reload` after removing a
   runner: the reload guard now skips runners whose unit is gone.
