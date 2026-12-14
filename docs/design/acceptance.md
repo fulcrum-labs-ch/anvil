@@ -66,7 +66,7 @@ the environment.
 | `beszel.toml` | `--beszel` only: `[beszel] hub = true` (hub and agent on one host) |
 | `podman.toml` | `--podman` only: `[podman]`, `[containers] runtime = "podman"` and one Quadlet, `accept`: `docker.io/library/nginx:alpine` on `127.0.0.1:18090` |
 | `podman-docker.toml` | `--podman` only: `[docker]` + `[podman]`; `validate` must refuse it, it is never applied |
-| `podman-runner.toml` | `--podman` only: `[podman]`, `[ci_resources]` and `[forgejo_runner] docker = "podman"` with a `docker://` label; its url/uuid/token come from `ANVIL_ACCEPT_FORGEJO_URL`/`_UUID`/`_TOKEN`, or, without them, from a runner the stage registers on its own Forgejo (`podman-forge.toml`) |
+| `podman-runner.toml` | `--podman` only: `[podman]`, `[ci_resources]` and `[forgejo_runner] docker = "podman"` with a `docker://` label; its url/uuid/token come from `ANVIL_ACCEPT_FORGEJO_URL`/`_UUID`/`_TOKEN`, or, without them, from a runner the stage registers on its own Forgejo (`podman-forge.toml`, whose `[caddy]` and `[forgejo]` sections it then appends here, so `check` sees no applied module without a section) |
 | `podman-forge.toml` | `--podman` without `ANVIL_ACCEPT_FORGEJO_TOKEN`: `podman-services.toml`'s Forgejo again (kept DB, `actions = true`) behind `[caddy] ca = "internal"`, site `git.accept.invalid` for `127.0.0.1` only |
 | `podman-runner-docker.toml` | `--podman` only: `docker = "podman"` without `[podman]`; `validate` must refuse it, it is never applied |
 | `podman-services.toml` | `--podman` only: `[podman]`, `[forgejo] deploy = "quadlet"` (admin `accept-admin`, throwaway secrets), `[greptimedb]`, `[headscale] headplane = true` on `127.0.0.1:3001` |
