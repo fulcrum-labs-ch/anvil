@@ -644,6 +644,8 @@ step 9 deletes the repo. sysbox stays, and so does the forgejo-runner binary if 
 `ANVIL_ACCEPT_TS_CONTROL=<user>@<box-2> scripts/acceptance.sh --tailscale <user>@<box-1>`
 checks `[tailscale] ssh` and `tailnet_only_ssh` (#24) on `<box-1>`, as root
 or a sudo user. Both boxes must be fresh and disposable: nothing is undone.
+`<box-2>` takes the same key and a root or passwordless-sudo login, and
+`<box-1>` must reach it on TCP 8080 (headscale). The flag runs alone.
 
 `<box-2>` is the control box. The stage applies `[headscale]` to it (plain
 http on `0.0.0.0:8080`, an `ssh` policy rule from `autogroup:member` to

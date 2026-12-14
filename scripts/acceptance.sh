@@ -58,6 +58,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ $TARGET == ?*@?* ]] || { echo "usage: $0 [--dry-run] [--yes] [--containers] [--beszel] [--podman] [--coding-agents] [--hygiene [--greptimedb]] [--monitoring] [--in-use] [--forgejo-sandbox] [--tailscale] <user@host>" >&2; exit 2; }
 [[ $GREPTIMEDB == 0 || $HYGIENE == 1 ]] || { echo "--greptimedb needs --hygiene" >&2; exit 2; }
+[[ $TAILSCALE == 0 || $((CONTAINERS + BESZEL + PODMAN + CODING_AGENTS + HYGIENE + MONITORING + IN_USE + SANDBOX)) == 0 ]] || { echo "--tailscale runs alone" >&2; exit 2; }
 LOGIN=${TARGET%@*} HOST=${TARGET#*@}
 OPS=ops NEW_PORT=2222
 TIMEOUT=${ANVIL_ACCEPT_TIMEOUT:-900}
@@ -911,6 +912,7 @@ if [[ $TAILSCALE == 1 ]]; then
   [[ $CTL == ?*@?* ]] || die "--tailscale needs ANVIL_ACCEPT_TS_CONTROL=<user@host>: a second fresh box for the throwaway headscale"
   CTL_LOGIN=${CTL%@*} CTL_HOST=${CTL#*@}
   [[ $CTL_HOST != "$HOST" ]] || die "ANVIL_ACCEPT_TS_CONTROL must be another box than $HOST"
+  [[ $CTL_HOST != *:* ]] || die "ANVIL_ACCEPT_TS_CONTROL: a host name or IPv4 address (headscale listens on IPv4 here)"
   TS_URL=http://$CTL_HOST:8080 TS_PORT=22 TS_IP=100.64.0.2  # the address: read from the target below
   TS_PROXY="ssh -i $PRIVKEY -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$KNOWN_HOSTS -W %h:%p $CTL_LOGIN@$CTL_HOST"
   export ANVIL_ACCEPT_TS_KEY=dry-run
@@ -980,7 +982,7 @@ EOF
   { cat "$WORK/ts-ctl.toml"; printf '%s\n' "$TS_BASE"; } > "$WORK/ts-ctl-node.toml"
   chmod 0600 "$WORK"/ts-ctl*.toml
   ts_validate() { local f; for f in ts-ctl ts-ctl-node ts-base-pub ts-ssh-net ts-only4-net ts-port-pub ts-only5-net; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
-  step "validate tailscale fixtures (local)" ts_validate
+  gate "validate tailscale fixtures (local)" ts_validate
   # What a failed run leaves to read: the boxes may be gone by then.
   ts_dump() {
     local d='tailscale status || true; tailscale debug prefs | grep -E "RunSSH|ControlURL" || true; ufw status verbose || true; ufw show added || true; ss -Htln || true; journalctl -u tailscaled -n 40 --no-pager || true'
@@ -996,7 +998,10 @@ EOF
     show_modules "$WORK/$2.json"
     [[ $DRY == 1 ]] && return 0
     [[ $rc -ne 0 ]] || { note "apply exited 0"; return 1; }
-    assert_status "$WORK/$2.json" tailscale failed
+    assert_status "$WORK/$2.json" tailscale failed || return 1
+    # The module's line for a failed "tailscale set --ssh", not another failure (a prefs read, tailscale up).
+    jq -e '.[0].modules[] | select(.module == "tailscale") | .reason // "" | contains("tailscale set --ssh failed")' "$WORK/$2.json" >/dev/null \
+      || { note "tailscale failed, but not at tailscale set --ssh"; return 1; }
   }
   # The control box answers the target over the tailnet (headscale's restart
   # for a policy can leave its own node offline: restart tailscaled once).
@@ -1058,7 +1063,7 @@ tailscale status; exit 1" || return 1
     step "$n. Tailscale SSH off again (by hand, over the public address)" ts_on pub "tailscale set --ssh=false && $(ts_runssh false)"
     # anvil's own master lingers 60s, and any SSH connection on a tailnet
     # address is the cutover's proof.
-    step "$n. no SSH connection on the tailnet address is left" ts_on pub "for _ in \$(seq 60); do
+    gate "$n. no SSH connection on the tailnet address is left" ts_on pub "for _ in \$(seq 60); do
   ss -Htn state established '( sport = :$p )' | awk '{print \$3}' | grep -F \"\$(tailscale ip -4):\" >/dev/null || exit 0
   sleep 2
 done
@@ -1093,7 +1098,7 @@ exit 1"
   ts_cutover 4
 
   # 5. The same with sshd on $NEW_PORT.
-  step "5. pre-open $NEW_PORT in ufw (guard: a dropped session mid-move cannot lock out)" ts_on pub "ufw allow $NEW_PORT/tcp"
+  gate "5. pre-open $NEW_PORT in ufw (guard: a dropped session mid-move cannot lock out)" ts_on pub "ufw allow $NEW_PORT/tcp"
   gate "5. sshd to $NEW_PORT (apply over port 22)" apply_ok ts-port-pub.toml ts-port
   TS_PORT=$NEW_PORT; ts_hosts
   gate "5. fresh public login on $NEW_PORT" rssh "$LOGIN" "$NEW_PORT" true
