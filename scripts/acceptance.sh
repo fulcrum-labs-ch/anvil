@@ -1422,6 +1422,9 @@ echo 'no trusted https on $FJ_NAME'; journalctl -u caddy -n 20 --no-pager; exit 
       uuid=$(printf %s "$tok" | rssh "$OPS" 22 "$reg" | grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' | tail -n1) || return 1
       [[ -n $uuid ]] || { note "forgejo-cli printed no runner UUID"; return 1; }
       export ANVIL_ACCEPT_FORGEJO_URL=https://$FJ_NAME/ ANVIL_ACCEPT_FORGEJO_UUID=$uuid ANVIL_ACCEPT_FORGEJO_TOKEN=$tok
+      # The runner's config names the instance too: check reports an applied
+      # module missing from its config as drift.
+      sed -n '/^\[caddy\]/,$p' "$WORK/podman-forge.toml" >> "$WORK/podman-runner.toml"
     }
     step "podman runner: Caddy's CA trusted, https answers, a runner registered (secret on stdin)" fj_register
   fi
@@ -1478,6 +1481,7 @@ exit $rc'
     # root is the forgejo-runner uid, not host root.
     in_slice() {
       rsudo "$OPS" 22 '
+cd /  # runuser keeps the cwd, and the login'"'"'s home is closed to forgejo-runner
 xdg=/run/user/$(id -u forgejo-runner)
 p() { runuser -u forgejo-runner -- env XDG_RUNTIME_DIR="$xdg" CONTAINER_HOST="unix://$xdg/forgejo-runner/podman.sock" podman "$@"; }
 cid=$(p run -d --rm docker.io/library/alpine:3 sleep 120)
@@ -1498,6 +1502,7 @@ exit $rc'
     # in the lingering /run/user/<uid>; the next start could not join it.
     restart_twice() {
       rsudo "$OPS" 22 '
+cd /
 u=anvil-forgejo-runner.service
 xdg=/run/user/$(id -u forgejo-runner)
 for _ in 1 2; do
