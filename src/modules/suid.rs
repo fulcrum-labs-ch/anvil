@@ -38,6 +38,8 @@ pub const STOCK_ALLOWLIST: &[&str] = &[
     "/usr/bin/sudo",
     "/usr/bin/su",
     "/bin/su",
+    // sudo-rs on Ubuntu 26.04 ships its own su; package upgrades restore the bit.
+    "/usr/lib/cargo/bin/su",
     "/usr/bin/passwd",
     "/usr/bin/chsh",
     "/usr/bin/chfn",
@@ -342,6 +344,18 @@ mod tests {
         let apply = module(|_| {}).declaration().render_apply();
         assert!(apply.contains("'/usr/lib/snapd/snap-confine'"));
         assert!(apply.contains("'/sbin/mount.nfs'"));
+    }
+
+    #[test]
+    fn allowlist_keeps_sudo_rs_su() {
+        // Ubuntu 26.04: sudo-rs ships its own setuid su, a separate file from
+        // util-linux's /usr/bin/su, so the symlink step cannot cover it.
+        let su = "/usr/lib/cargo/bin/su";
+        assert!(STOCK_ALLOWLIST.contains(&su), "{su} missing");
+        let decl = module(|_| {}).declaration();
+        let quoted = shell_escape(su);
+        assert!(decl.render_probe().contains(&quoted), "probe allows {su}");
+        assert!(decl.render_apply().contains(&quoted), "apply allows {su}");
     }
 
     #[test]
