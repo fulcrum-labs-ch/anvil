@@ -1489,7 +1489,7 @@ pid=$(p inspect -f "{{.State.Pid}}" "$cid")
 cat "/proc/$pid/cgroup"; systemctl show -p MemoryMax anvil-forgejo-runner.service
 # Not asserted, for the PR: helpers the user manager may hold (outside the slice).
 for h in "pause:$(cat "$xdg/libpod/tmp/pause.pid" 2>/dev/null)" "aardvark-dns:$(pgrep -u forgejo-runner -x aardvark-dns | head -n1)"; do
-  [ -z "${h#*:}" ] || printf '%s %s\n' "${h%%:*}" "$(cat "/proc/${h#*:}/cgroup" 2>/dev/null)"
+  [ -z "${h#*:}" ] || printf "%s %s\n" "${h%%:*}" "$(cat "/proc/${h#*:}/cgroup" 2>/dev/null)"
 done
 rc=0
 grep -q "/ci.slice/anvil-forgejo-runner.service" "/proc/$pid/cgroup" || rc=1
