@@ -11,6 +11,7 @@
 #   scripts/acceptance.sh --monitoring admin@my-box       # only the monitoring checks, on a Docker box in use
 #   scripts/acceptance.sh --in-use admin@my-box           # the monitoring follow-ups, read-only
 #   scripts/acceptance.sh --forgejo-sandbox admin@my-box  # only the Forgejo sandbox checks, on a Docker box in use
+#   ANVIL_ACCEPT_TS_CONTROL=root@box-2 scripts/acceptance.sh --tailscale root@box-1  # only the Tailscale SSH checks, two fresh boxes
 #
 # <user@host>: a fresh box reachable on port 22 with key login, as root or a
 # user with passwordless sudo. Creates the sudo user `ops` with your key and
@@ -27,12 +28,14 @@
 # ANVIL_ACCEPT_FORGEJO_API_TOKEN, a token with write:repository + write:user, are set; ANVIL_ACCEPT_SANDBOX_EXTRA = path to a
 # TOML file with this host's [docker]/[github_runner] sections, so daemon.json
 # stays as is; ANVIL_ACCEPT_SANDBOX_RUNTIME=docker-rootless tests the
-# per-slot rootless engine instead of sysbox). Env: ANVIL_ACCEPT_KEY (public key, default
+# per-slot rootless engine instead of sysbox), --tailscale ([tailscale] ssh and
+# tailnet_only_ssh on a fresh box; ANVIL_ACCEPT_TS_CONTROL=<user@host> is a second
+# fresh box for a throwaway headscale). Env: ANVIL_ACCEPT_KEY (public key, default
 # ~/.ssh/id_ed25519.pub or the first ~/.ssh/*.pub), ANVIL (binary),
 # ANVIL_PREBUILT=1 (skip cargo build), ANVIL_ACCEPT_TIMEOUT (per call, 900s).
 set -euo pipefail
 
-DRY=0 YES=0 CONTAINERS=0 BESZEL=0 PODMAN=0 CODING_AGENTS=0 HYGIENE=0 GREPTIMEDB=0 MONITORING=0 IN_USE=0 SANDBOX=0 TARGET=""
+DRY=0 YES=0 CONTAINERS=0 BESZEL=0 PODMAN=0 CODING_AGENTS=0 HYGIENE=0 GREPTIMEDB=0 MONITORING=0 IN_USE=0 SANDBOX=0 TAILSCALE=0 TARGET=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --dry-run) DRY=1 ;;
@@ -46,14 +49,16 @@ while [[ $# -gt 0 ]]; do
     --monitoring) MONITORING=1 ;;
     --in-use) IN_USE=1 ;;
     --forgejo-sandbox) SANDBOX=1 ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    --tailscale) TAILSCALE=1 ;;
+    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
     *) [[ -z $TARGET ]] || { echo "one <user@host> only" >&2; exit 2; }; TARGET=$1 ;;
   esac
   shift
 done
-[[ $TARGET == ?*@?* ]] || { echo "usage: $0 [--dry-run] [--yes] [--containers] [--beszel] [--podman] [--coding-agents] [--hygiene [--greptimedb]] [--monitoring] [--in-use] [--forgejo-sandbox] <user@host>" >&2; exit 2; }
+[[ $TARGET == ?*@?* ]] || { echo "usage: $0 [--dry-run] [--yes] [--containers] [--beszel] [--podman] [--coding-agents] [--hygiene [--greptimedb]] [--monitoring] [--in-use] [--forgejo-sandbox] [--tailscale] <user@host>" >&2; exit 2; }
 [[ $GREPTIMEDB == 0 || $HYGIENE == 1 ]] || { echo "--greptimedb needs --hygiene" >&2; exit 2; }
+[[ $TAILSCALE == 0 || $((CONTAINERS + BESZEL + PODMAN + CODING_AGENTS + HYGIENE + MONITORING + IN_USE + SANDBOX)) == 0 ]] || { echo "--tailscale runs alone" >&2; exit 2; }
 LOGIN=${TARGET%@*} HOST=${TARGET#*@}
 OPS=ops NEW_PORT=2222
 TIMEOUT=${ANVIL_ACCEPT_TIMEOUT:-900}
@@ -196,6 +201,7 @@ CLEAN_EXIT=0
 cleanup() {
   local rc=$?
   set +e
+  if [[ $FAILED == 1 || $GATE_FAILED == 1 ]] && declare -F ts_dump >/dev/null; then ts_dump; fi
   if [[ $GATE_FAILED == 1 ]]; then
     echo
     echo "A reachability gate failed. The lifeline session (if it is still up) is your way in:"
@@ -242,6 +248,12 @@ elif [[ $DRY == 0 && $YES == 0 && $SANDBOX == 1 ]]; then
   echo "This runs the Forgejo sandbox checks on $HOST: an ephemeral forgejo_runner (one sysbox sandbox), a throwaway"
   echo "repo on ${ANVIL_ACCEPT_FORGEJO_URL:-its own Forgejo behind Caddy (ACME, opens 80/443) on ${HOST//./-}.sslip.io} with one workflow;"
   echo "then rolls forgejo_runner back and deletes the repo (and its own Forgejo and Caddy)."
+  read -r -p "Type the host ($HOST) to continue: " answer
+  [[ $answer == "$HOST" ]] || die "not confirmed"
+elif [[ $DRY == 0 && $YES == 0 && $TAILSCALE == 1 ]]; then
+  echo
+  echo "This runs the Tailscale SSH checks on $HOST with ${ANVIL_ACCEPT_TS_CONTROL:-<ANVIL_ACCEPT_TS_CONTROL unset>} as its headscale: ufw on,"
+  echo "public SSH closed and re-opened twice, sshd moved to $NEW_PORT. Nothing is undone. Two disposable boxes only."
   read -r -p "Type the host ($HOST) to continue: " answer
   [[ $answer == "$HOST" ]] || die "not confirmed"
 elif [[ $DRY == 0 && $YES == 0 && $MONITORING == 1 ]]; then
@@ -884,6 +896,213 @@ exit \$rc"
   step "6. remove the probe container, test data dir, Vector state, images" mo_root \
     "systemctl stop anvil-monitoring-ci-$MO_TAG.service 2>/dev/null || true; docker rm -f $MO_CTR >/dev/null 2>&1 || true; rm -rf $MO_DATA; find /var/lib/vector -mindepth 1 -delete 2>/dev/null || true
 docker image rm $MO_IMG greptime/greptimedb:v1.3.0 >/dev/null 2>&1 || true"
+  CLEAN_EXIT=1
+  exit 0
+fi
+
+# --------------------------------------------------- --tailscale only ---
+# docs/design/acceptance.md "--tailscale" (#24): [tailscale] ssh and
+# tailnet_only_ssh as $LOGIN on a fresh box. A second fresh box
+# (ANVIL_ACCEPT_TS_CONTROL=<user@host>) gets a throwaway headscale and is the
+# jump host, so anvil's session reaches the target from a tailnet address.
+# Nothing is undone at the end: both boxes stay joined, the target's sshd is
+# on $NEW_PORT with Tailscale SSH on.
+if [[ $TAILSCALE == 1 ]]; then
+  CTL=${ANVIL_ACCEPT_TS_CONTROL:-}
+  [[ $CTL == ?*@?* ]] || die "--tailscale needs ANVIL_ACCEPT_TS_CONTROL=<user@host>: a second fresh box for the throwaway headscale"
+  CTL_LOGIN=${CTL%@*} CTL_HOST=${CTL#*@}
+  [[ $CTL_HOST != "$HOST" ]] || die "ANVIL_ACCEPT_TS_CONTROL must be another box than $HOST"
+  [[ $CTL_HOST != *:* ]] || die "ANVIL_ACCEPT_TS_CONTROL: a host name or IPv4 address (headscale listens on IPv4 here)"
+  TS_URL=http://$CTL_HOST:8080 TS_PORT=22 TS_IP=100.64.0.2  # the address: read from the target below
+  TS_PROXY="ssh -i $PRIVKEY -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$KNOWN_HOSTS -W %h:%p $CTL_LOGIN@$CTL_HOST"
+  export ANVIL_ACCEPT_TS_KEY=dry-run
+  on_ctl() { local HOST=$CTL_HOST; "$@"; }  # rssh/rsudo against the control box
+  # ts_on <pub|net> <script>: root on the target, over its public address or
+  # (through the control box) its tailnet address.
+  ts_on() {
+    local sudo="" addr=$HOST; [[ $LOGIN == root ]] || sudo="sudo -n"
+    local o=(-o ControlMaster=no -o ControlPath=none)
+    [[ $1 == pub ]] || { addr=$TS_IP; o+=(-o "ProxyCommand=$TS_PROXY"); }
+    if [[ $DRY == 1 ]]; then
+      run ssh "${SSH_OPTS[@]}" -i "$PRIVKEY" "${o[@]}" -p "$TS_PORT" "$LOGIN@$addr" "$sudo bash -euo pipefail -s"
+      printf '%s\n' "$2" | sed 's/^/      | /' >&2
+      return 0
+    fi
+    run ssh "${SSH_OPTS[@]}" -i "$PRIVKEY" "${o[@]}" -p "$TS_PORT" "$LOGIN@$addr" "$sudo bash -euo pipefail -s" <<<"$2"
+  }
+  # The [host] files the fixtures include: ts-pub-host.toml and ts-net-host.toml.
+  ts_hosts() {
+    local v addr extra
+    for v in pub net; do
+      addr=$HOST extra=""
+      [[ $v == pub ]] || { addr=$TS_IP; extra=", \"ProxyCommand=$TS_PROXY\""; }
+      printf '[host]\naddress = "%s"\nuser = "%s"\nport = %s\nidentity_file = "%s"\nssh_options = ["UserKnownHostsFile=%s", "IdentitiesOnly=yes"%s]\n' \
+        "$addr" "$LOGIN" "$TS_PORT" "$PRIVKEY" "$KNOWN_HOSTS" "$extra" > "$WORK/ts-$v-host.toml"
+      chmod 0600 "$WORK/ts-$v-host.toml"
+    done
+  }
+  # ts_fix <name> <body>: ts-<name>-pub.toml and ts-<name>-net.toml.
+  ts_fix() {
+    local v
+    for v in pub net; do
+      printf 'include = ["ts-%s-host.toml"]\n%s\n' "$v" "$2" > "$WORK/ts-$1-$v.toml"
+      chmod 0600 "$WORK/ts-$1-$v.toml"
+    done
+  }
+  TS_BASE="[tailscale]
+login_server = \"$TS_URL\"
+auth_key = \"\${ANVIL_ACCEPT_TS_KEY}\""
+  TS_FW="[firewall]
+restrict_ssh = false"
+  TS_SSHD="[sshd]
+port = $NEW_PORT"
+  [[ $LOGIN != root ]] || TS_SSHD+=$'\ndisable_root_login = false'
+  TS_USERS='"root"'; [[ $LOGIN == root ]] || TS_USERS+=", \"$LOGIN\""
+  ts_hosts
+  ts_fix base "$TS_BASE"
+  ts_fix ssh "$TS_BASE"$'\nssh = true'
+  ts_fix only4 "$TS_FW"$'\n'"$TS_BASE"$'\nssh = true\ntailnet_only_ssh = true'
+  ts_fix port "$TS_SSHD"$'\n'"$TS_FW"$'\n'"$TS_BASE"
+  ts_fix only5 "$TS_SSHD"$'\n'"$TS_FW"$'\n'"$TS_BASE"$'\nssh = true\ntailnet_only_ssh = true'
+  # The control box: headscale over plain http on its public address (a
+  # throwaway), one reusable key, and an ssh rule so Tailscale SSH lets the
+  # nodes of that key's user into each other.
+  printf '[host]\naddress = "%s"\nuser = "%s"\nport = 22\nidentity_file = "%s"\nssh_options = ["UserKnownHostsFile=%s", "IdentitiesOnly=yes"]\n' \
+    "$CTL_HOST" "$CTL_LOGIN" "$PRIVKEY" "$KNOWN_HOSTS" > "$WORK/ts-ctl-host.toml"
+  cat > "$WORK/ts-ctl.toml" <<EOF
+include = ["ts-ctl-host.toml"]
+[headscale]
+server_url = "$TS_URL"
+listen_addr = "0.0.0.0:8080"
+acl_policy = '''{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}],"ssh":[{"action":"accept","src":["autogroup:member"],"dst":["autogroup:self"],"users":[$TS_USERS]}]}'''
+[[headscale.auth_keys]]
+name = "accept"
+reusable = true
+EOF
+  { cat "$WORK/ts-ctl.toml"; printf '%s\n' "$TS_BASE"; } > "$WORK/ts-ctl-node.toml"
+  chmod 0600 "$WORK"/ts-ctl*.toml
+  ts_validate() { local f; for f in ts-ctl ts-ctl-node ts-base-pub ts-ssh-net ts-only4-net ts-port-pub ts-only5-net; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
+  gate "validate tailscale fixtures (local)" ts_validate
+  # What a failed run leaves to read: the boxes may be gone by then.
+  ts_dump() {
+    local d='tailscale status || true; tailscale debug prefs | grep -E "RunSSH|ControlURL" || true; ufw status verbose || true; ufw show added || true; ss -Htln || true; journalctl -u tailscaled -n 40 --no-pager || true'
+    say "state after a failure: target, then control"
+    ts_on pub "$d" || ts_on net "$d" || true
+    on_ctl rsudo "$CTL_LOGIN" 22 'tailscale status || true; headscale nodes list || true; journalctl -u headscale -n 40 --no-pager || true' || true
+  }
+  ts_runssh() { printf 'tailscale debug prefs | grep -E %s >/dev/null' "'\"RunSSH\": *$1'"; }
+  # ts_refused <fixture> <tag>: tailscale fails (tailscale's own refusal), apply exits non-zero.
+  ts_refused() {
+    local rc=0
+    ff apply -c "$WORK/$1" --output json --timeout "$TIMEOUT" > "$WORK/$2.json" || rc=$?
+    show_modules "$WORK/$2.json"
+    [[ $DRY == 1 ]] && return 0
+    [[ $rc -ne 0 ]] || { note "apply exited 0"; return 1; }
+    assert_status "$WORK/$2.json" tailscale failed || return 1
+    # The module's line for a failed "tailscale set --ssh", not another failure (a prefs read, tailscale up).
+    jq -e '.[0].modules[] | select(.module == "tailscale") | .reason // "" | contains("tailscale set --ssh failed")' "$WORK/$2.json" >/dev/null \
+      || { note "tailscale failed, but not at tailscale set --ssh"; return 1; }
+  }
+  # The control box answers the target over the tailnet (headscale's restart
+  # for a policy can leave its own node offline: restart tailscaled once).
+  ts_net_up() {
+    on_ctl rsudo "$CTL_LOGIN" 22 "for i in \$(seq 40); do
+  tailscale ping -c 1 --timeout 3s $TS_IP >/dev/null 2>&1 && exit 0
+  [ \$i != 10 ] || systemctl restart tailscaled
+  sleep 2
+done
+tailscale status; exit 1" || return 1
+    # The session really arrives on the target's tailnet address.
+    ts_on net "ss -Htn state established '( sport = :$TS_PORT )' | awk '{print \$3}' | grep -F \"\$(tailscale ip -4):\" >/dev/null"
+  }
+
+  ts_prep() {
+    local w='command -v cloud-init >/dev/null && cloud-init status --wait >/dev/null 2>&1; . /etc/os-release && echo "$PRETTY_NAME"'
+    rssh "$LOGIN" 22 "$w" && on_ctl rssh "$CTL_LOGIN" 22 "$w"
+  }
+  gate "0. connect to the target and the control box, wait for cloud-init" ts_prep
+  gate "0. control: apply [headscale] (http on 8080, an ssh rule, one reusable key)" apply_ok ts-ctl.toml ts-ctl
+  ts_key() { # stdout only, never argv or a file here
+    [[ $DRY == 1 ]] && { on_ctl rsudo "$CTL_LOGIN" 22 'cat /var/lib/headscale/preauth-accept.key'; return 0; }
+    ANVIL_ACCEPT_TS_KEY=$(on_ctl rsudo "$CTL_LOGIN" 22 'cat /var/lib/headscale/preauth-accept.key') || return 1
+    [[ -n $ANVIL_ACCEPT_TS_KEY ]]
+  }
+  gate "0. control: read the pre-auth key (not printed)" ts_key
+  gate "0. control joins its tailnet" apply_ok ts-ctl-node.toml ts-ctl-node
+  gate "0. target joins over the public address (ssh not set)" apply_ok ts-base-pub.toml ts-join
+  ts_addr() {
+    [[ $DRY == 1 ]] && { ts_on pub 'tailscale ip -4'; return 0; }
+    TS_IP=$(ts_on pub 'tailscale ip -4' | head -n1) || return 1
+    [[ $TS_IP =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { note "no tailnet address: $TS_IP"; return 1; }
+    ts_hosts
+  }
+  gate "0. the target's tailnet address" ts_addr
+  gate "0. control reaches the target over the tailnet; a login through it arrives on the tailnet address" ts_net_up
+
+  # 1-3 (#24): the guard, enabling over the public address, a later tailscale up.
+  step "1. guard: ssh = true over the tailnet is refused by tailscale, apply fails" ts_refused ts-ssh-net.toml ts-guard
+  step "1. RunSSH still off" ts_on pub "$(ts_runssh false)"
+  step "2. ssh = true over the public address" apply_ok ts-ssh-pub.toml ts-ssh
+  step "2. RunSSH on" ts_on pub "$(ts_runssh true)"
+  step "2. idempotent: re-apply ok, check 0, diff empty" converged ts-ssh-pub.toml ts-ssh
+  ts_reup() {
+    ts_on pub 'tailscale down' || return 1
+    apply_ok ts-base-pub.toml ts-reup || return 1
+    assert_status "$WORK/ts-reup.json" tailscale changed || return 1
+    ts_on pub "tailscale status >/dev/null && $(ts_runssh true)"
+  }
+  step "3. ssh unset after true: after tailscale down, apply runs tailscale up again and RunSSH stays on" ts_reup
+
+  # 4-6 on $TS_PORT, with fixture ts-only<n>: nothing cut over from the public
+  # address; over the tailnet the cutover, then step 1's refusal; the manual
+  # step; Tailscale SSH; rollback.
+  ts_cutover() {
+    local n=$1 f=ts-only$1 p=$TS_PORT
+    local world="ufw show added | grep -xF 'ufw allow $p/tcp' >/dev/null"
+    local scoped="ufw show added | grep -xF 'ufw allow in on tailscale0 to any port $p proto tcp' >/dev/null"
+    step "$n. Tailscale SSH off again (by hand, over the public address)" ts_on pub "tailscale set --ssh=false && $(ts_runssh false)"
+    # anvil's own master lingers 60s, and any SSH connection on a tailnet
+    # address is the cutover's proof.
+    gate "$n. no SSH connection on the tailnet address is left" ts_on pub "for _ in \$(seq 60); do
+  ss -Htn state established '( sport = :$p )' | awk '{print \$3}' | grep -F \"\$(tailscale ip -4):\" >/dev/null || exit 0
+  sleep 2
+done
+exit 1"
+    step "$n. tailnet_only_ssh over the public address: applied" apply_ok "$f-pub.toml" "$f-pub"
+    step "$n. nothing cut over: $p/tcp open to all, no tailscale0 rule, RunSSH off" ts_on pub "$world && ! { $scoped; } && $(ts_runssh false)"
+    step "$n. control reaches the target over the tailnet" ts_net_up
+    step "$n. over the tailnet: the cutover, then tailscale's refusal of ssh = true" ts_refused "$f-net.toml" "$f-net"
+    step "$n. cut over: $p/tcp on tailscale0 only, RunSSH off" ts_on net "$scoped && ! { $world; } && ! ufw show added | grep -xF 'ufw limit $p/tcp' >/dev/null && $(ts_runssh false)"
+    ts_closed() { [[ $DRY == 1 ]] && { rssh "$LOGIN" "$p" true; return 0; }; ! rssh "$LOGIN" "$p" true; }
+    step "$n. no public login on $p any more" ts_closed
+    # It may cut the session it runs in: judged by the next step.
+    ts_manual() { ts_on net 'tailscale set --ssh --accept-risk=lose-ssh' || note "the session ended with the command"; }
+    step "$n. the manual step, over the tailnet: tailscale set --ssh --accept-risk=lose-ssh" ts_manual
+    step "$n. RunSSH on" ts_on net "$(ts_runssh true)"
+    # The control box holds no key for the target: only Tailscale SSH lets it in.
+    ts_login() {
+      [[ $DRY == 1 ]] && { on_ctl rssh "$CTL_LOGIN" 22 "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 root@$TS_IP echo tailscale-ssh-ok"; return 0; }
+      on_ctl rssh "$CTL_LOGIN" 22 "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 root@$TS_IP echo tailscale-ssh-ok" | grep -x tailscale-ssh-ok >/dev/null
+    }
+    step "$n. login through Tailscale SSH from the control box (no key)" ts_login
+    ts_aligned() {
+      local rc=0
+      ff check -c "$WORK/$f-net.toml" --output json --timeout "$TIMEOUT" > "$WORK/$f-check.json" || rc=$?
+      show_modules "$WORK/$f-check.json"; want_rc 0 "$rc"
+    }
+    step "$n. check over the tailnet: aligned (exit 0)" ts_aligned
+    step "6. rollback --only tailscale over the tailnet (port $p)" rollback_only "$f-net.toml" "$f-rollback" tailscale
+    step "6. $p/tcp open to all again, tailscale0 rule gone, RunSSH still on" ts_on net "$world && ! { $scoped; } && $(ts_runssh true)"
+    gate "6. fresh public login on $p" rssh "$LOGIN" "$p" true
+  }
+  ts_cutover 4
+
+  # 5. The same with sshd on $NEW_PORT.
+  gate "5. pre-open $NEW_PORT in ufw (guard: a dropped session mid-move cannot lock out)" ts_on pub "ufw allow $NEW_PORT/tcp"
+  gate "5. sshd to $NEW_PORT (apply over port 22)" apply_ok ts-port-pub.toml ts-port
+  TS_PORT=$NEW_PORT; ts_hosts
+  gate "5. fresh public login on $NEW_PORT" rssh "$LOGIN" "$NEW_PORT" true
+  ts_cutover 5
   CLEAN_EXIT=1
   exit 0
 fi

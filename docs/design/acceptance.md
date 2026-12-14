@@ -639,6 +639,45 @@ missing; busybox is pulled inside the sandbox only. **Reverted?** Step 8, and
 step 9 deletes the repo. sysbox stays, and so does the forgejo-runner binary if it was there before.
 **Lockout risk:** none.
 
+## `--tailscale` (alone, on two fresh boxes)
+
+`ANVIL_ACCEPT_TS_CONTROL=<user>@<box-2> scripts/acceptance.sh --tailscale <user>@<box-1>`
+checks `[tailscale] ssh` and `tailnet_only_ssh` (#24) on `<box-1>`, as root
+or a sudo user. Both boxes must be fresh and disposable: nothing is undone.
+`<box-2>` takes the same key and a root or passwordless-sudo login, and
+`<box-1>` must reach it on TCP 8080 (headscale). The flag runs alone.
+
+`<box-2>` is the control box. The stage applies `[headscale]` to it (plain
+http on `0.0.0.0:8080`, an `ssh` policy rule from `autogroup:member` to
+`autogroup:self`, one reusable pre-auth key) and joins it to that tailnet. The
+key is read from the box over ssh into the environment for `auth_key =
+"${ANVIL_ACCEPT_TS_KEY}"`; it is never printed or written here. "Over the
+tailnet" means `[host] address` is `<box-1>`'s tailnet address with
+`ProxyCommand=ssh … -W %h:%p <user>@<box-2>`, so the session arrives on
+`<box-1>` from a tailnet address.
+
+| Step | Checks |
+|---|---|
+| 0 (gates) | Both boxes answer; headscale applied; the key read; both joined; `tailscale ping` from the control box; a login through it shows up in `ss` on the tailnet address |
+| 1 | `ssh = true` over the tailnet: tailscale refuses, `tailscale` is `failed`, `apply` exits non-zero, `RunSSH` stays off |
+| 2 | The same config over the public address: `RunSSH` on; re-apply all ok, `check` 0, `diff` empty |
+| 3 | `ssh` unset, after `tailscale down`: `apply` runs `tailscale up` again (`changed`), `RunSSH` stays on |
+| 4 | `RunSSH` off by hand, no SSH connection left on the tailnet address. `ssh` + `tailnet_only_ssh` with `[firewall]` over the public address: `22/tcp` stays open to all, no `tailscale0` rule, `RunSSH` off. Over the tailnet: the scoped rule replaces the world-open one, then step 1's refusal; a fresh public login fails. After `tailscale set --ssh --accept-risk=lose-ssh` on the box: `RunSSH` on, the control box (which holds no key) logs in as root through Tailscale SSH, `check` over the tailnet exits 0 |
+| 6 | `rollback --only tailscale` over the tailnet: `22/tcp` open to all again, the scoped rule gone, `RunSSH` still on, a fresh public login works (gate) |
+| 5 | `ufw allow 2222/tcp` by hand, `[sshd] port = 2222` applied over port 22 (gate), then steps 4 and 6 again on 2222 |
+
+A failed run prints, before the results, `tailscale status`, the ufw rules,
+listeners and the `tailscaled` journal of `<box-1>`, and the node list and
+`headscale` journal of `<box-2>`.
+
+**Host:** `<box-2>`: headscale (`.deb`), its user, config, database and
+policy, tailscale, joined. `<box-1>`: tailscale, joined, ufw enabled (deny
+incoming), sshd on 2222 with anvil's sshd drop-in (root login left as it was
+for a root run), Tailscale SSH on. **Reverted?** No. **Lockout risk:** real
+on `<box-1>`: public SSH is closed twice, with the tailnet through
+`<box-2>` as the only way in. There is no lifeline session; the provider's
+console is the fallback.
+
 ## Host state after a full run
 
 | Area | State | From |
@@ -671,8 +710,7 @@ again.
 | containers | `--containers` | Self-contained, but it installs Docker and pulls images, which the core run should not need |
 | Docker publish vs ufw | `--containers` | Your own machine is the "other host" for the inbound check. Outbound is printed, not asserted (Docker documents it as lost with `iptables=false`) |
 | beszel | `--beszel` (steps 1, 2, 4, 5) | Self-contained. Step 3 (admin account in the web UI) needs a browser. Step 6 (outbound mode, tailnet mode) needs a token or a tailnet: stays manual |
-| tailscale rollback after a real cutover | Manual | Closes public SSH. It needs an auth key, a second tailnet device and a check from outside the tailnet. The only guard is a person with a console |
-| tailnet-only cutover | Manual | Same as the tailscale rollback: tailnet, a second device, and the address switch to the tailnet name |
+| Tailscale SSH, tailnet-only cutover, its rollback | `--tailscale` | Closes public SSH, so it runs alone on two fresh boxes: the second one is the headscale and the tailnet device the logins come from |
 | github_runner | Manual, done 2026-11-02 on a Debian 13 box | Needs a 1-hour registration token and workflow runs on GitHub's side. Procedure and results are in the module docs. |
 | fresh host | Manual, done 2026-11-03 on an Ubuntu 26.04 box | Reinstall, then `users` as root, then one apply as the admin user: 16 hardening modules in 102 s, Tailscale, v2 runner in 83 s; full `check` aligned; v2 isolation checks green; Lynis 74. Found the AppArmor fusermount3 vs sysbox-fs bug. |
 | podman | `--podman`, done 2026-11-03 on a Hetzner CAX41 (arm64), Debian 13 + Ubuntu 26.04 | 32/32 on both. Found three fixes: auditd load, a Quadlet check and no outbound next to ufw. |
