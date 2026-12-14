@@ -1112,7 +1112,7 @@ prep() {
 }
 gate "connect, open lifeline session, wait for cloud-init" prep
 
-validate_all() { local f; for f in step1 step1-no-sshd cis port containers containers-gone beszel podman podman-services podman-v2; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
+validate_all() { local f; for f in step1 step1-no-sshd cis port containers containers-gone beszel podman podman-services podman-forge podman-v2; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
 step "validate fixtures (local)" validate_all
 gate "doctor ($LOGIN@22)" ff doctor -c "$WORK/step1.toml" --timeout 60
 
@@ -1398,8 +1398,33 @@ sudo -n systemd-run --quiet --wait --pipe --collect -p NoNewPrivileges="$nnp" \
     [[ $DRY == 1 ]] || [[ $rc != 0 ]] || { note "podman-runner-docker.toml validated"; return 1; }
   }
   step "podman runner: docker = \"podman\" on a Docker host refused by validate (local)" runner_on_docker_refused
-  # Without ANVIL_ACCEPT_FORGEJO_TOKEN the fixture's fake token makes the
-  # daemon exit and restart; only the steps that need a live runner skip.
+  # Without ANVIL_ACCEPT_FORGEJO_TOKEN the stage registers a runner on its own
+  # Forgejo: back on the kept DB, behind Caddy's local CA (forgejo_runner.url
+  # must be https), the name and the CA known to this host only. If that
+  # fails, the fixture's fake token makes the daemon exit and restart and
+  # only the steps that need a live runner skip.
+  FJ_SELF=0 FJ_NAME=git.accept.invalid FJ_CA=/usr/local/share/ca-certificates/anvil-accept-caddy.crt
+  if [[ -z ${ANVIL_ACCEPT_FORGEJO_TOKEN:-} ]]; then
+    FJ_SELF=1
+    step "podman runner: own Forgejo back on the kept DB, behind Caddy's local CA" apply_ok podman-forge.toml podman-forge
+    fj_register() {
+      rsudo "$OPS" 22 "grep -q ' $FJ_NAME\$' /etc/hosts || echo '127.0.0.1 $FJ_NAME' >> /etc/hosts
+ca=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+for _ in \$(seq 60); do [ -s \$ca ] && break; sleep 1; done
+install -m 0644 \$ca $FJ_CA && update-ca-certificates >/dev/null
+for _ in \$(seq 60); do curl -fsS -o /dev/null --max-time 5 https://$FJ_NAME/api/healthz && exit 0; sleep 2; done
+echo 'no trusted https on $FJ_NAME'; journalctl -u caddy -n 20 --no-pager; exit 1" || return 1
+      # The secret goes in on stdin (never argv); the command prints the UUID.
+      local reg="sudo -n podman exec -i forgejo /app/gitea/gitea --work-path /var/lib/forgejo --config /etc/forgejo/app.ini forgejo-cli actions register --secret-stdin --name accept --labels debian"
+      if [[ $DRY == 1 ]]; then rssh "$OPS" 22 "$reg"; return 0; fi
+      local tok uuid
+      tok=$(openssl rand -hex 20)
+      uuid=$(printf %s "$tok" | rssh "$OPS" 22 "$reg" | grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' | tail -n1) || return 1
+      [[ -n $uuid ]] || { note "forgejo-cli printed no runner UUID"; return 1; }
+      export ANVIL_ACCEPT_FORGEJO_URL=https://$FJ_NAME/ ANVIL_ACCEPT_FORGEJO_UUID=$uuid ANVIL_ACCEPT_FORGEJO_TOKEN=$tok
+    }
+    step "podman runner: Caddy's CA trusted, https answers, a runner registered (secret on stdin)" fj_register
+  fi
   step "podman runner: apply forgejo_runner docker = \"podman\"" apply_ok podman-runner.toml podman-runner
   step "podman runner: subuid/subgid range, newuidmap setuid or caps, linger + user bus" rssh "$OPS" 22 \
     'grep -q "^forgejo-runner:" /etc/subuid && grep -q "^forgejo-runner:" /etc/subgid && { test -u /usr/bin/newuidmap || getcap /usr/bin/newuidmap | grep -q cap_setuid; } && test -e /var/lib/systemd/linger/forgejo-runner && sudo -n test -S "/run/user/$(id -u forgejo-runner)/bus"'
@@ -1496,7 +1521,16 @@ systemctl is-active --quiet "$u"' && runner_cgroups 1 && in_slice
     }
     step "podman runner: restart x3, one podman service, every runner process and a socket container in the unit's cgroup" restart_thrice
   else
-    RESULTS+=("SKIP  podman runner: idempotency + in-slice evidence need ANVIL_ACCEPT_FORGEJO_URL/_UUID/_TOKEN (a real runner)")
+    RESULTS+=("SKIP  podman runner: idempotency + in-slice evidence need a registered runner (the stage's own registration failed)")
+  fi
+  if [[ $FJ_SELF == 1 ]]; then
+    # Before the runner's rollback, which takes podman's settings with it.
+    fj_gone() {
+      rollback_only podman-forge.toml podman-forge-rollback forgejo,caddy || return 1
+      rsudo "$OPS" 22 "sed -i '/ $FJ_NAME\$/d' /etc/hosts; rm -f $FJ_CA; update-ca-certificates --fresh >/dev/null
+! test -e /etc/containers/systemd/forgejo.container && ! systemctl is-active --quiet forgejo.service && ! grep -qF $FJ_NAME /etc/caddy/Caddyfile /etc/hosts"
+    }
+    step "podman runner: own Forgejo and Caddy rolled back; hosts entry and CA gone" fj_gone
   fi
   # The unit's own [Service] lines (drop-ins included: slice, caps, hardening,
   # no NoNewPrivileges) as systemd-run -p, the unit stopped: rootless Podman as

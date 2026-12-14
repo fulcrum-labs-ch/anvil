@@ -66,7 +66,8 @@ the environment.
 | `beszel.toml` | `--beszel` only: `[beszel] hub = true` (hub and agent on one host) |
 | `podman.toml` | `--podman` only: `[podman]`, `[containers] runtime = "podman"` and one Quadlet, `accept`: `docker.io/library/nginx:alpine` on `127.0.0.1:18090` |
 | `podman-docker.toml` | `--podman` only: `[docker]` + `[podman]`; `validate` must refuse it, it is never applied |
-| `podman-runner.toml` | `--podman` only: `[podman]`, `[ci_resources]` and `[forgejo_runner] docker = "podman"` with a `docker://` label; its url/uuid/token come from `ANVIL_ACCEPT_FORGEJO_URL`/`_UUID`/`_TOKEN` (a real runner; without one, a fake token and only the token-free steps) |
+| `podman-runner.toml` | `--podman` only: `[podman]`, `[ci_resources]` and `[forgejo_runner] docker = "podman"` with a `docker://` label; its url/uuid/token come from `ANVIL_ACCEPT_FORGEJO_URL`/`_UUID`/`_TOKEN`, or, without them, from a runner the stage registers on its own Forgejo (`podman-forge.toml`) |
+| `podman-forge.toml` | `--podman` without `ANVIL_ACCEPT_FORGEJO_TOKEN`: `podman-services.toml`'s Forgejo again (kept DB, `actions = true`) behind `[caddy] ca = "internal"`, site `git.accept.invalid` for `127.0.0.1` only |
 | `podman-runner-docker.toml` | `--podman` only: `docker = "podman"` without `[podman]`; `validate` must refuse it, it is never applied |
 | `podman-services.toml` | `--podman` only: `[podman]`, `[forgejo] deploy = "quadlet"` (admin `accept-admin`, throwaway secrets), `[greptimedb]`, `[headscale] headplane = true` on `127.0.0.1:3001` |
 | `podman-public.toml` | `--podman` only: the same Quadlet published on `18091` (all addresses); `validate` must refuse it, it is never applied |
@@ -398,15 +399,20 @@ Then `[forgejo_runner] docker = "podman"`:
 
 ```bash
 anvil validate -c $WORK/podman-runner-docker.toml           # local: must fail (needs a Podman host)
+# without ANVIL_ACCEPT_FORGEJO_TOKEN: the stage's own instance and runner
+anvil apply -c $WORK/podman-forge.toml                      # podman, caddy (local CA), forgejo on the kept DB
+ssh ops@<host> 'sudo -n bash -s'                            # git.accept.invalid in /etc/hosts, Caddy's root CA trusted, https healthz answers
+ssh ops@<host> sudo podman exec -i forgejo … forgejo-cli actions register --secret-stdin   # secret on stdin, prints the UUID
 anvil apply -c $WORK/podman-runner.toml
 ssh ops@<host> 'grep ^forgejo-runner: /etc/subuid && test -e /var/lib/systemd/linger/forgejo-runner'
-# after 30s of the unit's (fake-token) restarts: at most one podman service of forgejo-runner, nothing of
+# after 30s (of restarts, when the registration failed and the token is fake): at most one podman service of forgejo-runner, nothing of
 # it under user@<uid>.service but the manager, pause and aardvark-dns, its podman/conmon/containers in the unit
-# only with ANVIL_ACCEPT_FORGEJO_TOKEN: check/diff converged; podman run -d alpine through the
+# with a registered runner: check/diff converged; podman run -d alpine through the
 # runner's socket, its PID's cgroup …/ci.slice/anvil-forgejo-runner.service, owner forgejo-runner;
 # prints (not asserted) the cgroups of aardvark-dns and the pause process (user@<uid>.service)
 # then systemctl restart twice: still active, a rootless alpine runs through the socket
 # then restart x3: exactly one podman service, the same cgroup check, and the socket container again
+# own instance: anvil rollback -c $WORK/podman-forge.toml --only forgejo,caddy; hosts entry and CA removed
 # unit stopped; its [Service] lines as systemd-run -p: rootless alpine, then on a bridge with outbound
 # and, through the unit's service, docker run -v /var/run/docker.sock:… (what actions/runner adds)
 ssh ops@<host> 'sudo -n systemd-run --wait --pipe -p User=forgejo-runner -p … podman run --rm …'
@@ -418,8 +424,13 @@ ssh ops@<host> '! grep ^forgejo-runner: /etc/subuid && ! id forgejo-runner && ! 
 `dbus-user-session` and the pinned `forgejo-runner`, creates `forgejo-runner`
 with a subuid/subgid range, enables its linger (`user@<uid>.service`), and
 starts `anvil-forgejo-runner.service` (podman service inside, in
-`ci.slice`); test `alpine` containers run for seconds. Without a token
-the runner gets a fake one and restarts every 10 s; the self-test does not need it. **Reverted?**
+`ci.slice`); test `alpine` containers run for seconds. Without
+`ANVIL_ACCEPT_FORGEJO_TOKEN` the stage brings its Forgejo back behind Caddy
+(local CA, ufw 80/443 open, the site answers `127.0.0.1` only), adds
+`git.accept.invalid` to `/etc/hosts` and Caddy's root CA to the trust store,
+registers a runner, and removes all of that before the runner's rollback
+(the `caddy` package stays). If the registration fails
+the runner gets a fake token and restarts every 10 s; the self-test does not need it. **Reverted?**
 Unit, config, binary, linger, user and the id range go; `/var/lib/forgejo-runner`
 (images), packages and the runner's Forgejo entry stay. **Lockout risk:** none.
 
