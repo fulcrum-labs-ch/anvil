@@ -589,6 +589,10 @@ pub struct FilesystemSection {
     /// Off unless named: an existing config must not start closing homes.
     #[serde(default)]
     pub check_home_dirs: bool,
+    /// `false`: both scans skip (and count) what lies below a directory that
+    /// neither its group nor "other" can enter. `true`: the full scans.
+    #[serde(default)]
+    pub scan_closed_dirs: bool,
     #[serde(default)]
     pub aide_baseline: bool,
     #[serde(default)]

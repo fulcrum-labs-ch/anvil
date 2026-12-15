@@ -367,8 +367,27 @@ No fields. Installs Lynis; the `score` command runs the audit.
 | `tmp_noexec` | `true` (`/tmp` `noexec,nosuid,nodev` via a `tmp.mount` drop-in) |
 | `check_sticky_bits` | `true` |
 | `check_world_writable` | `true` |
+| `scan_closed_dirs` | `false` (the two scans skip what lies below a closed directory; see below) |
 | `check_home_dirs` | `false` (`true` in the `init --full` template; see below) |
 | `aide_baseline` | `false` (install AIDE + initialize baseline) |
+
+The two scans (`check_sticky_bits`, `check_world_writable`) measure what
+other users can reach, not file modes alone. A directory is **closed** when
+neither its group nor "other" may enter it (no `g+x` and no `o+x`: `0700`,
+not `0750` or `0711`). Only its owner and root reach what lies below, so the
+scans do not report or change it. They count it instead, and `check` prints
+the count on a `NOTE:` line, also for an aligned module.
+
+- A world-writable file with more than one link is always reported and
+  fixed: its other name may lie somewhere open.
+- A file below a `0750` or `0755` directory is reported and fixed as before.
+- `scan_closed_dirs = true` scans everything, as anvil did before, and prints
+  no count. Set it on a host that mounts a path below a closed directory
+  into a container (`-v ~/proj:/work`): the container enters at the mount
+  point, so every UID in it can write a `0666` file there. Set it too when
+  an audit judges the host by file modes only.
+- Not covered by the skip: a process that is already inside a closed
+  directory, or one that holds `CAP_DAC_READ_SEARCH`.
 
 `check_home_dirs` removes the group-write bit and every bit for "other" from
 the home directories of local users: `0755` becomes `0750`, `0711` becomes

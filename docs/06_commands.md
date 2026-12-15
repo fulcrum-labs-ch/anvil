@@ -259,6 +259,12 @@ CIS certification. `--check` probes each enabled module and overlays a live
 drift verdict (`aligned` / `drifted` / `failed`); probe failures make the exit
 code `1`.
 
+`aligned` for `filesystem` means: no world-writable file that other users
+can reach. Its scans skip what lies below a directory only its owner can
+enter, so an audit that lists files by mode alone (`find -perm -0002`) can
+still report files there. `check` prints how many were skipped;
+`[filesystem] scan_closed_dirs = true` scans them all.
+
 ```json
 { "available": 36, "enabled": 3, "checked": true, "categories": [
   { "category": "5 Access, Authentication and Authorization",

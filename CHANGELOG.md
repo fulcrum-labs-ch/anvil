@@ -113,12 +113,27 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   headscale and greptimedb addresses) are rejected at load time. Config that
   was accepted before may now fail with `invalid config`.
 
+### Changed
+
+- `[filesystem]`: the world-writable and sticky-bit scans no longer report
+  or change what lies below a **closed** directory, one that neither its
+  group nor "other" can enter (`0700`; not `0750`). They count it, and
+  `check` prints the count on a `NOTE:` line. A world-writable file with
+  more than one link is still reported and fixed everywhere, and so is any
+  file below a `0750` or `0755` directory. This ends the drift from tools
+  that keep creating `0666` files in a private directory (#105, #107).
+  **If a path below a closed directory is mounted into a container**
+  (`-v ~/proj:/work`), set `scan_closed_dirs = true`: the container enters at
+  the mount point, and from this release on anvil no longer clears the
+  world-writable bit on files there. The same setting keeps the full scans
+  for a host judged by an audit that reads file modes only.
+
 ### Added
 
 - `check` shows a probe's `NOTE:` lines under the module's row, also when
   the module is `ok`, and in JSON as `notes` (`check` and `status`). A
   note says what a probe left out; it never changes a verdict or an exit
-  code. No module prints one yet (#107).
+  code. The `filesystem` scans and its home check print them (#107).
 
 - `[filesystem] check_home_dirs`: home directories of local users (UID
   `UID_MIN` to `UID_MAX`, and `/root`) lose the group-write bit and every

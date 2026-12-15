@@ -63,6 +63,7 @@ compress = true
 
 [filesystem]
 tmp_noexec = true
+scan_closed_dirs = false                   # the scans skip (and count) what lies below a directory only its owner can enter; set true if a path below a home is mounted into a container
 check_home_dirs = true                     # homes of local users lose g+w and all "other" access (0755 -> 0750); false leaves them alone
 
 [docker]

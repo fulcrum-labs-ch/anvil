@@ -6,9 +6,11 @@
 //! mount over itself), a tmpfs `/tmp` stays tmpfs (remount in place); the
 //! module never enables the stock tmpfs `tmp.mount` on a host that didn't have
 //! it. World-writable directories gain the sticky bit; the world-writable bit
-//! is cleared from regular files; and (optionally) AIDE is installed and its
-//! baseline database initialized. No config-derived values reach remote bash;
-//! the one embedded literal (the drop-in content) is shell-escaped anyway.
+//! is cleared from regular files (both scans skip and count what lies below
+//! a directory only its owner can enter, unless `scan_closed_dirs`); homes of
+//! local users are closed to group-write and "other" (`check_home_dirs`);
+//! and (optionally) AIDE is installed and its baseline database initialized.
+//! No config-derived values reach remote bash; the one embedded literal (the drop-in content) is shell-escaped anyway.
 
 use crate::config::schema::FilesystemSection;
 use crate::engine::{Declaration, ManagedCommand, MARK_CHANGED, MARK_FAILED, MARK_NOTE, MARK_OK};
@@ -149,36 +151,100 @@ fn tmp_command() -> ManagedCommand {
     )
 }
 
+/// A directory is closed when neither its group nor "other" can enter it:
+/// only its owner and root reach what lies below by path. With an ACL the
+/// group bits are the mask, so no named entry gets in either.
+const CLOSED: &str = "-type d ! -perm -0010 ! -perm -0001 -prune";
+
+const STICKY_TEST: &str = "-type d -perm -0002 ! -perm -1000";
+const WW_TEST: &str = "-type f -perm -0002";
+/// Below a closed directory a world-writable file with more than one link
+/// stays drift: its other name may lie in /tmp or /var/tmp, which no scan
+/// enters. `$__b` is the nested find's `{}` (see [`scan_inner`]).
+const WW_BELOW_DETECT: &str =
+    r#"\( -links +1 -exec printf 'D%.0s' "$__b" + -o -exec printf 'S%.0s' "$__b" + \)"#;
+const WW_BELOW_CONVERGE: &str = r#"-links +1 -exec chmod o-w "$__b" +"#;
+const STICKY_BELOW_DETECT: &str = r#"-exec printf 'S%.0s' "$__b" +"#;
+
+/// The `sh -c` word the outer find hands its closed directories to: one
+/// nested find per directory, only below it, with the same prune and test.
+/// A closed mount point of another filesystem (`-xdev` still visits it) is
+/// left out by its device number. GNU find allows one `{}` in all arguments
+/// of an `-exec … {} +`, so this word builds its own braces in `$__b`.
+fn scan_inner(test: &str, below: &str) -> String {
+    format!(
+        "__b='{{''}}'; __r=$(stat -c %d /); for __d; do [ \"$(stat -c %d -- \"$__d\")\" = \"$__r\" ] || continue; find \"$__d\" -xdev {PRUNE} {test} {below}; done"
+    )
+}
+
+/// The one walk of a scan: `outer` acts on a reachable match, `below` on a
+/// match under a closed directory (`None`: such a directory is only pruned).
+/// Detect and converge differ in these two actions and nothing else.
+fn scan_find(test: &str, outer: &str, below: Option<&str>) -> String {
+    let nested = below.map_or(String::new(), |b| {
+        format!(
+            " -exec sh -c {} sh {{}} +",
+            shell_escape(&scan_inner(test, b))
+        )
+    });
+    format!("find / -xdev {PRUNE} \\( {CLOSED}{nested} \\) -o {test} {outer}")
+}
+
+/// A permission scan of the root filesystem. With `full`
+/// (`scan_closed_dirs = true`) it is the plain walk: every match is drift.
+/// Otherwise detect prints one byte per match, `D` for drift and `S` for a
+/// match skipped below a closed directory; any `D` is drift, and the number
+/// of `S` goes on a `NOTE:` line, so nothing is left out silently.
+fn scan_command(
+    describe: &str,
+    test: &str,
+    fix: &str,
+    what: &str,
+    below: (&str, Option<&str>),
+    full: bool,
+) -> ManagedCommand {
+    let fix = format!("-exec {fix} {{}} +");
+    if full {
+        return ManagedCommand::new(
+            describe,
+            format!("[ -z \"$(find / -xdev {PRUNE} {test} -print 2>/dev/null)\" ]"),
+            format!("find / -xdev {PRUNE} {test} {fix} 2>/dev/null || true"),
+        );
+    }
+    let detect = scan_find(test, "-exec printf 'D%.0s' {} +", Some(below.0));
+    ManagedCommand::new(
+        describe,
+        format!(
+            "{{ __o=$({detect} 2>/dev/null) || true; __s=${{__o//D/}}; [ -z \"$__s\" ] || printf '{MARK_NOTE} filesystem: %d {what} below closed directories; not checked\\n' \"${{#__s}}\"; [ \"$__o\" = \"$__s\" ]; }}"
+        ),
+        format!("{} 2>/dev/null || true", scan_find(test, &fix, below.1)),
+    )
+}
+
 /// World-writable directories without the sticky bit are a hijack risk; add the
 /// sticky bit to any we find on the root filesystem.
-fn sticky_command() -> ManagedCommand {
-    let detect = format!(
-        "[ -z \"$(find / -xdev {prune} -type d -perm -0002 ! -perm -1000 -print 2>/dev/null)\" ]",
-        prune = PRUNE,
-    );
-    let converge = format!(
-        "find / -xdev {prune} -type d -perm -0002 ! -perm -1000 -exec chmod a+t {{}} + 2>/dev/null || true",
-        prune = PRUNE,
-    );
-    ManagedCommand::new(
+fn sticky_command(full: bool) -> ManagedCommand {
+    scan_command(
         "add sticky bit to world-writable directories",
-        detect,
-        converge,
+        STICKY_TEST,
+        "chmod a+t",
+        "world-writable directory(ies) without the sticky bit",
+        (STICKY_BELOW_DETECT, None),
+        full,
     )
 }
 
 /// World-writable regular files should not be writable by everyone; clear the
 /// other-write bit (CIS remediation).
-fn world_writable_command() -> ManagedCommand {
-    let detect = format!(
-        "[ -z \"$(find / -xdev {prune} -type f -perm -0002 -print 2>/dev/null)\" ]",
-        prune = PRUNE,
-    );
-    let converge = format!(
-        "find / -xdev {prune} -type f -perm -0002 -exec chmod o-w {{}} + 2>/dev/null || true",
-        prune = PRUNE,
-    );
-    ManagedCommand::new("clear the world-writable bit on files", detect, converge)
+fn world_writable_command(full: bool) -> ManagedCommand {
+    scan_command(
+        "clear the world-writable bit on files",
+        WW_TEST,
+        "chmod o-w",
+        "world-writable file(s)",
+        (WW_BELOW_DETECT, Some(WW_BELOW_CONVERGE)),
+        full,
+    )
 }
 
 /// Rollback for the `tmp.mount` drop-in the converge command writes outside
@@ -395,10 +461,10 @@ impl Module for FilesystemModule {
             decl = decl.command(home_command());
         }
         if self.cfg.check_sticky_bits {
-            decl = decl.command(sticky_command());
+            decl = decl.command(sticky_command(self.cfg.scan_closed_dirs));
         }
         if self.cfg.check_world_writable {
-            decl = decl.command(world_writable_command());
+            decl = decl.command(world_writable_command(self.cfg.scan_closed_dirs));
         }
         if self.cfg.aide_baseline {
             decl = decl.command(aide_command());
@@ -680,7 +746,7 @@ mod tests {
         let tree = format!("{dir}/t");
         fs::create_dir_all(&tree).expect("mkdir tree");
         fs::create_dir_all(format!("{dir}/bin")).expect("mkdir bin");
-        for f in ["owners", "mute", "passwd", "mounts"] {
+        for f in ["owners", "mute", "otherdev", "passwd", "mounts"] {
             fs::write(format!("{dir}/{f}"), "").expect("touch");
         }
         let shim = format!(
@@ -690,6 +756,7 @@ mod tests {
              case \"$fmt:$p\" in %d:*|*:'{tree}'|*:'{tree}'/*) ;; *) printf '%s\\n' \"$fmt\" | sed 's/%u/0/; s/%a/755/; s/%i/1/'; exit 0 ;; esac\n\
              r=$(/usr/bin/stat -c '%u %a %i %d' -- \"$p\" 2>/dev/null) || r=$(/usr/bin/stat -f '%u %Mp%Lp %i %d' -- \"$p\" 2>/dev/null) || exit 1\n\
              set -- $r; u=$1; a=$(printf '%o' \"0$2\"); i=$3; d=$4\n\
+             if grep -qxF -- \"$p\" '{dir}/otherdev'; then d=4242; fi\n\
              case \"$p\" in\n\
              '{tree}'|'{tree}'/*) u=$(awk -v p=\"$p\" 'substr($0, index($0, \" \") + 1) == p {{ u = $1 }} END {{ print u + 0 }}' '{dir}/owners') ;;\n\
              *) u=0; a=755 ;;\n\
@@ -1295,6 +1362,303 @@ mod tests {
         assert!(cfg.check_home_dirs);
         let bare: FilesystemSection = toml::from_str("").expect("empty section");
         assert!(!bare.check_home_dirs);
+    }
+
+    // --- closed directories (#107) ------------------------------------------
+
+    /// Today's scan strings, kept verbatim: `scan_closed_dirs = true` must
+    /// give exactly these.
+    const OLD_STICKY_DETECT: &str = r#"[ -z "$(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type d -perm -0002 ! -perm -1000 -print 2>/dev/null)" ]"#;
+    const OLD_STICKY_CONVERGE: &str = r#"find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type d -perm -0002 ! -perm -1000 -exec chmod a+t {} + 2>/dev/null || true"#;
+    const OLD_WW_DETECT: &str = r#"[ -z "$(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type f -perm -0002 -print 2>/dev/null)" ]"#;
+    const OLD_WW_CONVERGE: &str = r#"find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type f -perm -0002 -exec chmod o-w {} + 2>/dev/null || true"#;
+
+    #[test]
+    fn scan_closed_dirs_true_keeps_the_full_scans() {
+        let (s, w) = (sticky_command(true), world_writable_command(true));
+        assert_eq!(s.detect, OLD_STICKY_DETECT);
+        assert_eq!(s.converge, OLD_STICKY_CONVERGE);
+        assert_eq!(w.detect, OLD_WW_DETECT);
+        assert_eq!(w.converge, OLD_WW_CONVERGE);
+        // The field reaches both commands, and the default is the new scan.
+        let probe = |m: FilesystemModule| m.declaration().render_probe();
+        let full = probe(module(|c| c.scan_closed_dirs = true));
+        assert!(full.contains(OLD_STICKY_DETECT) && full.contains(OLD_WW_DETECT));
+        assert!(!full.contains("NOTE:") && !full.contains(CLOSED));
+        let new = probe(module(|_| {}));
+        assert!(!new.contains(OLD_STICKY_DETECT) && !new.contains(OLD_WW_DETECT));
+        assert_eq!(new.matches("NOTE:").count(), 2, "one count per scan");
+        let bare: FilesystemSection = toml::from_str("").expect("empty section");
+        assert!(!bare.scan_closed_dirs);
+        let full = include_str!("../full_extra.toml");
+        assert!(
+            full.contains("\nscan_closed_dirs = false"),
+            "the template names it"
+        );
+    }
+
+    #[test]
+    fn closed_means_neither_group_nor_other_can_enter() {
+        assert_eq!(CLOSED, "-type d ! -perm -0010 ! -perm -0001 -prune");
+        // The nested find is one word for the outer find. GNU find refuses
+        // a second "{}" anywhere in the arguments of an -exec … {} +, so the
+        // word builds its braces itself; and it must parse.
+        for inner in [
+            scan_inner(WW_TEST, "-links +1 -exec chmod o-w \"$__b\" +"),
+            scan_inner(STICKY_TEST, "-exec printf 'S%.0s' \"$__b\" +"),
+        ] {
+            assert!(!inner.contains("{}"), "{inner}");
+            assert!(!inner.contains('\n'));
+            assert!(
+                inner.contains(PRUNE),
+                "the prune holds below a closed directory"
+            );
+            let out = Command::new("sh")
+                .args(["-n", "-c", &inner])
+                .output()
+                .expect("run sh -n");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        for c in [sticky_command(false), world_writable_command(false)] {
+            for s in [&c.detect, &c.converge] {
+                // Every placeholder is an outer one, alone before its "+".
+                assert_eq!(s.matches("{}").count(), s.matches(" {} +").count(), "{s}");
+                assert!(s.contains(" {} +") && !s.contains('\n'), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_detect_and_converge_differ_only_in_their_actions() {
+        // Replace each action by a marker: what is left must be one string.
+        // An action below a closed directory sits inside the quoted word.
+        let quoted = |s: &str| {
+            let q = shell_escape(s);
+            q[1..q.len() - 1].to_string()
+        };
+        let shape = scan_find(WW_TEST, "ACTION", Some("ACTION"));
+        assert_eq!(shape.matches("ACTION").count(), 2);
+        let w = world_writable_command(false);
+        let detect = w
+            .detect
+            .replace(&quoted(WW_BELOW_DETECT), "ACTION")
+            .replace("-exec printf 'D%.0s' {} +", "ACTION");
+        assert!(detect.contains(&shape), "{detect}");
+        let converge = w
+            .converge
+            .replace(&quoted(WW_BELOW_CONVERGE), "ACTION")
+            .replace("-exec chmod o-w {} +", "ACTION");
+        assert_eq!(converge, format!("{shape} 2>/dev/null || true"));
+        // Sticky: the converge only prunes a closed directory, so the two
+        // share the walk up to the closed test and the test after it.
+        let head = format!("find / -xdev {PRUNE} \\( {CLOSED}");
+        let tail = format!(" \\) -o {STICKY_TEST} ");
+        let s = sticky_command(false);
+        assert!(s.detect.contains(&head) && s.detect.contains(&tail));
+        assert!(s
+            .converge
+            .starts_with(&format!("{head}{tail}-exec chmod a+t {{}} +")));
+        assert!(w.detect.contains(&head) && w.converge.starts_with(&head));
+    }
+
+    impl Fix {
+        fn file(&self, rel: &str) {
+            let p = format!("{}/{rel}", self.tree);
+            fs::write(&p, "x").expect("write");
+            self.chmod_abs(&p, 0o666);
+        }
+
+        fn dir(&self, rel: &str, mode: u32) {
+            let p = format!("{}/{rel}", self.tree);
+            fs::create_dir_all(&p).expect("mkdir");
+            self.chmod_abs(&p, mode);
+        }
+
+        /// A scan string pointed at the tree: `/` is the tree, `/var/tmp` and
+        /// `/tmp` of the prune are `pruned` and `closed/skipme`.
+        fn scan(&self, script: &str) -> String {
+            let t = &self.tree;
+            let s = script
+                .replace("find / -xdev", &format!("find {t} -xdev"))
+                .replace("stat -c %d /)", &format!("stat -c %d {t})"))
+                .replace("-path /var/tmp ", &format!("-path {t}/pruned "))
+                .replace("-path /tmp ", &format!("-path {t}/closed/skipme "));
+            assert_eq!(s.matches(&format!("find {t} -xdev")).count(), 1, "{s}");
+            assert!(!s.contains("stat -c %d /)"), "{s}");
+            s
+        }
+
+        /// A scan detect on the tree: (converged, drift count, NOTE line or "").
+        fn scan_detect(&self, cmd: &ManagedCommand) -> (bool, String) {
+            let (ok, out, err) = self.bash(
+                "-c",
+                &format!(
+                    "if {}; then echo ALIGNED; else echo DRIFT; fi",
+                    self.scan(&cmd.detect)
+                ),
+            );
+            assert!(ok, "{out}{err}");
+            let note = out
+                .lines()
+                .find(|l| l.starts_with("NOTE:"))
+                .unwrap_or("")
+                .to_string();
+            assert!(out.contains("ALIGNED") != out.contains("DRIFT"), "{out}");
+            (out.contains("ALIGNED"), note)
+        }
+
+        fn scan_converge(&self, cmd: &ManagedCommand) {
+            let (ok, out, err) = self.bash("-c", &self.scan(&cmd.converge));
+            assert!(ok, "{out}{err}");
+        }
+    }
+
+    /// The fixture table of the design. Every directory stays readable by its
+    /// owner: the test is not root, and find's errors are discarded.
+    fn scan_tree(name: &str) -> Fix {
+        let f = fix(name);
+        for (d, mode) in [
+            ("open/sub", 0o755),
+            ("gclosed", 0o750),
+            ("g710", 0o710),
+            ("x711", 0o711),
+            ("closed/deep/er", 0o755),
+            ("closed/skipme", 0o755),
+            ("pruned", 0o755),
+            ("mnt", 0o700),
+        ] {
+            f.dir(d, mode);
+        }
+        for file in [
+            "open/ww",
+            "open/sub/ww",
+            "gclosed/ww",
+            "g710/ww",
+            "x711/ww",
+            "closed/ww",
+            "closed/deep/er/ww",
+            "closed/new\nline",
+            "closed/linked",
+            "closed/skipme/ww",
+            "mnt/ww",
+        ] {
+            f.file(file);
+        }
+        fs::hard_link(
+            format!("{}/closed/linked", f.tree),
+            format!("{}/pruned/linked2", f.tree),
+        )
+        .expect("hard link");
+        // World-writable directories without the sticky bit.
+        for (d, mode) in [
+            ("open/wwdir", 0o777),
+            ("wx772", 0o772),
+            ("closed/wwdir", 0o777),
+            ("w702", 0o702),
+            ("closed/skipme/wwdir", 0o777),
+            ("mnt/wwdir", 0o777),
+        ] {
+            f.dir(d, mode);
+        }
+        // A closed mount point of another filesystem (/boot/efi): the shim
+        // gives it another device number, and nothing below it is scanned.
+        f.put("otherdev", &format!("{}/mnt\n", f.tree));
+        // Last: closing it earlier would not hinder its owner, but keep the
+        // order of the design's table.
+        f.dir("closed", 0o700);
+        f
+    }
+
+    const WW_NOTE: &str =
+        "NOTE: filesystem: 3 world-writable file(s) below closed directories; not checked";
+
+    #[test]
+    fn world_writable_scan_skips_and_counts_what_lies_below_closed_directories() {
+        let f = scan_tree("ww");
+        let cmd = world_writable_command(false);
+        // Raw output: one byte per match. Six reachable or linked, three skipped
+        // (a name with a newline counts once); the prune path and the other
+        // filesystem appear in neither.
+        let find = scan_find(WW_TEST, "-exec printf 'D%.0s' {} +", Some(WW_BELOW_DETECT));
+        let (ok, raw, err) = f.bash("-c", &f.scan(&find));
+        assert!(ok, "{err}");
+        assert_eq!(raw.matches('D').count(), 6, "{raw}");
+        assert_eq!(raw.matches('S').count(), 3, "{raw}");
+        assert_eq!(raw.len(), 9, "{raw}");
+
+        assert_eq!(f.scan_detect(&cmd), (false, WW_NOTE.to_string()));
+        f.scan_converge(&cmd);
+        for fixed in [
+            "open/ww",
+            "open/sub/ww",
+            "gclosed/ww",
+            "g710/ww",
+            "x711/ww",
+            // More than one link: fixed, and so is its name in the prune path.
+            "closed/linked",
+            "pruned/linked2",
+        ] {
+            assert_eq!(f.mode(fixed), 0o664, "{fixed}");
+        }
+        for kept in [
+            "closed/ww",
+            "closed/deep/er/ww",
+            "closed/new\nline",
+            "closed/skipme/ww",
+            "mnt/ww",
+        ] {
+            assert_eq!(f.mode(kept), 0o666, "{kept}");
+        }
+        // Converge then detect: aligned, and the skipped files still counted.
+        assert_eq!(f.scan_detect(&cmd), (true, WW_NOTE.to_string()));
+
+        // A closed directory opened later: its files are drift from then on,
+        // and with nothing skipped there is no NOTE.
+        f.dir("closed", 0o750);
+        assert_eq!(f.scan_detect(&cmd), (false, String::new()));
+        f.scan_converge(&cmd);
+        assert_eq!(f.mode("closed/deep/er/ww"), 0o664);
+        assert_eq!(f.mode("closed/skipme/ww"), 0o666, "the prune path stays");
+        assert_eq!(f.scan_detect(&cmd), (true, String::new()));
+        f.done();
+    }
+
+    #[test]
+    fn sticky_scan_skips_and_counts_what_lies_below_closed_directories() {
+        let f = scan_tree("sticky");
+        let cmd = sticky_command(false);
+        let note =
+            "NOTE: filesystem: 2 world-writable directory(ies) without the sticky bit below closed directories; not checked";
+        assert_eq!(f.scan_detect(&cmd), (false, note.to_string()));
+        f.scan_converge(&cmd);
+        assert_eq!(f.mode("open/wwdir"), 0o1777);
+        assert_eq!(f.mode("wx772"), 0o1772, "group can enter: not closed");
+        for kept in ["closed/wwdir", "closed/skipme/wwdir", "mnt/wwdir"] {
+            assert_eq!(f.mode(kept), 0o777, "{kept}");
+        }
+        assert_eq!(f.mode("w702"), 0o702, "closed itself: counted, not changed");
+        assert_eq!(f.scan_detect(&cmd), (true, note.to_string()));
+        f.done();
+    }
+
+    #[test]
+    fn full_scans_still_fix_what_lies_below_closed_directories() {
+        let f = scan_tree("full");
+        let (w, s) = (world_writable_command(true), sticky_command(true));
+        assert_eq!(f.scan_detect(&w), (false, String::new()));
+        assert_eq!(f.scan_detect(&s), (false, String::new()));
+        f.scan_converge(&w);
+        f.scan_converge(&s);
+        assert_eq!(f.mode("closed/deep/er/ww"), 0o664);
+        assert_eq!(f.mode("closed/wwdir"), 0o1777);
+        assert_eq!(f.mode("w702"), 0o1702);
+        assert_eq!(f.scan_detect(&w), (true, String::new()));
+        assert_eq!(f.scan_detect(&s), (true, String::new()));
+        f.done();
     }
 
     #[test]

@@ -85,7 +85,8 @@ below it. Each directory is read once.
 ```text
 find / -xdev PRUNE \( CLOSED -exec sh -c INNER sh {} + \) -o TEST OUTER
 
-INNER = __r=$(stat -c %d /)
+INNER = __b='{''}'
+        __r=$(stat -c %d /)
         for __d; do
           [ "$(stat -c %d -- "$__d")" = "$__r" ] || continue
           find "$__d" -xdev PRUNE TEST BELOW
@@ -94,9 +95,9 @@ INNER = __r=$(stat -c %d /)
 
 | Rule | `TEST` | `OUTER` (reachable) | `BELOW` (under a closed directory) |
 |---|---|---|---|
-| world-writable, detect | `-type f -perm -0002` | `-exec printf 'D%.0s' {} +` | `\( -links +1 -exec printf 'D%.0s' {} + -o -exec printf 'S%.0s' {} + \)` |
-| world-writable, converge | same | `-exec chmod o-w {} +` | `-links +1 -exec chmod o-w {} +` |
-| sticky, detect | `-type d -perm -0002 ! -perm -1000` | `-exec printf 'D%.0s' {} +` | `-exec printf 'S%.0s' {} +` |
+| world-writable, detect | `-type f -perm -0002` | `-exec printf 'D%.0s' {} +` | `\( -links +1 -exec printf 'D%.0s' "$__b" + -o -exec printf 'S%.0s' "$__b" + \)` |
+| world-writable, converge | same | `-exec chmod o-w {} +` | `-links +1 -exec chmod o-w "$__b" +` |
+| sticky, detect | `-type d -perm -0002 ! -perm -1000` | `-exec printf 'D%.0s' {} +` | `-exec printf 'S%.0s' "$__b" +` |
 | sticky, converge | same | `-exec chmod a+t {} +` | no nested `find`; the closed directory is only pruned |
 
 - Detect captures the output. It is a string of `D` (drift) and `S`
@@ -116,6 +117,15 @@ INNER = __r=$(stat -c %d /)
   unscanned, as today.
 - `INNER` is one word passed through `escape::shell_escape`; `PRUNE`
   contains single quotes.
+- **No `{}` inside `INNER`.** GNU `find` accepts one `{}` among all the
+  arguments of an `-exec … {} +` and looks for it inside each argument, so
+  a nested `{} +` written into the word makes the outer `find` stop before
+  it scans anything ("Only one instance of {} is supported"). Quoting the
+  word does not help. BSD `find` takes it, which is why the scratch run
+  below did not show it. The word therefore builds the two characters
+  itself (`__b='{''}'`) and the nested actions use `"$__b"`. A unit test
+  pins that the word holds no `{}`; the fixture tests on the Linux CI are
+  the first run on GNU `find`.
 - Primaries used: `-perm`, `-links`, `-prune`, `-exec … {} +`, `-xdev`. All
   POSIX. `stat -c` is GNU.
 
