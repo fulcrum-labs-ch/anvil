@@ -119,8 +119,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   or change what lies below a **closed** directory, one that neither its
   group nor "other" can enter (`0700`; not `0750`). They count it, and
   `check` prints the count on a `NOTE:` line. A world-writable file with
-  more than one link is still reported and fixed everywhere, and so is any
-  file below a `0750` or `0755` directory. This ends the drift from tools
+  more than one link is still reported and fixed below a closed directory
+  too, and so is any file below a `0750` or `0755` directory. The scope of
+  the scans is otherwise unchanged, also with `scan_closed_dirs = true`: the
+  root filesystem only, without `/tmp`, `/var/tmp` and the container stores. This ends the drift from tools
   that keep creating `0666` files in a private directory (#105, #107).
   **If a path below a closed directory is mounted into a container**
   (`-v ~/proj:/work`), set `scan_closed_dirs = true`: the container enters at

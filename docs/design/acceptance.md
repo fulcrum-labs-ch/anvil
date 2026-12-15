@@ -187,8 +187,11 @@ lifeline is open.
 
 ```bash
 # before the apply, as root: the world-writable fixtures (#107)
-useradd -m -s /usr/sbin/nologin anvil-accept-home anvil-accept-home2   # both homes set to 0755
-chmod 0755 ~ops                                  # useradd made it 0750; the apply has to close it
+for u in anvil-accept-home anvil-accept-home2; do      # one login per useradd call
+  useradd -m -s /usr/sbin/nologin "$u"                 #   (skipped if the account exists)
+  chmod 0755 "$(getent passwd "$u" | cut -d: -f6)"     #   useradd makes a home 0750
+done
+chmod 0755 "$(getent passwd ops | cut -d: -f6)"        # the apply has to close this one too
 #   0666 files: ~home/open, ~home/closed/skipped (closed is 0700), ~home/closed/linked
 #   with a second name /var/tmp/anvil-accept-linked, and /opt/anvil-accept-ww
 #   tmpfs (mode 0700) on /mnt/anvil-accept-dev with one 0666 file under two names
@@ -542,7 +545,8 @@ anvil check -c $WORK/cis.toml                                 # h) exit 3: drift
 anvil apply -c $WORK/cis.toml                    # CIS on 22 again
 anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to change
 ssh ops@<host> sudo -n ufw delete allow 2222/tcp
-# as root: userdel -r anvil-accept-home anvil-accept-home2; rm /opt/anvil-accept-ww /var/tmp/anvil-accept-linked;
+# as root: userdel -r for anvil-accept-home, then for anvil-accept-home2 (one login per call);
+#   rm /opt/anvil-accept-ww /var/tmp/anvil-accept-linked;
 #   umount and rmdir /mnt/anvil-accept-dev
 ssh -S $WORK/lifeline.sock -O exit <host>        # at exit, when all gates passed
 ```

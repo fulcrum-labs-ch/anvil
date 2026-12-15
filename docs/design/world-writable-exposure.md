@@ -486,7 +486,9 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
   prints no notes; its JSON gains the same `notes` key.
 - `report --check` stays one verdict per module. `report.rs` lists
   `filesystem` under a CIS category, so the docs must say what "aligned"
-  means here (step 3).
+  means here (step 3): nothing found within the scope of the enabled
+  checks, which `PRUNE` and `-xdev` limit with either value of
+  `scan_closed_dirs`.
 - No baseline. A jump shows when two `check` outputs are compared. Open
   question 1.
 
@@ -498,7 +500,7 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
 | **A process already inside** a closed directory | Path resolution checks search permission on each directory it walks (path_resolution(7)). A process that does not walk the closed directory is not stopped by it: an inherited working directory (`cd ~/proj; sudo -u svc tool`), a unit with `User=` and a working directory in a home, a passed directory descriptor, a process that was inside before the directory was closed. For it the file mode decides: `0644` stops it, `0666` does not. | **New gap** for the skipped files. Closing a directory evicts nobody. Not detected. |
 | **`CAP_DAC_READ_SEARCH`** without `CAP_DAC_OVERRIDE` | Such a process (some backup and log agents) passes every directory; then the file mode decides (capabilities(7): "Bypass file read permission checks and directory read and execute permission checks"). | **New gap** for the skipped files. No anvil unit grants this capability (`rg CAP_DAC src/modules` is empty). |
 | **Bind mount into a container** (`-v ~/proj:/work`) | The container enters at the mount point and never walks the home. Every UID in it can write a `0666` file. Today the host scan finds the file and `chmod o-w` fixes the inode, also for the container. After this change a file below a closed directory stays `0666`. | **New gap**, on the hosts anvil builds for agents and runners. Such a host sets `scan_closed_dirs = true`. Not run. |
-| Hard link in `/tmp` or `/var/tmp` | The home name is skipped, the other name is in `PRUNE`. | Covered: more than one link is always drift. `fs.protected_hardlinks` does not help here and is not relied on. |
+| Hard link in `/tmp` or `/var/tmp` | The home name is skipped, the other name is in `PRUNE`. | Covered: more than one link below a closed directory is always drift. `fs.protected_hardlinks` does not help here and is not relied on. |
 | **ACL mask**, home check | A home with mode `0750` and an ACL can let named users in with `r-x`; the home check passes. | Accepted, not detected. Part 1 is not affected: such a directory is not closed, so it is scanned. |
 | ACL, scans | A named entry cannot open a closed directory: the mask has no `x`. | Covered by the definition. Not run on Linux. |
 | Group members | A `0750` directory lets its group in. | Covered: it is not closed, so files below it are scanned. |
@@ -507,7 +509,7 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
 | Races between detect and converge | Converge runs its own `find`; a tree opened or closed in between is handled as it is at that moment. | Converge is idempotent and only removes bits. |
 | Path swap during `-exec chmod` | A user who owns a scanned directory can swap an entry for a symlink between `find`'s test and `chmod`. | Exists today. Closed trees are still walked, now only for files with more than one link, so the window is narrower there and unchanged elsewhere. |
 | Home swapped for a symlink | Needs a writable directory above the home. | Covered by skip rule 4, in apply and in rollback. The race itself was not run. |
-| Audits that read file modes only | A CIS-style `find -perm -0002` still lists files below closed directories. anvil says aligned, the audit says finding. The `NOTE:` count is close to the audit's number, not equal: `PRUNE` paths and other filesystems differ. | `scan_closed_dirs = true` scans as today. `docs/04_modules.md` and the `report` docs say that the rule measures reachability. |
+| Audits that read file modes only | A CIS-style `find -perm -0002` still lists files below closed directories. anvil says aligned, the audit says finding. The `NOTE:` count is close to the audit's number, not equal: `PRUNE` paths and other filesystems differ. | `scan_closed_dirs = true` scans as today, with today's scope (`PRUNE`, `-xdev`). `docs/04_modules.md` and the `report` docs say that the rule measures reachability. |
 | Files on another filesystem | `find / -xdev` never scanned them. | Exists today. Open question 3. |
 
 ## Alternatives
@@ -579,7 +581,7 @@ Only a real host can show (steps to add to `scripts/acceptance.sh` and
 
 | Stage | Step |
 |---|---|
-| before step 4 | Create `anvil-accept-home` (`useradd -m`), set its home `0755`. Put `0666` files: one in the home, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one in `/opt`. The config has `check_home_dirs = true`. |
+| before step 4 | Create `anvil-accept-home` and `anvil-accept-home2` (one `useradd -m` call each) and set each home to `0755` (`useradd` makes it `0750`). Put `0666` files: one in the home, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one in `/opt`. The config has `check_home_dirs = true`. |
 | 4, after apply | Home is `750`. The home file, the `/opt` file and both names of the linked file lost `o+w`. The file in the `0700` directory is still `0666`. The state file holds `755 750 <uid> <inode> <home>`. `check` is aligned and prints a `NOTE:` with a count of at least 1. GNU `find` and `printf` semantics are confirmed here. |
 | 4 | A closed mount point of another filesystem (a tmpfs with mode `0700` on `/mnt/anvil-accept-dev`, standing in for `/boot/efi`): a `0666` file with two names below it is not changed and `check` is aligned (device guard). Two names, because a file with one link would be left alone with or without the guard. |
 | 4 | The login account's home, set to `0755` with the fixtures (`useradd` makes it `0750`, and then the check could not fail), has no `g+w` or `o+rwx` after the apply and the next SSH command still works (StrictModes). |
@@ -591,7 +593,7 @@ Only a real host can show (steps to add to `scripts/acceptance.sh` and
 | 7 | `mount --bind` an open (`0755`) directory that lies below a `0700` directory, with a `0666` file, to `/mnt/anvil-accept-bind`: `check` reports the file; unmount. The source must be open: a `0700` source is `0700` at the mount point too and the file would stay skipped. |
 | `--podman` | Unchanged steps must still pass: rootless containers start with closed homes. |
 | 9, rollback | Test home back to `0751`, the mode before anvil's last `chmod` (step 7); state file gone. A second test home that was set to `700` by hand after the apply is left at `700`. |
-| 10, clean up | `userdel -r` the test accounts; remove the `/opt` and `/var/tmp` files and the tmpfs. |
+| 10, clean up | `userdel -r` each test account, one call per login; remove the `/opt` and `/var/tmp` files and the tmpfs. |
 
 ## Implementation plan
 

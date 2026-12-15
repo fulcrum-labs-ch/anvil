@@ -378,11 +378,12 @@ not `0750` or `0711`). Only its owner and root reach what lies below, so the
 scans do not report or change it. They count it instead, and `check` prints
 the count on a `NOTE:` line, also for an aligned module.
 
-- A world-writable file with more than one link is always reported and
-  fixed: its other name may lie somewhere open.
+- A world-writable file with more than one link is reported and fixed below
+  a closed directory too: its other name may lie somewhere open.
 - A file below a `0750` or `0755` directory is reported and fixed as before.
-- `scan_closed_dirs = true` scans everything, as anvil did before, and prints
-  no count. Set it on a host that mounts a path below a closed directory
+- `scan_closed_dirs = true` also scans below closed directories, as anvil
+  did before, and prints no count. The scope stays the same: the root
+  filesystem only, without `/tmp`, `/var/tmp` and the container stores. Set it on a host that mounts a path below a closed directory
   into a container (`-v ~/proj:/work`): the container enters at the mount
   point, so every UID in it can write a `0666` file there. Set it too when
   an audit judges the host by file modes only.

@@ -137,7 +137,8 @@ These constraints are **hard edges** that no `order_override` or
   (no `g+x`, no `o+x`) is skipped and counted on a `NOTE:` line, except a
   world-writable file with more than one link. A CIS-style audit that reads
   file modes only can still list those files; `scan_closed_dirs = true`
-  keeps the full scans. With `check_home_dirs`,
+  scans below closed directories too (same scope otherwise: the root
+  filesystem, without `/tmp`, `/var/tmp` and the container stores). With `check_home_dirs`,
   home directories of local users lose group-write and all "other" access
   (`0755` to `0750`); homes it cannot judge safely are skipped and counted.
 - **packages** — apt install/purge with a dpkg lock timeout; each package's

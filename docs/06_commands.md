@@ -261,11 +261,14 @@ CIS certification. `--check` probes each enabled module and overlays a live
 drift verdict (`aligned` / `drifted` / `failed`); probe failures make the exit
 code `1`.
 
-`aligned` for `filesystem` means: no world-writable file that other users
-can reach. Its scans skip what lies below a directory only its owner can
-enter, so an audit that lists files by mode alone (`find -perm -0002`) can
-still report files there. `check` prints how many were skipped;
-`[filesystem] scan_closed_dirs = true` scans them all.
+`aligned` for `filesystem` means: the enabled checks found nothing within
+their scope. The two scans cover the root filesystem only (`find -xdev`)
+and leave out `/tmp`, `/var/tmp`, `/proc`, `/sys`, `/dev`, `/run`, `/snap`
+and the container stores. They also skip what lies below a directory only
+its owner can enter. An audit that lists files by mode alone
+(`find -perm -0002`) can therefore still report files. `check` prints how
+many were skipped below closed directories; `[filesystem]
+scan_closed_dirs = true` scans those too, with the same scope otherwise.
 
 ```json
 { "available": 36, "enabled": 3, "checked": true, "categories": [
