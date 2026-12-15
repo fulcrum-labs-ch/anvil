@@ -1,0 +1,26 @@
+# Acceptance fixture: cis.toml whose filesystem scans start at one directory that is
+# its own local filesystem (#110): a start point is scanned although `-xdev` holds.
+# The two other start points are left out and counted: a tmpfs (not a local
+# read-write filesystem) and a path that does not exist.
+# Only checked, never applied.
+# Kept a full copy: `profile` cannot come from an include.
+profile = "cis-level1"
+include = ["host.toml"]
+
+[[users.create]]
+name = "ops"
+sudo = true
+shell = "/bin/bash"
+ssh_authorized_keys = ["${ANVIL_ACCEPT_PUBKEY}"]
+
+[firewall]
+restrict_ssh = false         # same plain allow as step1: no allow→limit switch
+
+[updates]
+auto_reboot = false
+
+[lynis]
+
+[filesystem]
+check_home_dirs = true
+scan_paths = ["/srv/anvil-accept-fs", "/opt/anvil-accept-dev", "/opt/anvil-accept-gone"]

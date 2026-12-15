@@ -115,17 +115,75 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Changed
 
+- **`[suid]` and `[filesystem]`: the permission scans start at system
+  directories, no longer at `/`.** The default of `[suid] scan_paths`
+  changes from `["/"]` to `["/etc", "/usr", "/opt", "/var", "/srv",
+  "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64"]`, and
+  `[filesystem]` gains `scan_paths` and `exclude_paths` with the same
+  meaning and default. A scan costs about 5 s per million files on every
+  `check`; homes and data trees made that minutes (#110).
+  **No longer covered by default:** a set-id file, a world-writable file
+  or a world-writable directory without the sticky bit below `/home`,
+  `/mnt`, `/media`, `/data` or any other top-level directory outside the
+  list is not reported and not changed. The same holds for `/` and the
+  top-level directories themselves (a `0777` `/data` without the sticky
+  bit) and for files directly in `/`. `suid` also no longer scans `/tmp`,
+  which it did where `/tmp` lies on the root filesystem; `/var/tmp` is
+  still scanned. **To get the old scope, set `scan_paths = ["/"]` in both
+  sections.**
+  - **Upgrade note: a start point that is a mount point is walked and
+    changed now.** If `/srv`, `/opt`, `/var` or `/boot` is a mount point
+    on a local filesystem, anvil walks it and fixes what it finds there;
+    `find / -xdev` never entered it. **Run `check` before the first
+    `apply`.** `exclude_paths` leaves a tree out. A container store moved
+    onto such a volume (Docker `data-root`, a k3s or incus store) **must
+    be in `exclude_paths`**: the built-in prunes name the default store
+    paths only, and `apply` would change modes inside image layers. A
+    filesystem mounted below a start point is still not entered unless
+    `scan_paths` names it.
+  - **The built-in profile `cis-level1` keeps the new default scope**: it
+    enables `[suid]` and `[filesystem]` without `scan_paths`, so a host on
+    this profile no longer scans `/home`, `/mnt` or data trees. For the
+    whole disk with the profile, add `scan_paths = ["/"]` to `[suid]` and
+    `[filesystem]` in your config.
+  - A start point that is not on a local read-write filesystem (NFS, a
+    read-only volume, vfat, tmpfs; the test the home check uses) is left
+    out and nothing is changed there. `check` prints the number on a
+    `NOTE:` line. This holds for `/` too: where the root filesystem is of
+    another type (overlay in a container), the scans cover nothing and the
+    note is the only sign.
+  - A start point that does not exist or has a symlink anywhere in its
+    path (`/bin` on Ubuntu) is left out. `check` counts on a `NOTE:` line
+    the ones you named yourself.
+  - `suid` on a host swept before: bits stripped from a file outside the
+    new scope stay recorded and `rollback` restores them; if a package
+    sets such a bit again, it is no longer drift. A mode that is already
+    the last record of a file is not recorded a second time.
+  - `[suid] scan_paths` and `exclude_paths` are validated now, like the
+    new fields: normalized absolute paths (no `.`, `..`, `//`, trailing
+    `/` or control character). A relative entry was passed to `find` as
+    written and is an error now. `exclude_paths = ["/"]` is refused, and
+    so is a start point at or inside a tree no scan enters (`/proc`,
+    `/sys`, `/dev`, `/run`, `/snap`, the container stores; in
+    `[filesystem]` also `/tmp` and `/var/tmp`).
+- `[filesystem]`: with `check_home_dirs` off (the default), `check` prints
+  how many home directories of local users are open to group-write or to
+  other users, on a `NOTE:` line. Information only: no drift, no change of
+  the exit code, and `apply` changes no home. `check_home_dirs = true`
+  works as before (#110).
+
 - `[filesystem]`: the world-writable and sticky-bit scans no longer report
   or change what lies below a **closed** directory, one that neither its
   group nor "other" can enter (`0700`; not `0750`). They count it, and
   `check` prints the count on a `NOTE:` line. A world-writable file with
   more than one link is still reported and fixed below a closed directory
-  too, and so is any file below a `0750` or `0755` directory. The scope of
-  the scans is otherwise unchanged, also with `scan_closed_dirs = true`: the
-  root filesystem only, without `/tmp`, `/var/tmp` and the container stores. This ends the drift from tools
+  too, and so is any file below a `0750` or `0755` directory. This rule does
+  not change where the scans look, also with `scan_closed_dirs = true`:
+  `scan_paths` (see above), without `/tmp`, `/var/tmp` and the container stores. This ends the drift from tools
   that keep creating `0666` files in a private directory (#105, #107).
   **If a path below a closed directory is mounted into a container**
-  (`-v ~/proj:/work`), set `scan_closed_dirs = true`: the container enters at
+  (`-v ~/proj:/work`), set `scan_closed_dirs = true` and name that path in
+  `scan_paths` (homes are outside the default scope, see above): the container enters at
   the mount point, and from this release on anvil no longer clears the
   world-writable bit on files there. The same setting keeps the full scans
   for a host judged by an audit that reads file modes only.

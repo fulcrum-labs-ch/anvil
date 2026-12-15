@@ -520,6 +520,92 @@ pub(crate) fn prune_superseded(
     .after_apply(format!("\n# superseded {what} images\n{rm}\n"))
 }
 
+/// The mount table the scans and the home check read, as text.
+pub(crate) const MOUNTS: &str = "/proc/self/mounts";
+
+/// Shell test of `$1`: is the path on a local read-write filesystem? It
+/// reads the mount table as text only, so an autofs or NFS path is never
+/// looked up. Shared by the home check and the scan start points.
+const FS_LOCAL: &str = r#"__h="$1" awk 'function dec(s,  o, i) { o = ""; while ((i = match(s, /\\[0-7][0-7][0-7]/)) > 0) { o = o substr(s, 1, i - 1) sprintf("%c", substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)); s = substr(s, i + 4) } return o s } { m = dec($2); t[m] = $3; o[m] = "," $4 "," } END { n = split(ENVIRON["__h"], c, "/"); p = ""; f = 0; for (i = 1; i <= n; i++) { if (i > 1) p = p "/" c[i]; m = (i == 1) ? "/" : p; if (m in t) { f = 1; if (t[m] !~ /^(ext2|ext3|ext4|xfs|btrfs|zfs|f2fs)$/ || o[m] ~ /,ro,/) exit 1 } } exit !f }' @mounts@ 2>/dev/null"#;
+
+fn fs_local() -> String {
+    FS_LOCAL.replace("@mounts@", &crate::escape::shell_escape(MOUNTS))
+}
+
+/// [`FS_LOCAL`] as the function `__anvil_fs_local <path>` of the home check.
+pub(crate) fn fs_local_fn() -> String {
+    format!("__anvil_fs_local() {{\n  {}\n}}\n", fs_local())
+}
+
+/// `__anvil_scan_start <path>` answers for one start point of `scan_paths`:
+/// 0 walk it; 2 it is not on a local read-write filesystem (asked first, so
+/// such a path is never looked up); 1 a component of it is a symlink (the
+/// prunes compare path text), or it is missing or not a directory. Each
+/// component is asked with `-L` before anything follows it, so a symlink to
+/// a network mount is never looked up either. One line: it stands inside
+/// single-line scan commands.
+fn scan_start_fn() -> String {
+    format!(
+        "__anvil_scan_start() {{ {} || return 2; __t=; __q=${{1#/}}; while [ -n \"$__q\" ]; do __t=\"$__t/${{__q%%/*}}\"; [ ! -L \"$__t\" ] || return 1; [ \"$__q\" != \"${{__q#*/}}\" ] || break; __q=${{__q#*/}}; done; [ -d \"$1\" ] || return 1; }}; ",
+        fs_local()
+    )
+}
+
+/// Shell for the head of a `( … )` group around one `find` over
+/// `scan_paths` (`suid`, `filesystem`): it leaves in `"$@"` the start points
+/// [`scan_start_fn`] lets through, and ends the group when none is left.
+/// `find` without a start point walks the current directory.
+pub(crate) fn scan_starts(paths: &[String]) -> String {
+    format!(
+        "{}set --; for __p in {}; do __anvil_scan_start \"$__p\" || continue; set -- \"$@\" \"$__p\"; done; [ $# -gt 0 ] || exit 0; ",
+        scan_start_fn(),
+        crate::escape::shell_escape_join(paths)
+    )
+}
+
+/// A read-only command that says on `NOTE:` lines how many start points
+/// [`scan_starts`] leaves out and why ("" for no start point). A built-in
+/// default entry that is missing or a symlink (`/bin` on merged-/usr) is the
+/// normal case and not counted; one the operator named is.
+pub(crate) fn scan_note(module: &str, paths: &[String]) -> String {
+    use crate::config::schema::SYSTEM_SCAN_PATHS;
+    if paths.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = paths
+        .iter()
+        .filter(|p| !SYSTEM_SCAN_PATHS.contains(&p.as_str()))
+        .cloned()
+        .collect();
+    let count = |code: u8, list: &[String]| {
+        format!(
+            "for __p in {}; do __anvil_scan_start \"$__p\" || [ $? -ne {code} ] || __n=$((__n+1)); done; ",
+            crate::escape::shell_escape_join(list)
+        )
+    };
+    let say = |why: &str| {
+        format!(
+            "[ \"$__n\" = 0 ] || printf '{} {module}: %d start point(s) of scan_paths {why}; not scanned\\n' \"$__n\"; ",
+            crate::engine::MARK_NOTE
+        )
+    };
+    let mut s = format!(
+        "( {}__n=0; {}{}",
+        scan_start_fn(),
+        count(2, paths),
+        say("not on a local read-write filesystem")
+    );
+    if !named.is_empty() {
+        s.push_str(&format!(
+            "__n=0; {}{}",
+            count(1, &named),
+            say("missing, not a directory or behind a symlink")
+        ));
+    }
+    s.push(')');
+    s
+}
+
 /// A hardening module: given its config it renders a [`Declaration`] the engine
 /// turns into probe/apply scripts.
 pub trait Module {

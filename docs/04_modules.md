@@ -127,7 +127,10 @@ These constraints are **hard edges** that no `order_override` or
   `0640`), and `root:root` without group/other access on `/etc/crontab` and
   the `/etc/cron.*` directories; the original modes are recorded in
   `/var/lib/anvil/cron-perms.orig` and restored on rollback.
-- **suid** — scans for setuid/setgid binaries, strips bits not on the stock
+- **suid** — scans the system directories (`scan_paths`; not `/home`,
+  `/mnt` or data trees unless named, `["/"]` for the whole root
+  filesystem; a start point that is not on a local read-write filesystem
+  is left out and counted) for setuid/setgid binaries, strips bits not on the stock
   allowlist + `extra_whitelist`; records prior modes in
   `/var/lib/anvil/suid.state` so drift and rollback stay exact.
 - **filesystem** — `/tmp` `noexec,nosuid,nodev` via
@@ -137,10 +140,14 @@ These constraints are **hard edges** that no `order_override` or
   (no `g+x`, no `o+x`) is skipped and counted on a `NOTE:` line, except a
   world-writable file with more than one link. A CIS-style audit that reads
   file modes only can still list those files; `scan_closed_dirs = true`
-  scans below closed directories too (same scope otherwise: the root
-  filesystem, without `/tmp`, `/var/tmp` and the container stores). With `check_home_dirs`,
+  scans below closed directories too (same scope otherwise: `scan_paths`,
+  without `/tmp`, `/var/tmp` and the container stores). The scans start at
+  the system directories (`scan_paths`, as in `suid`): a world-writable
+  file below `/home`, `/mnt` or a data tree is not seen unless
+  `scan_paths` names it; `["/"]` scans the whole root filesystem. With `check_home_dirs`,
   home directories of local users lose group-write and all "other" access
   (`0755` to `0750`); homes it cannot judge safely are skipped and counted.
+  Without it the open homes are only counted on a `NOTE:` line.
 - **packages** — apt install/purge with a dpkg lock timeout; each package's
   state verified afterwards.
 - **updates** — unattended-upgrades via `99-anvil*` drop-ins under

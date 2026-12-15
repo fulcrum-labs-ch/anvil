@@ -1,7 +1,8 @@
 # Design: world-writable scans measure real exposure (#107)
 
 Status: **implemented, not yet run on a host** (the acceptance steps are
-written; the run is the operator's). Problem: part 2 of #105. Tracking
+written; the run is the operator's). The scans start at system directories
+since #110: see "Scan scope". Problem: part 2 of #105. Tracking
 issue: #107. Nothing here was run against a host. Each claim names the
 file, man page or source it rests on; what could not be checked is listed
 under "Not verified".
@@ -85,17 +86,20 @@ below it. Each directory is read once. The nested `find` runs once per
 batch of closed directories, not once per directory (#110).
 
 ```text
-find / -xdev PRUNE \( CLOSED -exec sh -c INNER sh {} + \) -o TEST OUTER
+START = keep in "$@" the start points on a local read-write filesystem
+        that are directories with no symlink in their path;
+        none left: stop. Export their devices (__anvil_d) and the prune
+        of exclude_paths (__anvil_x). See "Scan scope".
+START find "$@" -xdev EXCLUDE PRUNE \( CLOSED -exec sh -c INNER sh {} + \) -o TEST OUTER
 
 INNER = __b='{''}'
-        __r=$(stat -c %d /)
         __s=$(stat -c %d -- "$@")          one line per directory
         (fewer lines than directories: ask each directory alone, "-" for
          one that gives no answer)
-        __a=the positions whose line equals $__r, as ' "${1}" "${4}" …'
+        __a=the positions whose line is one of $__anvil_d, as ' "${1}" "${4}" …'
         [ -n "$__a" ] || exit 0
-        eval "set -- $__a"
-        find "$@" -xdev PRUNE TEST BELOW
+        eval "set -- $__a -xdev $__anvil_x"
+        find "$@" PRUNE TEST BELOW
 ```
 
 | Rule | `TEST` | `OUTER` (reachable) | `BELOW` (under a closed directory) |
@@ -118,8 +122,8 @@ INNER = __b='{''}'
 - **Device guard.** `-xdev` still visits a mount point; it only does not
   descend. A closed mount point (`/boot/efi` is often `0700`) would start a
   nested `find` on another filesystem. The guard compares the device
-  number with that of `/` and skips it, so other filesystems stay
-  unscanned, as today.
+  number with those of the start points and skips it, so other filesystems
+  stay unscanned, as today.
 - **One `stat` and one `find` per batch (#110).** The first version ran a
   `stat` and a `find` for every closed directory: about 7 ms each, 280 s
   for 20,000 directories of mode `0700`, per scan. Now one `stat` prints
@@ -249,6 +253,215 @@ Two commands of the module can still disagree with each other; see
 "Order". The host can change between two runs; see the races row under
 "Residual risks".
 
+## Scan scope (#110)
+
+Decided by the operator on 2026-12-15. It changes where the scans of part 1
+and the set-id scan of `suid` start, not how they judge a match.
+
+### Why
+
+- A walk costs about 5 s per million files, per scan, on every `check`
+  (#110). `filesystem` runs two scans and `suid` one.
+- A host with hundreds of repositories or a large data tree pays minutes
+  for places where a finding is no risk to the system. A world-writable
+  file in a user's project lets other users change that project. A set-id
+  file in a home runs as its owner, and only root can make one that runs
+  as root.
+- The attacks these rules prevent need a file that root or a service
+  reads, runs or trusts. Those lie in system directories.
+- A home is the business of its owner and of the home check (part 2).
+
+### The default
+
+Both sections get the same two fields with the same defaults:
+
+```toml
+[filesystem]            # and [suid]
+scan_paths = ["/etc", "/usr", "/opt", "/var", "/srv", "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64"]
+exclude_paths = []
+```
+
+| Start point | Why it is scanned |
+|---|---|
+| `/etc` | Configuration that root and every service read. A file others can write here is a way to root. |
+| `/usr` | All programs and libraries, `/usr/local` included. Every set-id file a package ships lies here. |
+| `/opt` | Add-on software, often installed by hand and run by root or a service. |
+| `/var` | Service state, spools, cron and mail directories, web roots, the homes of service accounts (`/var/lib/<name>`). |
+| `/srv` | Data that services of this host hand out. |
+| `/root` | The home of root: tools run as root drop files there. It is `0700`, so the two `filesystem` scans skip and count what lies below it (part 1); `suid` has no such skip and scans it. |
+| `/boot` | Kernel, initramfs and boot loader configuration. Often its own filesystem. |
+| `/bin`, `/sbin`, `/lib`, `/lib64` | Symlinks into `/usr` on a merged-`/usr` system, which Ubuntu is: then they are skipped, and `/usr` covers their content. They are in the list for a system where they are real directories. |
+
+Not a start point, so **not seen by default**: `/home`, `/mnt`, `/media`,
+`/data`, and every other directory at the top level (`/nix`, `/app`,
+`/lost+found`, a second disk mounted anywhere outside the list). Stated
+plainly: a world-writable file, a world-writable directory without the
+sticky bit, or a set-id file below `/home`, `/mnt` or `/data` is not
+reported and not changed unless `scan_paths` names a directory above it.
+
+`scan_paths = ["/"]` is the scope before this change: the whole root
+filesystem.
+
+### Rules for start points
+
+- **One `find` per scan** takes all start points. The script first keeps
+  the start points that pass the three tests below, and stops without a
+  `find` when none is left: GNU `find` without a start point scans the
+  current directory, and the converge would `chmod` there.
+- **A start point that is not on a local read-write filesystem is left
+  out** (review of the PR, decided). The test is skip rule 3 of the home
+  check, one piece of shell for both (`modules/mod.rs`): the mount table
+  is read as text, and the filesystem of the path and of every directory
+  above it must be of a listed type and not read-only. It runs before the
+  path is looked up. So no `chmod` goes to NFS, a read-only volume or
+  vfat through a start point, such a start point is no drift on every
+  `check`, and `suid` records nothing for it. `/` is a start point like
+  any other: on a root filesystem of another type (overlay) every start
+  point is left out.
+- **A start point that does not exist, is not a directory, or has a
+  symlink in any component is left out.** The components are asked from
+  the top with `-L`, each before anything follows it, so a start point
+  that is a symlink to a network mount is never looked up; then `-d`.
+  `find` would not follow a symlink given as a start point (`-P`), but it
+  follows one in a directory above, and then `PRUNE` and `exclude_paths`,
+  which compare path text, do not match what is reached (`/var/run/x` is
+  `/run/x`).
+- **What was left out is counted** on `NOTE:` lines: the start points off
+  a local read-write filesystem, and the start points the operator named
+  that are missing or behind a symlink. A built-in default entry that is
+  missing or a symlink (`/bin`, `/sbin`, `/lib`, `/lib64` on
+  merged-`/usr`, a host without `/srv`) is not counted: that line would
+  print on every host. The list of defaults decides, so an operator who
+  writes `/bin` into `scan_paths` gets no line either. `filesystem`
+  counts once for both scans, in a command of its own that is always
+  converged; `suid` counts in its detect, before the state file is asked
+  for.
+- **`-xdev` holds per start point.** find(1): "-xdev: Don't descend
+  directories on other filesystems". Each start point is walked on the
+  filesystem it lies on. So a system directory on its own filesystem (a
+  separate `/var` or `/boot`) **is scanned now**, because it is a start
+  point. Before, `find / -xdev` never entered it. A filesystem mounted
+  below a start point (`/boot/efi`, a volume on `/var/lib/data`) is still
+  not entered unless `scan_paths` names its mount point.
+- With `scan_paths = ["/"]` a separate `/var` is not entered, as before.
+  `["/", "/var"]` scans both.
+- **Device guard.** The nested `find` of part 1 compared a closed
+  directory with the device of `/`. Now it compares with the devices of
+  the start points that were kept: a closed directory on a separate `/var`
+  is scanned below, a closed mount point of some other filesystem is not.
+  The devices reach the nested shell in an environment variable. One case
+  differs from the outer walk: a closed mount point below one start point
+  whose filesystem is that of another start point is scanned below.
+- **`PRUNE` is unchanged** and is not a start-point rule: `/tmp`,
+  `/var/tmp` and the container stores stay out, also below `/var`. Its
+  patterns are full paths, so they hold for every start point. A start
+  point *inside* a pruned tree (`/var/lib/docker/overlay2`) would be
+  scanned: the pattern matches the tree's top only. Validation refuses
+  one. The patterns name the default store paths only: a store moved
+  elsewhere (`data-root` on a volume at `/srv`) is walked and changed
+  unless `exclude_paths` names it. The upgrade note says so.
+- **Overlapping start points** (`["/", "/usr"]`) are walked twice. The
+  findings are the same; the counts on the `NOTE:` lines double.
+- `scan_closed_dirs`, `-links +1`, the `NOTE:` counts and the batching of
+  #110 work inside the scanned paths as before. Detect and converge still
+  come from one builder.
+
+### `exclude_paths`
+
+A path in `exclude_paths`, and everything below it, is left out.
+
+- `suid` filters its list of found files by prefix, as before.
+- `filesystem` prints no file names, so it prunes: `-path <path> -prune`
+  in the outer and in the nested `find`, and `-path '<path>/*'` next to
+  it. The second pattern is for a start point below an excluded path:
+  `find` never visits the path itself then, and the prefix filter of
+  `suid` would leave such a start point out. `-path` takes a pattern; the
+  characters `*`, `?`, `[` and `\` of a configured path get a backslash
+  and match themselves.
+- The nested `find` is one word inside `-exec … {} +`, and GNU `find`
+  allows one `{}` in all of it. A configured path may hold `{}`, so no
+  configured path is written into that word: the prune reaches the nested
+  shell in an environment variable, already quoted by
+  `escape::shell_escape`, next to the devices.
+
+### Validation
+
+New, one function for the four fields: every entry of `scan_paths` and
+`exclude_paths` in both sections must be a normalized absolute path: it
+starts with `/`, has no empty, `.` or `..` part, no trailing slash
+(except `/` itself) and no control character.
+
+- `[suid]` did not check its two fields before. A relative entry there is
+  an error now. It was passed to `find` as written, and one starting with
+  `-` would have been read as an option.
+- Why normalized: `PRUNE` and `exclude_paths` compare path text.
+  `find //var` prints `//var/lib/docker`, which no prune pattern matches.
+  `find /bin/` follows the symlink.
+- An empty `scan_paths` is allowed and scans nothing.
+- `/` is refused in `exclude_paths`: `filesystem` pruned everything with
+  it, `suid` nothing (its prefix was `//`).
+- A start point at or inside a tree of `suid`'s prune list is refused, in
+  both sections; a `*` of the list stands for one component. In
+  `[filesystem]` the same holds for `/tmp` and `/var/tmp`, which only that
+  module prunes; `suid` may scan them. A test pins that `filesystem`'s
+  list names no other tree.
+
+### What a host swept under the old default sees
+
+- `filesystem`: nothing was recorded for the scans, so nothing is left
+  over. A file fixed earlier stays fixed. A new world-writable file below
+  `/home` is no longer reported.
+- `suid` no longer scans `/tmp`. Its prune list never named it, so the
+  walk from `/` entered a `/tmp` on the root filesystem (the bind mount
+  of `tmp_noexec` has the same device). `/var/tmp` is still scanned.
+- `/` and the top-level directories themselves are no longer judged, nor
+  are files directly in `/`: a `0777` `/data` without the sticky bit was
+  reported before.
+- The built-in profile `cis-level1` has no `scan_paths` (decided): a host
+  on the profile gets the new scope. The changelog and the docs name it.
+- `suid`: the state file, the sudo safety net and rollback are unchanged,
+  but for one thing: a mode is not appended when it is already the last
+  line for that file (a strip that failed was recorded on every `apply`).
+  Only the last line counts: rollback replays the lines in order, so a
+  mode that comes back after another one must be recorded again.
+  A bit stripped earlier from a file outside the new scope stays recorded
+  in `/var/lib/anvil/suid.state`, and `rollback` still restores it.
+- A set-id file outside the scope that anvil stripped earlier and a
+  package (or a user) set again **is no longer drift**. `check` is
+  aligned; the next `apply` does not strip it.
+- Homes: with `check_home_dirs` off, `check` now says how many homes are
+  open (below).
+
+### Open homes are reported (decided)
+
+With homes outside the scans and `check_home_dirs` off by default, a
+default config would say nothing about homes. So with `check_home_dirs =
+false` the module still runs the read-only half of the home check:
+
+- The same selection and skip rules as part 2, from the same snippet. It
+  reads one directory per account and walks nothing. A home that is not on
+  a local filesystem is not looked up.
+- It prints
+  `NOTE: filesystem: 3 home(s) open to group-write or to other users; check_home_dirs = true closes them`
+  when the number is above zero, and the "not checked" line of part 2 for
+  skipped homes.
+- It is never drift: the command is always converged, its converge is
+  empty, it writes no state file and changes no home. The exit code of
+  `check` does not depend on it.
+- No new field and no new marker. With `check_home_dirs = true` nothing
+  changes.
+
+### Alternatives
+
+| Alternative | Why it loses |
+|---|---|
+| A denylist: scan `/` and leave out `/home`, `/mnt`, `/media` | It still walks every tree nobody thought of (`/data`, `/nix`, a second disk mounted on `/storage`), which is the cost this change removes. A denylist is wrong by being slow, on every check, with no end. The allowlist is wrong by not seeing a system directory outside the list, and it says so here and in the docs. One line of config fixes either. |
+| The allowlist, plus a `NOTE:` that lists what was not scanned | It needs a listing of `/` on every probe, and prints the same line on every host for ever (`/home` is always there). A note that never changes is not read. The docs, the template comment and the changelog say it once. Open question 8. |
+| Keep `/` and make the narrow scope the opt-in | No existing host gets faster without an edit. Decided otherwise. |
+| One `find` per start point | Eleven processes and eleven device lookups per scan, and the batches of #110 per start point. `-xdev` already holds per start point inside one `find`. |
+| `exclude_paths` of `filesystem` as a filter on names, like `suid` | The scans print one byte per match, not names (a name may hold a newline), and the converge acts inside `find`. |
+| Report open homes as drift | A default config would turn red on every host with a `0755` home, and `apply` would have to close it. That is `check_home_dirs = true`. |
+
 ## Part 2: the home check
 
 ### Rule
@@ -270,6 +483,11 @@ A covered home must have no group-write bit and no bit for "other":
 | `2775` | `2750` (setgid kept) |
 
 Only the home directory itself. Nothing below it is touched.
+
+With the check off (the default) the detect still runs, as a report (#110,
+"Scan scope"): the same selection, the same skip rules, the same test of
+the mode. It counts the open homes on a `NOTE:` line and is always
+converged. Nothing is changed and no state file is written.
 
 This is not a CIS claim. CIS benchmarks have a control on home directory
 modes; its Ubuntu text was not read, and the review recalls that it selects
@@ -521,7 +739,7 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
 | root, `CAP_DAC_OVERRIDE` | Not bound by modes. | Out of scope, as today. |
 | **A process already inside** a closed directory | Path resolution checks search permission on each directory it walks (path_resolution(7)). A process that does not walk the closed directory is not stopped by it: an inherited working directory (`cd ~/proj; sudo -u svc tool`), a unit with `User=` and a working directory in a home, a passed directory descriptor, a process that was inside before the directory was closed. For it the file mode decides: `0644` stops it, `0666` does not. | **New gap** for the skipped files. Closing a directory evicts nobody. Not detected. |
 | **`CAP_DAC_READ_SEARCH`** without `CAP_DAC_OVERRIDE` | Such a process (some backup and log agents) passes every directory; then the file mode decides (capabilities(7): "Bypass file read permission checks and directory read and execute permission checks"). | **New gap** for the skipped files. No anvil unit grants this capability (`rg CAP_DAC src/modules` is empty). |
-| **Bind mount into a container** (`-v ~/proj:/work`) | The container enters at the mount point and never walks the home. Every UID in it can write a `0666` file. Today the host scan finds the file and `chmod o-w` fixes the inode, also for the container. After this change a file below a closed directory stays `0666`. | **New gap**, on the hosts anvil builds for agents and runners. Such a host sets `scan_closed_dirs = true`. Not run. |
+| **Bind mount into a container** (`-v ~/proj:/work`) | The container enters at the mount point and never walks the home. Every UID in it can write a `0666` file. Today the host scan finds the file and `chmod o-w` fixes the inode, also for the container. After this change a file below a closed directory stays `0666`. | **New gap**, on the hosts anvil builds for agents and runners. Such a host sets `scan_closed_dirs = true` and, since #110, names the mounted path in `scan_paths`: a home is outside the default scope. Not run. |
 | Hard link in `/tmp` or `/var/tmp` | The home name is skipped, the other name is in `PRUNE`. | Covered: more than one link below a closed directory is always drift. `fs.protected_hardlinks` does not help here and is not relied on. |
 | **ACL mask**, home check | A home with mode `0750` and an ACL can let named users in with `r-x`; the home check passes. | Accepted, not detected. Part 1 is not affected: such a directory is not closed, so it is scanned. |
 | ACL, scans | A named entry cannot open a closed directory: the mask has no `x`. | Covered by the definition. Not run on Linux. |
@@ -532,7 +750,11 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
 | Path swap during `-exec chmod` | A user who owns a scanned directory can swap an entry for a symlink between `find`'s test and `chmod`. | Exists today. Closed trees are still walked, now only for files with more than one link, so the window is narrower there and unchanged elsewhere. |
 | Home swapped for a symlink | Needs a writable directory above the home. | Covered by skip rule 4, in apply and in rollback. The race itself was not run. |
 | Audits that read file modes only | A CIS-style `find -perm -0002` still lists files below closed directories. anvil says aligned, the audit says finding. The `NOTE:` count is close to the audit's number, not equal: `PRUNE` paths and other filesystems differ. | `scan_closed_dirs = true` scans as today, with today's scope (`PRUNE`, `-xdev`). `docs/04_modules.md` and the `report` docs say that the rule measures reachability. |
-| Files on another filesystem | `find / -xdev` never scanned them. | Exists today. Open question 3. |
+| Files on another filesystem | `find / -xdev` never scanned them. | A system directory on its own filesystem is a start point since #110 and is scanned. Others: open question 3. |
+| **A start point that is not a local read-write filesystem** (#110) | A separate `/var` or `/srv` on NFS, a read-only filesystem or vfat (`/boot` on some images) would be walked; `find / -xdev` stayed out. | Covered: left out by the home check's test and counted on a `NOTE:` line. Not run on a real mount. |
+| **A local start point that is a mount of its own** (#110) | A data volume on `/srv` or `/opt`, a separate `/var`: walked and **changed** now, with no config edit. `check` is slower by its size. A container store moved onto it is not in `PRUNE`: the first `apply` changes modes in image layers. | **New**, decided. Upgrade note in the changelog and the docs: run `check` first, `exclude_paths`. Not detected. |
+| **A root filesystem outside the type list** (#110) | Overlay (a container), bcachefs, a read-only root: every start point is left out and the scans report aligned. Before, they scanned. | **New.** The `NOTE:` line is the only sign. Open question 6 covers the list. |
+| **Outside the scan scope** (#110) | A world-writable or set-id file below `/home`, `/mnt`, `/data` or any top-level directory not in `scan_paths` is not seen. | **New gap**, decided. `scan_paths` names more, `["/"]` the whole root filesystem. Open homes are counted on a `NOTE:` line. |
 
 ## Alternatives
 
@@ -586,8 +808,18 @@ Two traps the review and the scratch run showed:
 | Homes: detect and converge expand the same selection snippet | the two cannot cover different homes |
 | Homes: the state line | written before the `chmod`; replaced by a later `chmod`; not written without one |
 | Homes: rollback | restored when the mode is still the mode set; left alone after the owner changed it, with another inode, with another owner; state file gone; second run `OK:`; a failed `chmod` prints `FAILED:` and keeps only its line |
-| `check_home_dirs = false` | no home command; the rollback fragment is still there |
-| An empty `[filesystem]` section | no home command (the default is `false`) |
+| `check_home_dirs = false` | the report command only: a `NOTE:` with the number of open homes, never drift, no `chmod`, no state file; the rollback fragment is still there |
+| An empty `[filesystem]` section | the same (the default is `false`) |
+| Scan scope: the defaults of both sections; `scan_paths = ["/"]` | the list above; with `/` and `scan_closed_dirs = true` the walk is the one before #110 |
+| Scan scope: a missing start point, a symlink, none left, an empty list | skipped; no `find` starts, in detect and in converge |
+| Scan scope: start points on `nfs4`, on a read-only `ext4`, below such a mount; a symlink in a middle component; a misspelt name | left out in detect and converge of both modules, modes unchanged; the two `NOTE:` lines with their counts; no line for a default entry, one for a named path; one report for both `filesystem` scans |
+| Scan scope: the head of the walk for `/` | written out in the test, with the home check's mount-table test in it |
+| `suid`: a strip that fails, three applies; modes `4711`, `4755`, `4711` before three sweeps | each mode once in the state file; rollback restores `4711` |
+| The `cis-level1` profile | no `scan_paths`; `scan_paths = ["/"]` next to it replaces the default |
+| Scan scope: several start points | one `find`; a closed directory on the device of the second start point is scanned below |
+| Scan scope: `exclude_paths` with hostile names (`*`, `{}`, quotes, a space) | left out above and below closed directories; a sibling that a pattern would match is still scanned |
+| Scan scope: validation | relative, `..`, `//`, trailing slash, control character refused, for the four fields; `/` as an exclude; a start point at or inside each pruned tree, and near misses accepted |
+| `suid`: scope narrowed after a sweep | the file outside is not drift; rollback restores it |
 | The `init --full` template; the built-in profiles | the template names `check_home_dirs = true` and `scan_closed_dirs = false`; no profile names `check_home_dirs` |
 | Probes read-only | no `chmod` and no state file write in `render_probe` |
 | `parse_notes`; `parse_probe` and `parse_apply` ignore `NOTE:` | the four status markers are untouched |
@@ -603,19 +835,20 @@ Only a real host can show (steps to add to `scripts/acceptance.sh` and
 
 | Stage | Step |
 |---|---|
-| before step 4 | Create `anvil-accept-home` and `anvil-accept-home2` (one `useradd -m` call each) and set each home to `0755` (`useradd` makes it `0750`). Put `0666` files: one in the home, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one in `/opt`. The config has `check_home_dirs = true`. |
-| 4, after apply | Home is `750`. The home file, the `/opt` file and both names of the linked file lost `o+w`. The file in the `0700` directory is still `0666`. The state file holds `755 750 <uid> <inode> <home>`. `check` is aligned and prints a `NOTE:` with a count of at least 1. GNU `find` and `printf` semantics are confirmed here. |
-| 4 | A closed mount point of another filesystem (a tmpfs with mode `0700` on `/mnt/anvil-accept-dev`, standing in for `/boot/efi`): a `0666` file with two names below it is not changed and `check` is aligned (device guard). Two names, because a file with one link would be left alone with or without the guard. |
+| before step 4 | Create `anvil-accept-home` and `anvil-accept-home2` (one `useradd -m` call each) and set each home to `0755` (`useradd` makes it `0750`). Put `0666` files in scope: one in `/opt/anvil-accept-scan`, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one more in `/opt`. Out of scope (#110): a `0666` file and a set-id file in the test home, and a `0666` file on an ext4 loop mount on `/srv/anvil-accept-fs`. The config has `check_home_dirs = true`. |
+| 4, after apply | Home is `750`. The open file, the `/opt` file and both names of the linked file lost `o+w`. The file in the `0700` directory is still `0666`. The state file holds `755 750 <uid> <inode> <home>`. `check` is aligned and prints a `NOTE:` with a count of at least 1. GNU `find` and `printf` semantics are confirmed here. |
+| 4, scan scope (#110) | The `0666` file and the set-id file in the home, and the file on the loop mount below `/srv`, are unchanged and `check` is aligned for `suid` and `filesystem`. With `scan_paths = ["/"]` in both sections `check` exits 3 and names both modules. With `/srv/anvil-accept-fs` in `scan_paths` the file there is reported: a start point on its own local filesystem is scanned (`-xdev` per start point). The closed tmpfs and a missing path in the same list are left out and counted on two `NOTE:` lines; with the file fixed, `check` is aligned although the tmpfs holds a `0666` file with two names. |
+| 4 | A closed mount point of another filesystem (a tmpfs with mode `0700` on `/opt/anvil-accept-dev`, standing in for `/boot/efi`): a `0666` file with two names below it is not changed and `check` is aligned (device guard). Two names, because a file with one link would be left alone with or without the guard. |
 | 4 | The login account's home, set to `0755` with the fixtures (`useradd` makes it `0750`, and then the check could not fail), has no `g+w` or `o+rwx` after the apply and the next SSH command still works (StrictModes). |
 | 4 | Print the time of `check --only filesystem` (not asserted). |
 | 5, after reboot | Still aligned. |
-| 7, drift | `chmod 755` on the `0700` directory: `check` reports the world-writable reason; apply fixes the file. `chmod o+x` on the test home (`0751`): `check` reports the home; apply closes it; the state line is replaced by `751 750 …`, which a `755` could not show. |
+| 7, drift | `chmod o+x` on the test home and a config without `check_home_dirs`: `check` exits 0 and prints the `NOTE:` with the number of open homes (#110). Then `chmod 755` on the `0700` directory: `check` reports the world-writable reason; apply fixes the file. `chmod o+x` on the test home (`0751`): `check` reports the home; apply closes it; the state line is replaced by `751 750 …`, which a `755` could not show. |
 | 7 | Set `scan_closed_dirs = true` and put a new `0666` file in a `0700` directory: `check` reports it and prints no `NOTE:`. Set it back. |
 | 7 | `setfacl -m u:nobody:--x` on a `0700` directory with a `0666` file: the directory is no longer closed and the file is reported. |
-| 7 | `mount --bind` an open (`0755`) directory that lies below a `0700` directory, with a `0666` file, to `/mnt/anvil-accept-bind`: `check` reports the file; unmount. The source must be open: a `0700` source is `0700` at the mount point too and the file would stay skipped. |
+| 7 | `mount --bind` an open (`0755`) directory that lies below a `0700` directory, with a `0666` file, to `/opt/anvil-accept-bind`: `check` reports the file; unmount. The source must be open: a `0700` source is `0700` at the mount point too and the file would stay skipped. |
 | `--podman` | Unchanged steps must still pass: rootless containers start with closed homes. |
 | 9, rollback | Test home back to `0751`, the mode before anvil's last `chmod` (step 7); state file gone. A second test home that was set to `700` by hand after the apply is left at `700`. |
-| 10, clean up | `userdel -r` each test account, one call per login; remove the `/opt` and `/var/tmp` files and the tmpfs. |
+| 10, clean up | `userdel -r` each test account, one call per login; remove the `/opt` and `/var/tmp` files, both mounts and the image file. |
 
 ## Implementation plan
 
@@ -720,8 +953,52 @@ breaks and one non-status marker in use already).
    "`true` in the template" reaches only `init --full`. Add the section to
    the plain template? It would turn the whole module on for every new
    minimal config. Recommended: no.
+8. **A note that names the scope.** `check` does not say which directories
+   the scans covered. Recommended: no (see the alternatives of "Scan
+   scope"); say so if a host shows the need.
+9. **`/lib32` and `/libx32`** are not start points. On merged-`/usr` they
+   are symlinks into `/usr`; on another layout they would be missed.
+   Recommended: leave them out, anvil supports Ubuntu 26.04.
+10. **`suid` still walks its `exclude_paths`** and filters afterwards. A
+   prune as in `filesystem` would save the walk. Recommended: a separate
+   change.
+11. **Start points that are not local and writable** (NFS, read-only,
+   vfat). Settled by the review of the PR: left out like the home check
+   does, with a note.
+12. **A skipped default start point prints nothing.** Settled in part: a
+   start point the operator named prints a note. A host with `/opt` or
+   `/srv` moved behind a symlink still loses that tree without a word,
+   because a note per skipped default (`/bin`, `/sbin`, `/lib`,
+   `/lib64`) would print on every Ubuntu host. In `suid` a start point
+   that is a regular file was scanned before and is left out now.
+   Recommended: accept.
+13. **A local mount at a default start point** (`/srv`, `/opt`, `/var`,
+   `/boot`) is walked and changed without a config edit. A guard (walk
+   another filesystem only when the operator named it) would undo the
+   decided rule "`-xdev` per start point". Recommended: keep the rule and
+   the upgrade note.
+14. **The root filesystem type.** With the home check's list a host on
+   overlay or bcachefs scans nothing. Recommended: keep one list for both
+   checks and extend it when a note shows the need (question 6).
 
 ## Not verified
+
+- **The top-level layout of Ubuntu 26.04.** That `/bin`, `/sbin`, `/lib`
+  and `/lib64` are symlinks into `/usr` is known from merged-`/usr`
+  (Debian's `usrmerge`, required since Debian 12; Ubuntu installs have
+  been merged by default since 19.04, per the main-inclusion report of
+  `usrmerge`, Launchpad bug 1906671). Launchpad bug 2070061 lists `lib32`,
+  `lib64` and `libx32` as symlinks into `usr/` next to an empty
+  `lib.usr-is-merged` directory on a current Ubuntu. Neither source is a
+  26.04 file list, and no 26.04 host was read for this change.
+- **Start points on real mounts.** The rule for a start point off a local
+  read-write filesystem ran against a fixture mount table only: no NFS,
+  no read-only volume, no relocated container store, no overlay root.
+- **`-xdev` per start point.** find(1) does not say in so many words that
+  the device is taken anew for each start point. No unit test can prove
+  it: the `stat` shim fakes devices for `stat` only. A test with two
+  start points on two real filesystems runs where the test machine has
+  them, and the acceptance run asserts it.
 
 - **GNU `find`, GNU `printf` and GNU `stat` on Ubuntu 26.04.** Every
   expression ran on BSD `find` only, as one unprivileged user. Nothing was

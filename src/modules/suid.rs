@@ -1,10 +1,13 @@
-//! The `suid` module (R31, R71): scan `scan_paths` for setuid/setgid binaries,
+//! The `suid` module (R31, R71): scan `scan_paths` (system directories by
+//! default, #110; `["/"]` for the whole root filesystem) for setuid/setgid binaries,
 //! compare them against a built-in stock allowlist plus the operator's
 //! `extra_whitelist`, strip the set-id bits from anything unexpected
 //! (`chmod u-s,g-s`), and persist a state file so drift can be detected.
 //!
 //! Safety net: before any bit is stripped, each victim's current octal mode and
-//! path are recorded (`stat -c '%a %n'`) into the state file (mode 0600). After
+//! path are recorded (`stat -c '%a %n'`) into the state file (mode 0600), unless
+//! that is already the last line for this path (a strip that failed is not
+//! recorded again; rollback replays the lines in order). After
 //! the sweep, if `/usr/bin/sudo` exists but has lost its setuid bit, every
 //! recorded mode is restored from the state file and the apply fails loudly —
 //! a sweep must never leave the operator locked out.
@@ -20,7 +23,7 @@ use crate::config::schema::SuidSection;
 use crate::engine::{Declaration, ManagedCommand, MARK_CHANGED, MARK_FAILED, MARK_OK};
 use crate::escape::{shell_escape, shell_escape_join};
 
-use super::Module;
+use super::{scan_note, scan_starts, Module};
 
 /// Directory holding anvil state (also used by the engine's manifests).
 const STATE_DIR: &str = "/var/lib/anvil";
@@ -88,8 +91,8 @@ pub const STOCK_ALLOWLIST: &[&str] = &[
 
 /// Directories the scan never descends into: pseudo-filesystems whose entries
 /// are not real files, plus snap/container image storage where a `chmod` would
-/// corrupt images rather than harden the host. Scanning `/` (the default) is
-/// only safe with these pruned.
+/// corrupt images rather than harden the host. Scanning `/var` (a default
+/// start point) or `/` is only safe with these pruned.
 pub const SCAN_PRUNE: &[&str] = &[
     "/proc",
     "/sys",
@@ -123,8 +126,11 @@ impl SuidModule {
         // depends on state converge doesn't produce. The `{ … }` group is
         // purely read-only, so it is safe to reuse verbatim inside the probe's
         // `if` test.
+        // The note on start points left out comes first: it is also due on
+        // a host that has no state file yet.
         format!(
-            "[ -f {state} ] && {{\n{block}[ -z \"$__unexpected\" ]\n}}",
+            "{{\n{note}\n[ -f {state} ] && {{\n{block}[ -z \"$__unexpected\" ]\n}}\n}}",
+            note = scan_note("suid", &self.cfg.scan_paths),
             state = shell_escape(STATE_FILE),
             block = compute_block(&self.cfg),
         )
@@ -142,7 +148,9 @@ impl SuidModule {
              if [ -n \"$__unexpected\" ]; then\n\
              \x20 printf '%s\\n' \"$__unexpected\" | while IFS= read -r __b; do\n\
              \x20\x20 [ -n \"$__b\" ] || continue\n\
-             \x20\x20 stat -c '%a %n' -- \"$__b\" >> {state} 2>/dev/null || true\n\
+             \x20\x20 __r=\"$(stat -c '%a %n' -- \"$__b\" 2>/dev/null || true)\"\n\
+             \x20\x20 __l=\"$(__p=\"$__b\" awk '{{ i = index($0, \" \"); if (substr($0, i + 1) == ENVIRON[\"__p\"]) l = $0 }} END {{ print l }}' {state})\"\n\
+             \x20\x20 if [ -n \"$__r\" ] && [ \"$__r\" != \"$__l\" ]; then printf '%s\\n' \"$__r\" >> {state}; fi\n\
              \x20\x20 chmod u-s,g-s -- \"$__b\" 2>/dev/null || true\n\
              \x20 done\n\
              fi\n\
@@ -229,16 +237,17 @@ fn compute_block(cfg: &SuidSection) -> String {
         "__white=\"$(for __w in {whitelist}; do printf '%s\\n' \"$__w\"; readlink -f -- \"$__w\" 2>/dev/null || true; done | LC_ALL=C sort -u)\"\n"
     ));
 
-    // Set-id binaries actually present under the scan roots. One `find` per
-    // root so `-xdev` confines each traversal to that root's own filesystem;
-    // pseudo-filesystems and container/snap image storage are pruned.
+    // Set-id binaries actually present under the scan roots. One `find` for
+    // all roots `scan_starts` lets through; `-xdev` confines the walk from
+    // each root to that root's own filesystem. Pseudo-filesystems and
+    // container/snap image storage are pruned.
     if cfg.scan_paths.is_empty() {
         b.push_str("__found=\"\"\n");
     } else {
-        let scan = shell_escape_join(&cfg.scan_paths);
+        let starts = scan_starts(&cfg.scan_paths);
         let prune = prune_expr();
         b.push_str(&format!(
-            "__found=\"$( {{ for __root in {scan}; do find \"$__root\" -xdev {prune} -type f \\( -perm -4000 -o -perm -2000 \\) -print 2>/dev/null || true; done; }} | LC_ALL=C sort -u )\"\n"
+            "__found=\"$( ( {starts}find \"$@\" -xdev {prune} -type f \\( -perm -4000 -o -perm -2000 \\) -print 2>/dev/null || true ) | LC_ALL=C sort -u )\"\n"
         ));
     }
 
@@ -261,7 +270,7 @@ fn compute_block(cfg: &SuidSection) -> String {
              \x20 [ -n \"$__l\" ] || continue\n\
              \x20 __skip=\n\
              \x20 for __e in {exclude}; do\n\
-             \x20\x20 case \"$__l\" in \"$__e\"|\"$__e\"/*) __skip=1; break;; esac\n\
+             \x20\x20 case \"$__l\" in (\"$__e\"|\"$__e\"/*) __skip=1; break;; esac\n\
              \x20 done\n\
              \x20 [ -n \"$__skip\" ] || printf '%s\\n' \"$__l\"\n\
              done)\"\n"
@@ -303,13 +312,55 @@ mod tests {
         assert!(apply.contains(STATE_FILE));
     }
 
+    /// Where the tests build their trees: no symlink in the path, since a
+    /// start point behind one is left out (/tmp is a symlink on macOS).
+    fn scratch_base() -> String {
+        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        std::fs::canonicalize(base)
+            .expect("canonical scratch base")
+            .display()
+            .to_string()
+    }
+
+    /// A test that cannot set set-id bits returns early. Where `CI` is set
+    /// that would be a pass without a check, so there it fails instead.
+    fn skip_without_set_id(why: &str) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{why}: the CI must not pass this test by skipping it"
+        );
+        eprintln!("skipping: {why}");
+    }
+
+    /// `script` reading a mount table in `dir` that calls `/` a local
+    /// read-write filesystem, then `more` lines: no test reads the real one.
+    fn mounts(script: &str, dir: &str, more: &str) -> String {
+        let table = format!("{dir}/mounts");
+        std::fs::write(&table, format!("/dev/root / ext4 rw,relatime 0 0\n{more}"))
+            .expect("write mount table");
+        script.replace(&shell_escape(crate::modules::MOUNTS), &shell_escape(&table))
+    }
+
     #[test]
     fn default_scan_paths_and_stock_allowlist_are_escaped() {
         let apply = module(|_| {}).declaration().render_apply();
-        // Default scan root: the whole filesystem, one find per root, each
-        // confined to its own device.
-        assert!(apply.contains("for __root in '/'"));
-        assert!(apply.contains("find \"$__root\" -xdev"));
+        // Default scan roots (#110): the system directories, in one find
+        // that walks each root on its own device.
+        assert!(apply.contains(
+            "for __p in '/etc' '/usr' '/opt' '/var' '/srv' '/root' '/boot' '/bin' '/sbin' '/lib' '/lib64';"
+        ));
+        assert!(apply.contains("find \"$@\" -xdev"));
+        assert_eq!(
+            compute_block(&module(|_| {}).cfg).matches("find ").count(),
+            1
+        );
+        // The whole root filesystem is the opt-in.
+        let whole = module(|c| c.scan_paths = vec!["/".into()]);
+        assert!(whole
+            .declaration()
+            .render_apply()
+            .contains("for __p in '/';"));
+        assert!(!apply.contains("for __p in '/';"));
         // A representative stock allowlist entry, single-quoted.
         assert!(apply.contains("'/usr/bin/sudo'"));
     }
@@ -382,7 +433,7 @@ mod tests {
         // layer's setuid sudo is skipped, a stray host setuid file is not.
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let root = format!("{base}/anvil-suid-ctrd-{}", std::process::id());
         let layer = format!(
             "{root}/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1/fs/usr/bin"
@@ -398,6 +449,7 @@ mod tests {
             shell_escape(&format!("{root}/var/lib/containerd"))
         );
         let block = compute_block(&module(|c| c.scan_paths = vec![root.clone()]).cfg);
+        let block = mounts(&block, &root, "");
         assert!(block.contains(&real), "containerd pruned:\n{block}");
         let out = Command::new("bash")
             .arg("-c")
@@ -519,7 +571,7 @@ mod tests {
             return;
         }
 
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let dir = format!("{base}/anvil-suid-rb-{n}");
         fs::create_dir_all(&dir).expect("mkdir scratch");
@@ -612,7 +664,7 @@ mod tests {
             return;
         }
 
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let dir = format!("{base}/anvil-suid-2sweep-{}", std::process::id());
         let _ = fs::remove_dir_all(&dir);
         let root = format!("{dir}/root");
@@ -656,7 +708,7 @@ mod tests {
             )
             .replace(&shell_escape(STATE_DIR), &shell_escape(&state_dir))
         };
-        let converge = redirect(m.converge());
+        let converge = mounts(&redirect(m.converge()), &dir, "");
         let rollback = redirect(m.rollback());
         let run = |script: &str| {
             let mut child = Command::new("bash")
@@ -691,7 +743,7 @@ mod tests {
             .map(|m| m.permissions().mode() & 0o4000 != 0)
             .unwrap_or(true);
         if !sudo_ok || mode_of(&abc[0]) & 0o4000 == 0 {
-            eprintln!("skipping: filesystem does not keep the setuid bit");
+            skip_without_set_id("filesystem does not keep the setuid bit");
             return;
         }
         run(&converge);
@@ -706,6 +758,46 @@ mod tests {
         for p in abc.iter().chain(std::iter::once(&d)) {
             assert_eq!(mode_of(p), 0o4755, "rollback restored {p}");
         }
+
+        // A strip that fails (a file that cannot take the chmod) is recorded
+        // once, however often apply runs: the state file does not grow, and
+        // rollback counts each file once.
+        let state_file = format!("{state_dir}/suid.state");
+        let shim = format!("{bin}/chmod");
+        fs::write(
+            &shim,
+            "#!/bin/sh\ncase \"$1\" in u-s,g-s) exit 1 ;; esac\nexec /bin/chmod \"$@\"\n",
+        )
+        .expect("write chmod shim");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
+        for _ in 0..3 {
+            run(&converge);
+        }
+        let once = |state: &str| {
+            for p in abc.iter().chain(std::iter::once(&d)) {
+                assert_eq!(state.matches(&format!("4755 {p}\n")).count(), 1, "{state}");
+            }
+        };
+        once(&fs::read_to_string(&state_file).expect("state"));
+        assert_eq!(mode_of(&d), 0o4755, "the strip failed");
+        // The record still comes before a strip that works.
+        fs::remove_file(&shim).expect("drop chmod shim");
+        run(&converge);
+        assert_eq!(mode_of(&d), 0o755);
+        once(&fs::read_to_string(&state_file).expect("state"));
+        run(&rollback);
+        assert_eq!(mode_of(&d), 0o4755, "rollback restored d");
+
+        // Rollback replays the lines in order, so the last line of a file
+        // must be its mode before the last strip: a mode that comes back
+        // after another one is recorded again.
+        for mode in [0o4711, 0o4755, 0o4711] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(mode)).expect("chmod d");
+            run(&converge);
+            assert_eq!(mode_of(&d) & 0o7000, 0, "stripped from {mode:o}");
+        }
+        run(&rollback);
+        assert_eq!(mode_of(&d), 0o4711, "the mode before the last strip");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -717,7 +809,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let dir = format!("{base}/anvil-suid-link-{}", std::process::id());
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir scratch");
@@ -726,7 +818,7 @@ mod tests {
         let link = dir.join("link");
         fs::write(&real, "").expect("write target");
         if fs::set_permissions(&real, fs::Permissions::from_mode(0o4755)).is_err() {
-            eprintln!("skipping: setuid bits are refused here (RestrictSUIDSGID)");
+            skip_without_set_id("setuid bits are refused here (RestrictSUIDSGID)");
             return;
         }
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
@@ -737,7 +829,10 @@ mod tests {
                 c.scan_paths = vec![root.clone()];
                 c.extra_whitelist = white;
             });
-            let script = format!("{}printf '%s' \"$__unexpected\"", compute_block(&m.cfg));
+            let script = format!(
+                "{}printf '%s' \"$__unexpected\"",
+                mounts(&compute_block(&m.cfg), &root, "")
+            );
             let out = Command::new("bash")
                 .arg("-c")
                 .arg(&script)
@@ -752,6 +847,255 @@ mod tests {
             "",
             "link allows target"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_and_symlinked_start_points_are_skipped_by_the_one_find() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let base = scratch_base();
+        let root = format!("{base}/anvil-suid-starts-{}", std::process::id());
+        let _ = fs::remove_dir_all(&root);
+        // Hostile names: each start point is one word for the shell.
+        let (a, b) = ("a b'$(touch pwned)", "-b*");
+        for d in [a, b, "other", "cwd"] {
+            fs::create_dir_all(format!("{root}/{d}/sub")).expect("mkdir");
+            let f = format!("{root}/{d}/sub/evil");
+            fs::write(&f, b"x").expect("write fixture");
+            if fs::set_permissions(&f, fs::Permissions::from_mode(0o4755)).is_err() {
+                skip_without_set_id("setuid bits are refused here (RestrictSUIDSGID)");
+                return;
+            }
+        }
+        std::os::unix::fs::symlink(format!("{root}/other"), format!("{root}/link"))
+            .expect("symlink");
+        let found = |scan: &[&str], exclude: &[&str]| {
+            let abs = |l: &[&str]| l.iter().map(|p| format!("{root}/{p}")).collect::<Vec<_>>();
+            let m = module(|c| {
+                c.scan_paths = abs(scan);
+                c.exclude_paths = abs(exclude);
+            });
+            let block = mounts(&compute_block(&m.cfg), &root, "");
+            assert_eq!(block.matches("find ").count(), 1, "one find for all roots");
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\n{block}printf '%s' \"$__unexpected\""
+                ))
+                .current_dir(format!("{root}/cwd"))
+                .output()
+                .expect("run bash");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let evil = |d: &str| format!("{root}/{d}/sub/evil");
+        // Several roots in one find; the missing one and the symlink are
+        // skipped without an error, and the link is not followed.
+        assert_eq!(
+            found(&[a, "missing", "link", "link/sub", b], &[]),
+            format!("{}\n{}", evil(b), evil(a))
+        );
+        // exclude_paths still filters by prefix.
+        assert_eq!(found(&[a, b], &[&format!("{b}/sub")]), evil(a));
+        // No root left: no find, so nothing of the current directory.
+        assert_eq!(found(&["missing", "link"], &[]), "");
+        assert!(!std::path::Path::new(&format!("{root}/cwd/pwned")).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_start_point_off_a_local_filesystem_or_behind_a_symlink_is_left_out_and_counted() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let root = format!("{}/anvil-suid-local-{}", scratch_base(), std::process::id());
+        let _ = fs::remove_dir_all(&root);
+        for d in ["ok", "nfs", "ro", "real/sub"] {
+            fs::create_dir_all(format!("{root}/{d}")).expect("mkdir");
+            let f = format!("{root}/{d}/evil");
+            fs::write(&f, b"x").expect("write fixture");
+            if fs::set_permissions(&f, fs::Permissions::from_mode(0o4755)).is_err() {
+                skip_without_set_id("setuid bits are refused here (RestrictSUIDSGID)");
+                return;
+            }
+        }
+        std::os::unix::fs::symlink(format!("{root}/real"), format!("{root}/link"))
+            .expect("symlink");
+        let table = format!(
+            "srv:/x {root}/nfs nfs4 rw,relatime 0 0\n/dev/b {root}/ro xfs ro,noatime 0 0\n"
+        );
+        let run = |script: String| {
+            let out = Command::new("bash")
+                .args([
+                    "-c",
+                    &format!("set -euo pipefail\n{}", mounts(&script, &root, &table)),
+                ])
+                .output()
+                .expect("run bash");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let m = module(|c| {
+            c.scan_paths = ["ok", "nfs", "ro", "link/sub", "opne"]
+                .iter()
+                .map(|p| format!("{root}/{p}"))
+                .collect();
+        });
+        // Detect and converge share this list: nothing off a local
+        // read-write filesystem or behind a symlink is found, so none of it
+        // is stripped or recorded.
+        assert_eq!(
+            run(format!(
+                "{}printf '%s' \"$__unexpected\"",
+                compute_block(&m.cfg)
+            )),
+            format!("{root}/ok/evil")
+        );
+        // The count comes before the state file is asked for: a host that
+        // was never swept gets it too.
+        let detect = m.detect().replace(
+            &shell_escape(STATE_FILE),
+            &shell_escape(&format!("{root}/no-state")),
+        );
+        assert_eq!(
+            run(format!("if {detect}; then echo ALIGNED; else echo DRIFT; fi")),
+            "NOTE: suid: 2 start point(s) of scan_paths not on a local read-write filesystem; not scanned\n\
+             NOTE: suid: 2 start point(s) of scan_paths missing, not a directory or behind a symlink; not scanned\n\
+             DRIFT\n"
+        );
+        // Built-in default entries (/bin is a symlink on merged-/usr) are
+        // not counted as missing; no start point, no count at all.
+        let default = module(|_| {}).detect();
+        assert!(default.contains("not on a local read-write filesystem"));
+        assert!(!default.contains("missing, not a directory"), "{default}");
+        assert!(!module(|c| c.scan_paths = Vec::new())
+            .detect()
+            .contains("NOTE:"));
+        assert!(!m.converge().contains("NOTE:"), "the probe says it once");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn narrowing_the_scope_keeps_the_record_and_the_rollback_of_an_earlier_sweep() {
+        // A host swept with scan_paths = ["/"] and then run with the system
+        // default (#110): a set-id file outside the new scope that a package
+        // set again is no longer drift and is not stripped again, the mode
+        // recorded for it stays, and rollback restores every recorded file.
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let base = scratch_base();
+        let dir = format!("{base}/anvil-suid-narrow-{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        let (root, state_dir, bin) = (
+            format!("{dir}/root"),
+            format!("{dir}/state"),
+            format!("{dir}/bin"),
+        );
+        for d in [format!("{root}/usr"), format!("{root}/home"), bin.clone()] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        // GNU `stat -c '%a %n'` for a BSD userland, as in the two-sweeps test.
+        let gnu_stat = Command::new("stat")
+            .args(["-c", "%a", "/"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !gnu_stat {
+            let shim = format!("{bin}/stat");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nshift 2; [ \"$1\" = -- ] && shift\nexec /usr/bin/stat -f '%Mp%Lp %N' \"$@\"\n",
+            )
+            .expect("write stat shim");
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
+        }
+        let mode_of = |p: &str| fs::metadata(p).expect("stat").permissions().mode() & 0o7777;
+        let set_id = |p: &str| {
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o4755));
+        };
+        let (inside, outside) = (format!("{root}/usr/tool"), format!("{root}/home/tool"));
+        for p in [&inside, &outside] {
+            fs::write(p, b"x").expect("write victim");
+            set_id(p);
+        }
+        let sudo_ok = fs::metadata("/usr/bin/sudo")
+            .map(|m| m.permissions().mode() & 0o4000 != 0)
+            .unwrap_or(true);
+        if !sudo_ok || mode_of(&inside) & 0o4000 == 0 {
+            skip_without_set_id("filesystem does not keep the setuid bit");
+            return;
+        }
+        let redirect = |s: String| {
+            s.replace(
+                &shell_escape(STATE_FILE),
+                &shell_escape(&format!("{state_dir}/suid.state")),
+            )
+            .replace(&shell_escape(STATE_DIR), &shell_escape(&state_dir))
+        };
+        let run = |script: String| {
+            let out = Command::new("bash")
+                .args([
+                    "-c",
+                    &format!("set -euo pipefail\n{}", mounts(&redirect(script), &dir, "")),
+                ])
+                .env(
+                    "PATH",
+                    format!("{bin}:{}", std::env::var("PATH").unwrap_or_default()),
+                )
+                .output()
+                .expect("run bash");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success(),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text
+        };
+        let aligned = |m: &SuidModule| {
+            run(format!(
+                "if {}; then echo ALIGNED; else echo DRIFT; fi",
+                m.detect()
+            ))
+            .trim()
+                == "ALIGNED"
+        };
+        let wide = module(|c| c.scan_paths = vec![root.clone()]);
+        let narrow = module(|c| c.scan_paths = vec![format!("{root}/usr")]);
+
+        run(wide.converge());
+        assert_eq!((mode_of(&inside), mode_of(&outside)), (0o755, 0o755));
+        assert!(aligned(&wide) && aligned(&narrow));
+        // A package sets the bit again on both.
+        set_id(&inside);
+        set_id(&outside);
+        assert!(!aligned(&wide) && !aligned(&narrow));
+        run(narrow.converge());
+        assert_eq!(mode_of(&inside), 0o755, "in scope: stripped again");
+        assert_eq!(mode_of(&outside), 0o4755, "out of scope: left alone");
+        assert!(aligned(&narrow), "the file outside is not drift any more");
+        assert!(!aligned(&wide), "scan_paths that names it still sees it");
+        // The record of the first sweep is still there, and replayed.
+        let state = fs::read_to_string(format!("{state_dir}/suid.state")).expect("state");
+        assert!(state.contains(&format!("4755 {outside}\n")), "{state}");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).expect("chmod");
+        run(narrow.rollback());
+        assert_eq!((mode_of(&inside), mode_of(&outside)), (0o4755, 0o4755));
+        assert!(!std::path::Path::new(&format!("{state_dir}/suid.state")).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

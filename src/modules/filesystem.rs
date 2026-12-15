@@ -1,5 +1,5 @@
-//! The `filesystem` module (R39, R79): harden `/tmp` and scan the root
-//! filesystem for risky permissions.
+//! The `filesystem` module (R39, R79): harden `/tmp` and scan the system
+//! directories (`scan_paths`, #110) for risky permissions.
 //!
 //! **Fixed Contract:** `/tmp` is mounted `nodev,nosuid,noexec` **without ever
 //! changing its backing store** — a disk-backed `/tmp` stays on disk (bind
@@ -8,15 +8,17 @@
 //! it. World-writable directories gain the sticky bit; the world-writable bit
 //! is cleared from regular files (both scans skip and count what lies below
 //! a directory only its owner can enter, unless `scan_closed_dirs`); homes of
-//! local users are closed to group-write and "other" (`check_home_dirs`);
+//! local users are closed to group-write and "other" (`check_home_dirs`;
+//! without it the open ones are only counted on a `NOTE:` line);
 //! and (optionally) AIDE is installed and its baseline database initialized.
-//! No config-derived values reach remote bash; the one embedded literal (the drop-in content) is shell-escaped anyway.
+//! The config-derived values that reach remote bash are `scan_paths` and
+//! `exclude_paths`, both through `shell_escape`.
 
 use crate::config::schema::FilesystemSection;
 use crate::engine::{Declaration, ManagedCommand, MARK_CHANGED, MARK_FAILED, MARK_NOTE, MARK_OK};
 use crate::escape::shell_escape;
 
-use super::{apt_install, Module};
+use super::{apt_install, fs_local_fn, scan_note, scan_starts, Module};
 
 /// systemd drop-in that pins the hardened `/tmp` mount options (Fixed Contract
 /// path). A drop-in `Options=` replaces the base unit's options wholesale.
@@ -166,12 +168,74 @@ const WW_BELOW_DETECT: &str =
 const WW_BELOW_CONVERGE: &str = r#"-links +1 -exec chmod o-w "$__b" +"#;
 const STICKY_BELOW_DETECT: &str = r#"-exec printf 'S%.0s' "$__b" +"#;
 
+/// Where a scan walks: `starts` is [`scan_starts`] for `scan_paths`,
+/// `exclude` the prune for `exclude_paths` ("" when there is none).
+struct Scope {
+    starts: String,
+    exclude: String,
+}
+
+impl Scope {
+    fn of(cfg: &FilesystemSection) -> Self {
+        Self {
+            starts: scan_starts(&cfg.scan_paths),
+            exclude: exclude_prune(&cfg.exclude_paths),
+        }
+    }
+
+    /// One `find` over every start point [`scan_starts`] lets through, each
+    /// walked on its own filesystem (`-xdev`). For the nested find of
+    /// [`scan_inner`] it exports the devices of those start points and the
+    /// exclude prune: that word must hold no configured path (a `{}` in one
+    /// would stop GNU find).
+    fn walk(&self, rest: &str) -> String {
+        format!(
+            "( {starts}__anvil_x={x}; __anvil_d=$(stat -c %d -- \"$@\" 2>/dev/null) || true; export __anvil_d __anvil_x; find \"$@\" -xdev {exclude}{rest} )",
+            starts = self.starts,
+            x = shell_escape(&self.exclude),
+            exclude = self.exclude,
+        )
+    }
+}
+
+/// `exclude_paths` as a prune: each path and what lies below it is left out,
+/// which is what `[suid]` does with its list of names. `-path` takes a
+/// pattern, so the pattern characters of a path are made literal. The second
+/// pattern (`<path>/*`) covers a start point that lies below the path: find
+/// never visits the path itself then.
+fn exclude_prune(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let alts = paths
+        .iter()
+        .map(|p| {
+            let mut literal = String::with_capacity(p.len());
+            for c in p.chars() {
+                if matches!(c, '*' | '?' | '[' | '\\') {
+                    literal.push('\\');
+                }
+                literal.push(c);
+            }
+            let below = format!("{}/*", literal.trim_end_matches('/'));
+            format!(
+                "-path {} -o -path {}",
+                shell_escape(&literal),
+                shell_escape(&below)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" -o ");
+    format!("\\( {alts} \\) -prune -o ")
+}
+
 /// The `sh -c` word the outer find hands a batch of closed directories to:
-/// one nested find for the batch, only below them, with the same prune and
-/// test. A closed mount point of another filesystem (`-xdev` still visits
-/// it) is left out by its device number. GNU find allows one `{}` in all
-/// arguments of an `-exec … {} +`, so this word builds its own braces in
-/// `$__b`.
+/// one nested find for the batch, only below them, with the same prunes and
+/// test. A closed mount point of a filesystem that no start point lies on
+/// (`-xdev` still visits it) is left out by its device number;
+/// `$__anvil_d` and `$__anvil_x` come from [`Scope::walk`]. GNU find allows
+/// one `{}` in all arguments of an `-exec … {} +`, so this word builds its
+/// own braces in `$__b`.
 ///
 /// One `stat` answers for the whole batch, one line per directory (#110: a
 /// `stat` and a `find` per directory cost 7 ms each). A directory that
@@ -180,28 +244,30 @@ const STICKY_BELOW_DETECT: &str = r#"-exec printf 'S%.0s' "$__b" +"#;
 /// position (`"${3}"`), never by text, so `eval` sees no file name.
 fn scan_inner(test: &str, below: &str) -> String {
     format!(
-        "__b='{{''}}'; __r=$(stat -c %d /); __s=$(stat -c %d -- \"$@\"); \
+        "__b='{{''}}'; __s=$(stat -c %d -- \"$@\"); \
          __n=0; for __v in $__s; do __n=$((__n+1)); done; \
          [ \"$__n\" -eq $# ] || {{ __s=; for __d; do __v=$(stat -c %d -- \"$__d\"); __s=\"$__s ${{__v:--}}\"; done; }}; \
-         __a=$(__n=0; for __v in $__s; do __n=$((__n+1)); [ \"$__v\" != \"$__r\" ] || printf ' \"${{%d}}\"' \"$__n\"; done); \
-         [ -n \"$__a\" ] || exit 0; eval \"set -- $__a\"; find \"$@\" -xdev {PRUNE} {test} {below}"
+         __a=$(__n=0; for __v in $__s; do __n=$((__n+1)); for __r in $__anvil_d; do [ \"$__v\" != \"$__r\" ] || {{ printf ' \"${{%d}}\"' \"$__n\"; break; }}; done; done); \
+         [ -n \"$__a\" ] || exit 0; eval \"set -- $__a -xdev $__anvil_x\"; find \"$@\" {PRUNE} {test} {below}"
     )
 }
 
 /// The one walk of a scan: `outer` acts on a reachable match, `below` on a
 /// match under a closed directory (`None`: such a directory is only pruned).
 /// Detect and converge differ in these two actions and nothing else.
-fn scan_find(test: &str, outer: &str, below: Option<&str>) -> String {
+fn scan_find(scope: &Scope, test: &str, outer: &str, below: Option<&str>) -> String {
     let nested = below.map_or(String::new(), |b| {
         format!(
             " -exec sh -c {} sh {{}} +",
             shell_escape(&scan_inner(test, b))
         )
     });
-    format!("find / -xdev {PRUNE} \\( {CLOSED}{nested} \\) -o {test} {outer}")
+    scope.walk(&format!(
+        "{PRUNE} \\( {CLOSED}{nested} \\) -o {test} {outer}"
+    ))
 }
 
-/// A permission scan of the root filesystem. With `full`
+/// A permission scan of `scan_paths`. With `full`
 /// (`scan_closed_dirs = true`) it is the plain walk: every match is drift.
 /// Otherwise detect prints one byte per match, `D` for drift and `S` for a
 /// match skipped below a closed directory; any `D` is drift, and the number
@@ -212,49 +278,69 @@ fn scan_command(
     fix: &str,
     what: &str,
     below: (&str, Option<&str>),
-    full: bool,
+    cfg: &FilesystemSection,
 ) -> ManagedCommand {
+    let scope = Scope::of(cfg);
     let fix = format!("-exec {fix} {{}} +");
-    if full {
+    if cfg.scan_closed_dirs {
         return ManagedCommand::new(
             describe,
-            format!("[ -z \"$(find / -xdev {PRUNE} {test} -print 2>/dev/null)\" ]"),
-            format!("find / -xdev {PRUNE} {test} {fix} 2>/dev/null || true"),
+            format!(
+                "[ -z \"$( {} 2>/dev/null)\" ]",
+                scope.walk(&format!("{PRUNE} {test} -print"))
+            ),
+            format!(
+                "{} 2>/dev/null || true",
+                scope.walk(&format!("{PRUNE} {test} {fix}"))
+            ),
         );
     }
-    let detect = scan_find(test, "-exec printf 'D%.0s' {} +", Some(below.0));
+    let detect = scan_find(&scope, test, "-exec printf 'D%.0s' {} +", Some(below.0));
     ManagedCommand::new(
         describe,
         format!(
-            "{{ __o=$({detect} 2>/dev/null) || true; __s=${{__o//D/}}; [ -z \"$__s\" ] || printf '{MARK_NOTE} filesystem: %d {what} below closed directories; not checked\\n' \"${{#__s}}\"; [ \"$__o\" = \"$__s\" ]; }}"
+            "{{ __o=$( {detect} 2>/dev/null) || true; __s=${{__o//D/}}; [ -z \"$__s\" ] || printf '{MARK_NOTE} filesystem: %d {what} below closed directories; not checked\\n' \"${{#__s}}\"; [ \"$__o\" = \"$__s\" ]; }}"
         ),
-        format!("{} 2>/dev/null || true", scan_find(test, &fix, below.1)),
+        format!(
+            "{} 2>/dev/null || true",
+            scan_find(&scope, test, &fix, below.1)
+        ),
+    )
+}
+
+/// The start points the scans leave out (#110), counted on `NOTE:` lines
+/// once for both scans. Never drift: always converged, nothing is changed.
+fn scan_report_command(cfg: &FilesystemSection) -> ManagedCommand {
+    ManagedCommand::new(
+        "count the start points of scan_paths left out",
+        scan_note("filesystem", &cfg.scan_paths),
+        ":",
     )
 }
 
 /// World-writable directories without the sticky bit are a hijack risk; add the
-/// sticky bit to any we find on the root filesystem.
-fn sticky_command(full: bool) -> ManagedCommand {
+/// sticky bit to any we find in the scanned paths.
+fn sticky_command(cfg: &FilesystemSection) -> ManagedCommand {
     scan_command(
         "add sticky bit to world-writable directories",
         STICKY_TEST,
         "chmod a+t",
         "world-writable directory(ies) without the sticky bit",
         (STICKY_BELOW_DETECT, None),
-        full,
+        cfg,
     )
 }
 
 /// World-writable regular files should not be writable by everyone; clear the
 /// other-write bit (CIS remediation).
-fn world_writable_command(full: bool) -> ManagedCommand {
+fn world_writable_command(cfg: &FilesystemSection) -> ManagedCommand {
     scan_command(
         "clear the world-writable bit on files",
         WW_TEST,
         "chmod o-w",
         "world-writable file(s)",
         (WW_BELOW_DETECT, Some(WW_BELOW_CONVERGE)),
-        full,
+        cfg,
     )
 }
 
@@ -291,7 +377,6 @@ pub const HOMES_STATE_FILE: &str = "/var/lib/anvil/filesystem-homes.state";
 const HOMES_STATE_DIR: &str = "/var/lib/anvil";
 const PASSWD: &str = "/etc/passwd";
 const LOGIN_DEFS: &str = "/etc/login.defs";
-const MOUNTS: &str = "/proc/self/mounts";
 
 /// The one selection of homes, shared by detect, converge and rollback so they
 /// cannot cover different homes. `__anvil_fs_homes` prints, per home of a local
@@ -300,10 +385,7 @@ const MOUNTS: &str = "/proc/self/mounts";
 /// run in order and a skipped home is not touched by a later one; rule 3
 /// (not on a local read-write filesystem) reads the mount table as text only,
 /// so an autofs or NFS home is never looked up.
-const HOME_FNS: &str = r#"__anvil_fs_local() {
-  __h="$1" awk 'function dec(s,  o, i) { o = ""; while ((i = match(s, /\\[0-7][0-7][0-7]/)) > 0) { o = o substr(s, 1, i - 1) sprintf("%c", substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)); s = substr(s, i + 4) } return o s } { m = dec($2); t[m] = $3; o[m] = "," $4 "," } END { n = split(ENVIRON["__h"], c, "/"); p = ""; f = 0; for (i = 1; i <= n; i++) { if (i > 1) p = p "/" c[i]; m = (i == 1) ? "/" : p; if (m in t) { f = 1; if (t[m] !~ /^(ext2|ext3|ext4|xfs|btrfs|zfs|f2fs)$/ || o[m] ~ /,ro,/) exit 1 } } exit !f }' @mounts@ 2>/dev/null
-}
-__anvil_fs_parents() {
+const HOME_FNS: &str = r#"__anvil_fs_parents() {
   local d=/ rest=${1#/} s
   while :; do
     [ ! -L "$d" ] || return 1
@@ -343,11 +425,11 @@ __anvil_fs_home_note() {
 "#;
 
 fn home_fns() -> String {
-    HOME_FNS
-        .replace("@mounts@", &shell_escape(MOUNTS))
-        .replace("@login_defs@", &shell_escape(LOGIN_DEFS))
-        .replace("@passwd@", &shell_escape(PASSWD))
-        .replace("@note@", MARK_NOTE)
+    fs_local_fn()
+        + &HOME_FNS
+            .replace("@login_defs@", &shell_escape(LOGIN_DEFS))
+            .replace("@passwd@", &shell_escape(PASSWD))
+            .replace("@note@", MARK_NOTE)
 }
 
 /// Homes of local accounts carry no group-write bit and no bit for "other"
@@ -355,15 +437,7 @@ fn home_fns() -> String {
 /// changes immediately before the `chmod`, replacing an earlier line for the
 /// same home; a converged home is never recorded.
 fn home_command() -> ManagedCommand {
-    let detect = r#"{
-@fns@__bad=0; __skip=
-while IFS=' ' read -r __u __m __i __h; do
-  if [ "$__u" = S ]; then __skip="$__skip$__m"; continue; fi
-  [ $(( 0$__m & 027 )) -eq 0 ] || __bad=1
-done < <(__anvil_fs_homes)
-__anvil_fs_home_note "$__skip"
-[ "$__bad" = 0 ]
-}"#;
+    let detect = home_detect(r#"[ "$__bad" = 0 ]"#);
     let converge = r#"@fns@mkdir -p @state_dir@
 while IFS=' ' read -r __u __m __i __h; do
   [ "$__u" != S ] || continue
@@ -387,8 +461,39 @@ done < <(__anvil_fs_homes)"#;
     };
     ManagedCommand::new(
         "no group-write or other access to home directories",
-        fill(detect),
+        detect,
         fill(converge),
+    )
+}
+
+/// The read-only half of the home check: count the covered homes that are
+/// open (`$__bad`), print the note for the skipped ones, then `verdict`.
+/// The one snippet behind [`home_command`] and [`home_report_command`].
+fn home_detect(verdict: &str) -> String {
+    r#"{
+@fns@__bad=0; __skip=
+while IFS=' ' read -r __u __m __i __h; do
+  if [ "$__u" = S ]; then __skip="$__skip$__m"; continue; fi
+  [ $(( 0$__m & 027 )) -eq 0 ] || __bad=$((__bad + 1))
+done < <(__anvil_fs_homes)
+__anvil_fs_home_note "$__skip"
+@verdict@
+}"#
+    .replace("@fns@", &home_fns())
+    .replace("@verdict@", verdict)
+}
+
+/// `check_home_dirs = false` (#110): homes lie outside the scans, so the
+/// open ones are counted on a `NOTE:` line. Never drift: the detect is
+/// always converged and nothing is changed or recorded.
+fn home_report_command() -> ManagedCommand {
+    ManagedCommand::new(
+        "count home directories open to group-write or other users",
+        home_detect(&format!(
+            r#"[ "$__bad" = 0 ] || printf '{MARK_NOTE} filesystem: %d home(s) open to group-write or to other users; check_home_dirs = true closes them
+' "$__bad""#
+        )),
+        ":",
     )
 }
 
@@ -468,14 +573,20 @@ impl Module for FilesystemModule {
             decl = decl.command_file("/etc/fstab");
             decl = decl.rollback_script(tmp_rollback());
         }
-        if self.cfg.check_home_dirs {
-            decl = decl.command(home_command());
+        decl = decl.command(if self.cfg.check_home_dirs {
+            home_command()
+        } else {
+            home_report_command()
+        });
+        let scans = self.cfg.check_sticky_bits || self.cfg.check_world_writable;
+        if scans && !self.cfg.scan_paths.is_empty() {
+            decl = decl.command(scan_report_command(&self.cfg));
         }
         if self.cfg.check_sticky_bits {
-            decl = decl.command(sticky_command(self.cfg.scan_closed_dirs));
+            decl = decl.command(sticky_command(&self.cfg));
         }
         if self.cfg.check_world_writable {
-            decl = decl.command(world_writable_command(self.cfg.scan_closed_dirs));
+            decl = decl.command(world_writable_command(&self.cfg));
         }
         if self.cfg.aide_baseline {
             decl = decl.command(aide_command());
@@ -489,6 +600,7 @@ impl Module for FilesystemModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::MOUNTS;
 
     fn module(mutate: impl FnOnce(&mut FilesystemSection)) -> FilesystemModule {
         let mut cfg: FilesystemSection = toml::from_str("").expect("default filesystem section");
@@ -690,6 +802,26 @@ mod tests {
             "/home/*/.local/share/containers",
         ] {
             assert!(PRUNE.contains(&format!("-path '{dir}' ")), "{dir}");
+        }
+        // Validation refuses a start point inside a tree of suid's list
+        // (config/mod.rs): every tree pruned here but /tmp and /var/tmp
+        // must be on it.
+        let pruned: Vec<String> = PRUNE
+            .split(" -o ")
+            .filter_map(|w| w.split("-path ").nth(1))
+            .map(|p| {
+                p.trim_end_matches(" \\) -prune -o")
+                    .trim_matches('\'')
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(pruned.len(), 14, "{pruned:?}");
+        for p in &pruned {
+            assert!(
+                crate::modules::suid::SCAN_PRUNE.contains(&p.as_str())
+                    || ["/tmp", "/var/tmp"].contains(&p.as_str()),
+                "{p}"
+            );
         }
         // Both scans carry the prune.
         let apply = module(|_| {}).declaration().render_apply();
@@ -1414,7 +1546,7 @@ mod tests {
         assert!(!has(&module(|_| {})));
         let on = module(|c| c.check_home_dirs = true);
         assert!(has(&on));
-        // /tmp, homes, sticky, world-writable.
+        // /tmp, homes, start points left out, sticky, world-writable.
         let order: Vec<String> = on
             .declaration()
             .commands
@@ -1422,7 +1554,7 @@ mod tests {
             .map(|c| c.describe.clone())
             .collect();
         assert_eq!(order[1], describe, "{order:?}");
-        assert_eq!(order.len(), 4);
+        assert_eq!(order.len(), 5);
         // A host closed with the check on and then switched off must still
         // get its homes back: the fragment renders either way, after /tmp's.
         for m in [module(|_| {}), on, module(|c| c.tmp_noexec = false)] {
@@ -1492,22 +1624,60 @@ mod tests {
     const OLD_WW_DETECT: &str = r#"[ -z "$(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type f -perm -0002 -print 2>/dev/null)" ]"#;
     const OLD_WW_CONVERGE: &str = r#"find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type f -perm -0002 -exec chmod o-w {} + 2>/dev/null || true"#;
 
+    /// A section that scans `paths`; `full` is `scan_closed_dirs`.
+    fn scope(paths: &[&str], full: bool) -> FilesystemSection {
+        let mut c: FilesystemSection = toml::from_str("").expect("default section");
+        c.scan_paths = paths.iter().map(|p| p.to_string()).collect();
+        c.scan_closed_dirs = full;
+        c
+    }
+
     #[test]
     fn scan_closed_dirs_true_keeps_the_full_scans() {
-        let (s, w) = (sticky_command(true), world_writable_command(true));
-        assert_eq!(s.detect, OLD_STICKY_DETECT);
-        assert_eq!(s.converge, OLD_STICKY_CONVERGE);
-        assert_eq!(w.detect, OLD_WW_DETECT);
-        assert_eq!(w.converge, OLD_WW_CONVERGE);
-        // The field reaches both commands, and the default is the new scan.
+        // With the whole disk as scope (#110) the walk is the one from
+        // before: the start point is handed to find as "$@" instead of
+        // being written into it, and nothing else differs.
+        let root = scope(&["/"], true);
+        // The head of the walk, written out: the test of a start point is
+        // the home check's (local read-write filesystem, asked first), then
+        // no symlink in its path (each component asked before anything
+        // follows it), then a directory.
+        const LOCAL: &str = r##"__h="$1" awk 'function dec(s,  o, i) { o = ""; while ((i = match(s, /\\[0-7][0-7][0-7]/)) > 0) { o = o substr(s, 1, i - 1) sprintf("%c", substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)); s = substr(s, i + 4) } return o s } { m = dec($2); t[m] = $3; o[m] = "," $4 "," } END { n = split(ENVIRON["__h"], c, "/"); p = ""; f = 0; for (i = 1; i <= n; i++) { if (i > 1) p = p "/" c[i]; m = (i == 1) ? "/" : p; if (m in t) { f = 1; if (t[m] !~ /^(ext2|ext3|ext4|xfs|btrfs|zfs|f2fs)$/ || o[m] ~ /,ro,/) exit 1 } } exit !f }' '/proc/self/mounts' 2>/dev/null"##;
+        assert!(
+            home_fns().starts_with(&format!("__anvil_fs_local() {{\n  {LOCAL}\n}}\n")),
+            "one mount-table test for the homes and the start points"
+        );
+        let start = format!(
+            r#"( __anvil_scan_start() {{ {LOCAL} || return 2; __t=; __q=${{1#/}}; while [ -n "$__q" ]; do __t="$__t/${{__q%%/*}}"; [ ! -L "$__t" ] || return 1; [ "$__q" != "${{__q#*/}}" ] || break; __q=${{__q#*/}}; done; [ -d "$1" ] || return 1; }}; set --; for __p in '/'; do __anvil_scan_start "$__p" || continue; set -- "$@" "$__p"; done; [ $# -gt 0 ] || exit 0; __anvil_x=''; __anvil_d=$(stat -c %d -- "$@" 2>/dev/null) || true; export __anvil_d __anvil_x; find "$@" -xdev "#
+        );
+        assert_eq!(Scope::of(&root).walk("REST"), format!("{start}REST )"));
+        let was = |old: &str| {
+            old.replace(" 2>/dev/null", " ) 2>/dev/null")
+                .replace("$(find / -xdev ", &format!("$( {start}"))
+                .replace("find / -xdev ", &start)
+        };
+        let (s, w) = (sticky_command(&root), world_writable_command(&root));
+        assert_eq!(s.detect, was(OLD_STICKY_DETECT));
+        assert_eq!(s.converge, was(OLD_STICKY_CONVERGE));
+        assert_eq!(w.detect, was(OLD_WW_DETECT));
+        assert_eq!(w.converge, was(OLD_WW_CONVERGE));
+        for c in [&s, &w] {
+            assert!(!c.detect.contains("NOTE:") && !c.detect.contains(CLOSED));
+        }
+        // The fields reach both commands, and the default is the new scan.
         let probe = |m: FilesystemModule| m.declaration().render_probe();
-        let full = probe(module(|c| c.scan_closed_dirs = true));
-        assert!(full.contains(OLD_STICKY_DETECT) && full.contains(OLD_WW_DETECT));
-        assert!(!full.contains("NOTE:") && !full.contains(CLOSED));
+        let full = probe(module(|c| {
+            c.scan_closed_dirs = true;
+            c.scan_paths = vec!["/".into()];
+        }));
+        assert!(full.contains(&s.detect) && full.contains(&w.detect));
         let new = probe(module(|_| {}));
-        assert!(!new.contains(OLD_STICKY_DETECT) && !new.contains(OLD_WW_DETECT));
-        assert_eq!(new.matches("NOTE:").count(), 2, "one count per scan");
+        assert!(!new.contains(&s.detect) && !new.contains(&w.detect));
         let bare: FilesystemSection = toml::from_str("").expect("empty section");
+        for c in [sticky_command(&bare), world_writable_command(&bare)] {
+            assert_eq!(c.detect.matches("NOTE:").count(), 1, "one count per scan");
+            assert!(new.contains(&c.detect));
+        }
         assert!(!bare.scan_closed_dirs);
         let full = include_str!("../full_extra.toml");
         assert!(
@@ -1542,7 +1712,8 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        for c in [sticky_command(false), world_writable_command(false)] {
+        let root = scope(&["/"], false);
+        for c in [sticky_command(&root), world_writable_command(&root)] {
             for s in [&c.detect, &c.converge] {
                 // Every placeholder is an outer one, alone before its "+".
                 assert_eq!(s.matches("{}").count(), s.matches(" {} +").count(), "{s}");
@@ -1559,9 +1730,10 @@ mod tests {
             let q = shell_escape(s);
             q[1..q.len() - 1].to_string()
         };
-        let shape = scan_find(WW_TEST, "ACTION", Some("ACTION"));
+        let root = scope(&["/"], false);
+        let shape = scan_find(&Scope::of(&root), WW_TEST, "ACTION", Some("ACTION"));
         assert_eq!(shape.matches("ACTION").count(), 2);
-        let w = world_writable_command(false);
+        let w = world_writable_command(&root);
         let detect = w
             .detect
             .replace(&quoted(WW_BELOW_DETECT), "ACTION")
@@ -1574,9 +1746,15 @@ mod tests {
         assert_eq!(converge, format!("{shape} 2>/dev/null || true"));
         // Sticky: the converge only prunes a closed directory, so the two
         // share the walk up to the closed test and the test after it.
-        let head = format!("find / -xdev {PRUNE} \\( {CLOSED}");
+        // Both open with the one walk of the scope (start points, exports).
+        let walk = Scope::of(&root).walk("");
+        let head = format!(
+            "{}{PRUNE} \\( {CLOSED}",
+            walk.strip_suffix(" )").expect("the walk closes its group")
+        );
+        assert!(head.contains("for __p in '/';") && head.contains("find \"$@\" -xdev "));
         let tail = format!(" \\) -o {STICKY_TEST} ");
-        let s = sticky_command(false);
+        let s = sticky_command(&root);
         assert!(s.detect.contains(&head) && s.detect.contains(&tail));
         assert!(s
             .converge
@@ -1597,17 +1775,26 @@ mod tests {
             self.chmod_abs(&p, mode);
         }
 
-        /// A scan string pointed at the tree: `/` is the tree, `/var/tmp` and
-        /// `/tmp` of the prune are `pruned` and `closed/skipme`.
+        /// A section whose one start point is the tree.
+        fn cfg(&self, full: bool) -> FilesystemSection {
+            scope(&[&self.tree], full)
+        }
+
+        /// A scan string of a section that starts inside the tree:
+        /// `/var/tmp` and `/tmp` of the prune are `pruned` and
+        /// `closed/skipme`.
         fn scan(&self, script: &str) -> String {
             let t = &self.tree;
+            // The scans ask the mount table about every start point.
+            let mounts = format!("{}/mounts", self.dir);
+            if fs::read_to_string(&mounts).expect("mounts").is_empty() {
+                fs::write(&mounts, ROOT_FS).expect("write mounts");
+            }
             let s = script
-                .replace("find / -xdev", &format!("find {t} -xdev"))
-                .replace("stat -c %d /)", &format!("stat -c %d {t})"))
                 .replace("-path /var/tmp ", &format!("-path {t}/pruned "))
                 .replace("-path /tmp ", &format!("-path {t}/closed/skipme "));
-            assert_eq!(s.matches(&format!("find {t} -xdev")).count(), 1, "{s}");
-            assert!(!s.contains("stat -c %d /)"), "{s}");
+            assert!(s.contains(&format!("for __p in '{t}")), "{s}");
+            assert!(!s.contains("-path /tmp "), "{s}");
             s
         }
 
@@ -1698,11 +1885,16 @@ mod tests {
     #[test]
     fn world_writable_scan_skips_and_counts_what_lies_below_closed_directories() {
         let f = scan_tree("ww");
-        let cmd = world_writable_command(false);
+        let cmd = world_writable_command(&f.cfg(false));
         // Raw output: one byte per match. Six reachable or linked, three skipped
         // (a name with a newline counts once); the prune path and the other
         // filesystem appear in neither.
-        let find = scan_find(WW_TEST, "-exec printf 'D%.0s' {} +", Some(WW_BELOW_DETECT));
+        let find = scan_find(
+            &Scope::of(&f.cfg(false)),
+            WW_TEST,
+            "-exec printf 'D%.0s' {} +",
+            Some(WW_BELOW_DETECT),
+        );
         let (ok, raw, err) = f.bash("-c", &f.scan(&find));
         assert!(ok, "{err}");
         assert_eq!(raw.matches('D').count(), 6, "{raw}");
@@ -1749,7 +1941,7 @@ mod tests {
     #[test]
     fn sticky_scan_skips_and_counts_what_lies_below_closed_directories() {
         let f = scan_tree("sticky");
-        let cmd = sticky_command(false);
+        let cmd = sticky_command(&f.cfg(false));
         let note =
             "NOTE: filesystem: 2 world-writable directory(ies) without the sticky bit below closed directories; not checked";
         assert_eq!(f.scan_detect(&cmd), (false, note.to_string()));
@@ -1767,7 +1959,8 @@ mod tests {
     #[test]
     fn full_scans_still_fix_what_lies_below_closed_directories() {
         let f = scan_tree("full");
-        let (w, s) = (world_writable_command(true), sticky_command(true));
+        let full = f.cfg(true);
+        let (w, s) = (world_writable_command(&full), sticky_command(&full));
         assert_eq!(f.scan_detect(&w), (false, String::new()));
         assert_eq!(f.scan_detect(&s), (false, String::new()));
         f.scan_converge(&w);
@@ -1807,7 +2000,17 @@ mod tests {
 
         /// The raw bytes of a scan (`D` drift, `S` skipped) on the tree.
         fn scan_raw(&self, test: &str, below: &str) -> String {
-            let find = scan_find(test, "-exec printf 'D%.0s' {} +", Some(below));
+            self.raw(&self.cfg(false), test, below)
+        }
+
+        /// The same for any section whose start points lie in the tree.
+        fn raw(&self, cfg: &FilesystemSection, test: &str, below: &str) -> String {
+            let find = scan_find(
+                &Scope::of(cfg),
+                test,
+                "-exec printf 'D%.0s' {} +",
+                Some(below),
+            );
             let (ok, raw, err) = self.bash("-c", &self.scan(&find));
             assert!(ok, "{err}");
             raw
@@ -1862,7 +2065,7 @@ mod tests {
             let raw = f.scan_raw(STICKY_TEST, STICKY_BELOW_DETECT);
             assert_eq!(f.calls(), (2, 2), "{n} closed directories, sticky");
             assert_eq!(raw, "S".repeat(n));
-            f.scan_converge(&world_writable_command(false));
+            f.scan_converge(&world_writable_command(&f.cfg(false)));
             assert_eq!(f.calls(), (2, 2), "{n} closed directories, converge");
             for i in 0..n {
                 let d = format!("{} {i}", HOSTILE[i % HOSTILE.len()]);
@@ -1891,7 +2094,7 @@ mod tests {
             (raw.matches('D').count(), raw.matches('S').count()),
             (12, 5)
         );
-        f.scan_converge(&world_writable_command(false));
+        f.scan_converge(&world_writable_command(&f.cfg(false)));
         assert_eq!(f.mode("sp ace 0/two"), 0o666, "another filesystem");
         assert_eq!(f.mode("quo'te\"d 2/linked"), 0o664);
         f.calls();
@@ -1910,12 +2113,11 @@ mod tests {
         f.put("mute", "");
         assert_eq!(f.scan_raw(STICKY_TEST, STICKY_BELOW_DETECT), "");
         assert_eq!(f.calls(), (2, 1));
-        let inner = scan_inner(STICKY_TEST, STICKY_BELOW_DETECT)
-            .replace("stat -c %d /)", &format!("stat -c %d {})", f.tree));
+        let inner = scan_inner(STICKY_TEST, STICKY_BELOW_DETECT);
         let (ok, out, err) = f.bash(
             "-c",
             &format!(
-                "cd {} && sh -c {} sh",
+                "cd {} && __anvil_d=1 __anvil_x= sh -c {} sh",
                 shell_escape(&dir(1)),
                 shell_escape(&inner)
             ),
@@ -1923,6 +2125,604 @@ mod tests {
         assert!(ok && out.is_empty(), "{out}{err}");
         assert_eq!(f.calls().1, 0, "no find without a start point");
         f.done();
+    }
+
+    // --- scan scope (#110) ----------------------------------------------------
+
+    const SYSTEM_STARTS: &str = "for __p in '/etc' '/usr' '/opt' '/var' '/srv' '/root' '/boot' '/bin' '/sbin' '/lib' '/lib64';";
+
+    #[test]
+    fn scans_start_at_system_directories_and_the_whole_disk_is_opt_in() {
+        // Two scans: a detect each in the probe, a detect and a converge each
+        // in the apply; and the detect that counts start points left out,
+        // once in each. No walk starts at "/" unless scan_paths says so.
+        let d = module(|_| {}).declaration();
+        assert_eq!(d.render_probe().matches(SYSTEM_STARTS).count(), 3);
+        assert_eq!(d.render_apply().matches(SYSTEM_STARTS).count(), 5);
+        let whole = module(|c| c.scan_paths = vec!["/".into()]).declaration();
+        // "/" is a named start point: the count asks about it twice.
+        for (script, n) in [(whole.render_probe(), 4), (whole.render_apply(), 6)] {
+            assert_eq!(script.matches("for __p in '/';").count(), n);
+            assert_eq!(script.matches("for __p in ").count(), n);
+        }
+        for script in [d.render_probe(), d.render_apply()] {
+            assert!(!script.contains("for __p in '/';") && !script.contains("find / "));
+            assert_eq!(
+                script.matches("find \"$@\" ").count(),
+                script.matches("find ").count(),
+                "every find takes its start points from the kept list"
+            );
+        }
+        // /tmp and /var/tmp stay out although /var is a start point.
+        assert!(d.render_apply().contains("-path /var/tmp "));
+        // The init --full template names both fields with the default, in
+        // both sections.
+        let full = include_str!("../full_extra.toml");
+        let body = |name: &str| {
+            full.split(&format!("\n[{name}]\n"))
+                .nth(1)
+                .expect("section in the init --full template")
+                .split("\n[")
+                .next()
+                .expect("section body")
+        };
+        for name in ["suid", "filesystem"] {
+            let v: toml::Value = toml::from_str(body(name)).expect("section parses");
+            let paths: Vec<&str> = v["scan_paths"]
+                .as_array()
+                .expect("scan_paths")
+                .iter()
+                .filter_map(|p| p.as_str())
+                .collect();
+            assert_eq!(paths, crate::config::schema::SYSTEM_SCAN_PATHS, "{name}");
+            assert_eq!(
+                v["exclude_paths"].as_array().map(Vec::len),
+                Some(0),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_or_symlinked_start_point_is_skipped_and_none_left_starts_no_find() {
+        let f = fix("starts");
+        f.put("mounts", ROOT_FS);
+        for d in ["a", "b", "other", "cwd"] {
+            f.dir(&format!("{d}/wwdir"), 0o777);
+            f.file(&format!("{d}/ww"));
+        }
+        std::os::unix::fs::symlink(format!("{}/other", f.tree), format!("{}/link", f.tree))
+            .expect("symlink");
+        f.count_finds();
+        f.calls();
+        let at = |rel: &[&str], full: bool| {
+            let abs: Vec<String> = rel.iter().map(|r| format!("{}/{r}", f.tree)).collect();
+            scope(&abs.iter().map(String::as_str).collect::<Vec<_>>(), full)
+        };
+        // Several start points: one find takes them all, after one stat for
+        // their devices. The symlink is not followed.
+        let some = ["a", "missing", "link", "b"];
+        assert_eq!(f.raw(&at(&some, false), WW_TEST, WW_BELOW_DETECT), "DD");
+        assert_eq!(f.calls(), (1, 1));
+        for full in [false, true] {
+            let cfg = at(&some, full);
+            let (w, s) = (world_writable_command(&cfg), sticky_command(&cfg));
+            assert!(!f.scan_detect(&w).0 && !f.scan_detect(&s).0, "full={full}");
+            f.scan_converge(&w);
+            f.scan_converge(&s);
+            for d in ["a", "b"] {
+                assert_eq!(f.mode(&format!("{d}/ww")), 0o664, "{d}, full={full}");
+                assert_eq!(f.mode(&format!("{d}/wwdir")), 0o1777, "{d}, full={full}");
+                f.chmod_abs(&format!("{}/{d}/ww", f.tree), 0o666);
+                f.chmod_abs(&format!("{}/{d}/wwdir", f.tree), 0o777);
+            }
+            assert_eq!(f.mode("other/ww"), 0o666, "behind a symlink, full={full}");
+            assert_eq!(
+                f.mode("other/wwdir"),
+                0o777,
+                "behind a symlink, full={full}"
+            );
+        }
+        // No start point left, or none configured: no find starts. It would
+        // walk the current directory, and the converge would chmod there.
+        for rel in [&["missing", "link"][..], &[]] {
+            for full in [false, true] {
+                let cfg = at(rel, full);
+                f.calls();
+                for cmd in [world_writable_command(&cfg), sticky_command(&cfg)] {
+                    let (ok, out, err) = f.bash(
+                        "-c",
+                        &format!(
+                            "cd {} && if {}; then echo ALIGNED; else echo DRIFT; fi\n{}",
+                            shell_escape(&format!("{}/cwd", f.tree)),
+                            cmd.detect,
+                            cmd.converge
+                        ),
+                    );
+                    assert!(ok && out.trim() == "ALIGNED", "{rel:?} {full}: {out}{err}");
+                }
+                assert_eq!(f.calls(), (0, 0), "{rel:?}, full={full}");
+                assert_eq!(f.mode("cwd/ww"), 0o666);
+                assert_eq!(f.mode("cwd/wwdir"), 0o777);
+            }
+        }
+        f.done();
+    }
+
+    impl Fix {
+        /// Everything a detect prints, then ALIGNED when it is converged.
+        fn says(&self, cmd: &ManagedCommand) -> String {
+            let (ok, out, err) = self.bash(
+                "-c",
+                &format!("if {}; then echo ALIGNED; fi", self.scan(&cmd.detect)),
+            );
+            assert!(ok, "{out}{err}");
+            out
+        }
+    }
+
+    #[test]
+    fn a_start_point_off_a_local_read_write_filesystem_is_left_out_and_counted() {
+        // A default start point may be a mount of its own (#110): no chmod
+        // goes to a network or read-only filesystem through a start point.
+        let f = fix("local");
+        let all = ["ok", "nfs", "ro", "nfs/deep"];
+        for d in all {
+            f.dir(&format!("{d}/wwdir"), 0o777);
+            f.file(&format!("{d}/ww"));
+        }
+        let t = &f.tree;
+        f.put(
+            "mounts",
+            &format!("{ROOT_FS}srv:/x {t}/nfs nfs4 rw,relatime 0 0\n/dev/b {t}/ro ext4 ro,relatime 0 0\n"),
+        );
+        let at = |rel: &[&str], full: bool| {
+            let abs: Vec<String> = rel.iter().map(|r| format!("{t}/{r}")).collect();
+            scope(&abs.iter().map(String::as_str).collect::<Vec<_>>(), full)
+        };
+        for full in [false, true] {
+            let cfg = at(&all, full);
+            let (w, s) = (world_writable_command(&cfg), sticky_command(&cfg));
+            assert!(!f.scan_detect(&w).0 && !f.scan_detect(&s).0, "full={full}");
+            f.scan_converge(&w);
+            f.scan_converge(&s);
+            assert_eq!((f.mode("ok/ww"), f.mode("ok/wwdir")), (0o664, 0o1777));
+            for d in &all[1..] {
+                assert_eq!(f.mode(&format!("{d}/ww")), 0o666, "{d}, full={full}");
+                assert_eq!(f.mode(&format!("{d}/wwdir")), 0o777, "{d}, full={full}");
+            }
+            // What was left out is no drift: the scans are converged now.
+            assert!(f.scan_detect(&w).0 && f.scan_detect(&s).0, "full={full}");
+            f.chmod_abs(&format!("{t}/ok/ww"), 0o666);
+            f.chmod_abs(&format!("{t}/ok/wwdir"), 0o777);
+        }
+        let report = scan_report_command(&at(&all, false));
+        assert_eq!(report.converge, ":");
+        assert_eq!(
+            f.says(&report),
+            "NOTE: filesystem: 3 start point(s) of scan_paths not on a local read-write filesystem; not scanned\nALIGNED\n"
+        );
+        assert_eq!(
+            f.says(&scan_report_command(&at(&["ok"], false))),
+            "ALIGNED\n"
+        );
+        f.done();
+    }
+
+    #[test]
+    fn a_named_start_point_that_is_missing_or_behind_a_symlink_is_counted() {
+        let f = fix("named");
+        f.put("mounts", ROOT_FS);
+        for d in ["ok", "real/sub"] {
+            f.dir(&format!("{d}/wwdir"), 0o777);
+            f.file(&format!("{d}/ww"));
+        }
+        let t = &f.tree;
+        std::os::unix::fs::symlink(format!("{t}/real"), format!("{t}/link")).expect("symlink");
+        // The symlink is not the last component of the start point.
+        let cfg = scope(
+            &[
+                &format!("{t}/ok"),
+                &format!("{t}/link/sub"),
+                &format!("{t}/opne"),
+            ],
+            false,
+        );
+        for cmd in [world_writable_command(&cfg), sticky_command(&cfg)] {
+            f.scan_converge(&cmd);
+        }
+        assert_eq!((f.mode("ok/ww"), f.mode("ok/wwdir")), (0o664, 0o1777));
+        assert_eq!(
+            (f.mode("real/sub/ww"), f.mode("real/sub/wwdir")),
+            (0o666, 0o777)
+        );
+        assert_eq!(
+            f.says(&scan_report_command(&cfg)),
+            "NOTE: filesystem: 2 start point(s) of scan_paths missing, not a directory or behind a symlink; not scanned\nALIGNED\n"
+        );
+        // A built-in default entry that is missing or a symlink (/bin on
+        // merged-/usr, /srv on this machine or another) is the normal case:
+        // only a start point the operator named is counted.
+        let mut defaults: FilesystemSection = toml::from_str("").expect("empty section");
+        let quiet = scan_report_command(&defaults).detect;
+        assert!(quiet.contains("not on a local read-write filesystem"));
+        assert!(!quiet.contains("missing, not a directory"), "{quiet}");
+        let (ok, out, err) = f.bash("-c", &quiet);
+        assert!(ok && out.is_empty(), "{out}{err}");
+        defaults.scan_paths.push(format!("{t}/opne"));
+        let loud = scan_report_command(&defaults).detect;
+        assert!(
+            loud.contains(&format!(
+                "__n=0; for __p in '{t}/opne'; do __anvil_scan_start \"$__p\" || [ $? -ne 1 ] ||"
+            )),
+            "{loud}"
+        );
+        let (ok, out, err) = f.bash("-c", &loud);
+        assert!(
+            ok && out.starts_with("NOTE: filesystem: 1 start point(s)"),
+            "{out}{err}"
+        );
+        // One report for both scans, and none where no scan runs.
+        let reports = |m: FilesystemModule| {
+            let d = m.declaration();
+            d.commands
+                .iter()
+                .filter(|c| c.detect.contains("start point(s) of scan_paths"))
+                .count()
+        };
+        assert_eq!(reports(module(|_| {})), 1);
+        assert_eq!(reports(module(|c| c.check_sticky_bits = false)), 1);
+        assert_eq!(reports(module(|c| c.check_world_writable = false)), 1);
+        assert_eq!(
+            reports(module(|c| {
+                c.check_sticky_bits = false;
+                c.check_world_writable = false;
+            })),
+            0
+        );
+        assert_eq!(reports(module(|c| c.scan_paths = Vec::new())), 0);
+        f.done();
+    }
+
+    #[test]
+    fn the_device_guard_knows_the_device_of_every_start_point() {
+        // A system directory on its own filesystem (a separate /var) is a
+        // start point: a closed directory on that filesystem is scanned
+        // below. The shim gives `var` and `var/closed` another device.
+        let f = fix("devs");
+        for d in ["root/closed", "var/closed"] {
+            f.dir(d, 0o755);
+            f.file(&format!("{d}/ww"));
+            f.file(&format!("{d}/two"));
+            fs::hard_link(
+                format!("{}/{d}/two", f.tree),
+                format!("{}/{d}/two2", f.tree),
+            )
+            .expect("hard link");
+            f.dir(d, 0o700);
+        }
+        let (root, var) = (format!("{}/root", f.tree), format!("{}/var", f.tree));
+        f.put("otherdev", &format!("{var}\n{var}/closed\n"));
+        let both = scope(&[&root, &var], false);
+        let raw = f.raw(&both, WW_TEST, WW_BELOW_DETECT);
+        assert_eq!(
+            (raw.matches('D').count(), raw.matches('S').count()),
+            (4, 2),
+            "{raw}"
+        );
+        f.scan_converge(&world_writable_command(&both));
+        assert_eq!(f.mode("var/closed/two"), 0o664);
+        assert_eq!(f.mode("root/closed/two"), 0o664);
+        // A closed mount point of a filesystem no start point lies on is
+        // still left alone: here `var/closed` when only `var` is real.
+        f.chmod_abs(&format!("{var}/closed/two"), 0o666);
+        f.put("otherdev", &format!("{var}/closed\n"));
+        let one = scope(&[&var], false);
+        assert_eq!(f.raw(&one, WW_TEST, WW_BELOW_DETECT), "");
+        f.scan_converge(&world_writable_command(&one));
+        assert_eq!(f.mode("var/closed/two"), 0o666);
+        f.done();
+    }
+
+    #[test]
+    fn each_start_point_is_walked_on_its_own_filesystem() {
+        // -xdev holds per start point: two start points on two filesystems
+        // are both scanned. Needs a second real filesystem (the stat shim
+        // fakes devices for stat only, not for find).
+        let f = fix("xdev");
+        let shm = format!("/dev/shm/anvil-fs-xdev-{}", std::process::id());
+        let dev = |p: &str| fs::metadata(p).map(|m| m.dev()).ok();
+        if fs::create_dir_all(format!("{shm}/closed")).is_err() || dev(&shm) == dev(&f.tree) {
+            // The Linux CI has one; there this must not pass by skipping.
+            assert!(
+                !cfg!(target_os = "linux") || std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "no second filesystem at /dev/shm on the Linux CI"
+            );
+            eprintln!("skipping: /dev/shm is not a second filesystem here");
+            let _ = fs::remove_dir_all(&shm);
+            f.done();
+            return;
+        }
+        f.chmod_abs(&shm, 0o755);
+        f.dir("a", 0o755);
+        f.file("a/ww");
+        for p in [format!("{shm}/ww"), format!("{shm}/closed/ww")] {
+            fs::write(&p, "x").expect("write");
+            f.chmod_abs(&p, 0o666);
+        }
+        f.chmod_abs(&format!("{shm}/closed"), 0o700);
+        let a = format!("{}/a", f.tree);
+        let cfg = scope(&[&a, &shm], false);
+        let raw = f.raw(&cfg, WW_TEST, WW_BELOW_DETECT);
+        f.scan_converge(&world_writable_command(&cfg));
+        let fixed = fs::metadata(format!("{shm}/ww")).map(|m| m.permissions().mode() & 0o777);
+        let _ = fs::remove_dir_all(&shm);
+        assert_eq!(
+            (raw.matches('D').count(), raw.matches('S').count()),
+            (2, 1),
+            "{raw}"
+        );
+        assert_eq!(fixed.expect("stat"), 0o664);
+        assert_eq!(f.mode("a/ww"), 0o664);
+        f.done();
+    }
+
+    #[test]
+    fn exclude_paths_leave_a_tree_out_above_and_below_closed_directories() {
+        let f = fix("exclude");
+        // Excluded names next to a sibling their pattern would match if the
+        // path were not taken literally.
+        let pairs = [
+            ("ex*", "exA"),
+            ("br[a]ck", "brack"),
+            ("one?", "oneX"),
+            ("back\\s", "backs"),
+        ];
+        let quoted = "q'u\"o $(touch pwned) te";
+        for d in pairs.iter().flat_map(|(x, s)| [*x, *s]).chain([quoted]) {
+            f.dir(&format!("{d}/wwdir"), 0o777);
+            f.file(&format!("{d}/ww"));
+        }
+        f.file("exA/skipfile");
+        // Below a closed directory: a counted file, and one with two links
+        // that would be drift. GNU find allows no second "{}" in the word
+        // of the nested find, so the name carries one.
+        for d in ["closed/in{}side", "closed/keep"] {
+            f.dir(&format!("{d}/wwdir"), 0o777);
+            f.file(&format!("{d}/ww"));
+        }
+        f.file("closed/in{}side/two");
+        fs::hard_link(
+            format!("{}/closed/in{{}}side/two", f.tree),
+            format!("{}/closed/in{{}}side/two2", f.tree),
+        )
+        .expect("hard link");
+        f.dir("closed", 0o700);
+        let excluded: Vec<String> = pairs
+            .iter()
+            .map(|(x, _)| *x)
+            .chain([quoted, "closed/in{}side", "exA/skipfile"])
+            .map(|r| format!("{}/{r}", f.tree))
+            .collect();
+        let with = |full: bool| {
+            let mut c = f.cfg(full);
+            c.exclude_paths = excluded.clone();
+            c
+        };
+        let cfg = with(false);
+        let raw = f.raw(&cfg, WW_TEST, WW_BELOW_DETECT);
+        assert_eq!(
+            (raw.matches('D').count(), raw.matches('S').count()),
+            (4, 1),
+            "{raw}"
+        );
+        assert_eq!(f.raw(&cfg, STICKY_TEST, STICKY_BELOW_DETECT).len(), 5);
+        let (w, s) = (world_writable_command(&cfg), sticky_command(&cfg));
+        f.scan_converge(&w);
+        f.scan_converge(&s);
+        let left_alone = |f: &Fix| {
+            for (x, _) in pairs {
+                assert_eq!(f.mode(&format!("{x}/ww")), 0o666, "{x}");
+                assert_eq!(f.mode(&format!("{x}/wwdir")), 0o777, "{x}");
+            }
+            assert_eq!(f.mode(&format!("{quoted}/ww")), 0o666);
+            assert_eq!(f.mode("exA/skipfile"), 0o666, "a file can be excluded");
+            assert_eq!(f.mode("closed/in{}side/two"), 0o666);
+            assert_eq!(f.mode("closed/in{}side/ww"), 0o666);
+        };
+        left_alone(&f);
+        for (_, sibling) in pairs {
+            assert_eq!(f.mode(&format!("{sibling}/ww")), 0o664, "{sibling}");
+            assert_eq!(f.mode(&format!("{sibling}/wwdir")), 0o1777, "{sibling}");
+        }
+        assert_eq!(f.mode("closed/keep/ww"), 0o666, "closed: counted");
+        let note =
+            "NOTE: filesystem: 1 world-writable file(s) below closed directories; not checked";
+        assert_eq!(f.scan_detect(&w), (true, note.to_string()));
+        // The full scan honours the list too.
+        let full = with(true);
+        let (w, s) = (world_writable_command(&full), sticky_command(&full));
+        assert_eq!(f.scan_detect(&w), (false, String::new()));
+        f.scan_converge(&w);
+        f.scan_converge(&s);
+        assert_eq!(f.mode("closed/keep/ww"), 0o664);
+        assert_eq!(f.mode("closed/keep/wwdir"), 0o1777);
+        left_alone(&f);
+        assert_eq!(f.scan_detect(&w), (true, String::new()));
+        assert!(!std::path::Path::new("pwned").exists());
+        // An excluded path above a start point leaves that start point out,
+        // as the prefix filter of [suid] does: find never visits the path
+        // itself, only what lies below it.
+        f.chmod_abs(&format!("{}/exA/ww", f.tree), 0o666);
+        for full in [false, true] {
+            let mut c = scope(&[&format!("{}/exA", f.tree)], full);
+            let w = world_writable_command(&c);
+            assert!(!f.scan_detect(&w).0, "control, full={full}");
+            c.exclude_paths = vec![f.tree.clone()];
+            let w = world_writable_command(&c);
+            assert_eq!(f.scan_detect(&w), (true, String::new()), "full={full}");
+            f.scan_converge(&w);
+            assert_eq!(f.mode("exA/ww"), 0o666, "full={full}");
+        }
+        f.done();
+    }
+
+    #[test]
+    fn hostile_scan_and_exclude_paths_reach_probe_and_apply_alike() {
+        let starts = ["/srv/we ird'$(reboot)*{}", "/-dash"];
+        let exclude = "/srv/a'b \"c\" $(reboot) * {} [x] \\";
+        let m = module(|c| {
+            c.scan_paths = starts.iter().map(|s| s.to_string()).collect();
+            c.exclude_paths = vec![exclude.into()];
+        });
+        let d = m.declaration();
+        let (probe, apply) = (d.render_probe(), d.render_apply());
+        // The pattern characters of the path are literal; the rest is
+        // shell_escape's.
+        let literal = "/srv/a'b \"c\" $(reboot) \\* {} \\[x] \\\\";
+        let prune = format!(
+            "\\( -path {} -o -path {} \\) -prune -o ",
+            shell_escape(literal),
+            shell_escape(&format!("{literal}/*"))
+        );
+        // "/" leaves everything out; its second pattern is "/*", not "//*".
+        assert_eq!(
+            exclude_prune(&["/".to_string()]),
+            "\\( -path '/' -o -path '/*' \\) -prune -o "
+        );
+        assert_eq!(exclude_prune(&m.cfg.exclude_paths), prune);
+        assert_eq!(exclude_prune(&[]), "");
+        for c in [sticky_command(&m.cfg), world_writable_command(&m.cfg)] {
+            // One detect string in both scripts: probe and apply agree.
+            assert!(probe.contains(&c.detect) && apply.contains(&c.detect));
+            assert!(apply.contains(&c.converge) && !probe.contains(&c.converge));
+            for s in [&c.detect, &c.converge] {
+                assert!(s.contains(&format!(
+                    "for __p in {} {};",
+                    shell_escape(starts[0]),
+                    shell_escape(starts[1])
+                )));
+                // The prune sits in the outer find and reaches the nested
+                // one through the environment, quoted once more.
+                assert!(
+                    s.contains(&format!("find \"$@\" -xdev {prune}{PRUNE}")),
+                    "{s}"
+                );
+                assert!(
+                    s.contains(&format!("__anvil_x={};", shell_escape(&prune))),
+                    "{s}"
+                );
+                assert!(s.contains("export __anvil_d __anvil_x;"));
+            }
+        }
+        // No configured path is written into the word of the nested find.
+        let inner = scan_inner(WW_TEST, WW_BELOW_DETECT);
+        assert!(inner.contains("$__anvil_x") && inner.contains("$__anvil_d"));
+        for (kind, script) in [
+            ("probe", probe),
+            ("apply", apply),
+            ("rollback", d.render_rollback()),
+        ] {
+            let out = Command::new("bash")
+                .args(["-n", "-c", &script])
+                .output()
+                .expect("run bash -n");
+            assert!(
+                out.status.success(),
+                "{kind}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // --- open homes are reported when the check is off (#110) -----------------
+
+    #[test]
+    fn open_homes_are_counted_and_never_closed_when_the_check_is_off() {
+        let f = fix("report");
+        let t = &f.tree;
+        f.home("root", 0o700, 0);
+        f.home("home/alice", 0o755, 1000);
+        f.home("home/bob", 0o750, 1001);
+        f.home("home/carol", 0o770, 1002);
+        f.home("nfs/n1", 0o755, 1003);
+        f.put(
+            "passwd",
+            &format!(
+                "root:x:0:0:root:{t}/root:/bin/bash\n\
+                 alice:x:1000:1000::{t}/home/alice:/bin/bash\n\
+                 bob:x:1001:1001::{t}/home/bob:/bin/bash\n\
+                 carol:x:1002:1002::{t}/home/carol:/bin/bash\n\
+                 n1:x:1003:1003::{t}/nfs/n1:/bin/bash\n"
+            ),
+        );
+        f.put(
+            "mounts",
+            &format!("{ROOT_FS}srv:/export {t}/nfs/n1 nfs4 rw 0 0\n"),
+        );
+        let cmd = home_report_command();
+        let run = || {
+            let (ok, out, err) = f.bash(
+                "-c",
+                &format!("if {}; then echo ALIGNED; else echo DRIFT; fi", cmd.detect),
+            );
+            assert!(ok, "{out}{err}");
+            out.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        let skipped = "NOTE: filesystem: 1 home(s) not checked: 1 not on a local filesystem";
+        let open = "NOTE: filesystem: 2 home(s) open to group-write or to other users; check_home_dirs = true closes them";
+        // Information only: the count, and always converged.
+        assert_eq!(run(), [skipped, open, "ALIGNED"]);
+        let (ok, out, err) = f.bash("-c", &cmd.converge);
+        assert!(ok && out.is_empty(), "{out}{err}");
+        assert_eq!(f.mode("home/alice"), 0o755);
+        assert_eq!(f.mode("home/carol"), 0o770);
+        assert_eq!(f.state(), "", "no state file");
+        assert_eq!(run(), [skipped, open, "ALIGNED"]);
+        // No covered home open: no such line.
+        f.chmod_abs(&format!("{t}/home/alice"), 0o750);
+        f.chmod_abs(&format!("{t}/home/carol"), 0o700);
+        assert_eq!(run(), [skipped, "ALIGNED"]);
+        f.done();
+    }
+
+    #[test]
+    fn the_home_report_shares_the_detect_of_the_home_check_and_changes_nothing() {
+        let (check, report) = (home_command(), home_report_command());
+        // One snippet up to the verdict: the two cannot cover different
+        // homes, and neither looks up a home that is not local.
+        let shape = home_detect("VERDICT");
+        let (head, tail) = shape.split_once("VERDICT").expect("verdict slot");
+        assert!(head.contains(&home_fns()) && head.contains("< <(__anvil_fs_homes)"));
+        for c in [&check, &report] {
+            assert!(c.detect.starts_with(head) && c.detect.ends_with(tail));
+        }
+        assert_eq!(
+            check.detect,
+            shape.replace("VERDICT", r#"[ "$__bad" = 0 ]"#)
+        );
+        assert!(report
+            .detect
+            .contains(r#"[ "$__bad" = 0 ] || printf 'NOTE: filesystem: %d home(s) open"#));
+        assert_eq!(report.converge, ":");
+        assert_ne!(report.describe, check.describe);
+        // The default module reports; with the check on nothing is added.
+        let state = shell_escape(HOMES_STATE_FILE);
+        let d = module(|_| {}).declaration();
+        let at: Vec<&str> = d.commands.iter().map(|c| c.describe.as_str()).collect();
+        assert_eq!(at.len(), 5, "{at:?}");
+        assert_eq!(at[1], report.describe);
+        assert_eq!(d.commands[1].detect, report.detect);
+        for script in [d.render_probe(), d.render_apply()] {
+            assert!(!script.contains("chmod g-w,o-rwx") && !script.contains(&state));
+            assert!(script.contains("check_home_dirs = true closes them"));
+        }
+        let on = module(|c| c.check_home_dirs = true).declaration();
+        assert!(on.commands.iter().all(|c| c.describe != report.describe));
+        assert!(!on
+            .render_probe()
+            .contains("check_home_dirs = true closes them"));
+        assert_eq!(on.commands[1].detect, check.detect);
     }
 
     #[test]

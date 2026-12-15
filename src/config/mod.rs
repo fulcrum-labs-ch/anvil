@@ -1188,6 +1188,12 @@ impl Config {
                 validate_ip("dns.fallback_servers", s)?;
             }
         }
+        if let Some(s) = &self.suid {
+            validate_scan_paths("suid", &s.scan_paths, &s.exclude_paths)?;
+        }
+        if let Some(f) = &self.filesystem {
+            validate_scan_paths("filesystem", &f.scan_paths, &f.exclude_paths)?;
+        }
         if let Some(s) = &self.sudo {
             // Lands inside a quoted sudoers value and a logrotate rule.
             let ok = s.logfile.is_empty()
@@ -2828,6 +2834,66 @@ fn quadlet_publishes_loopback_only(content: &str) -> std::result::Result<(), Str
     Ok(())
 }
 
+/// `scan_paths` and `exclude_paths` of `[suid]` and `[filesystem]`: start
+/// points and prunes of a `find`. Absolute, so none reads as an option;
+/// normalized, because the prunes compare path text (`find //var` prints
+/// `//var/lib/docker`, which no prune matches) and `find /bin/` follows the
+/// symlink. `/` is no exclude: it left out everything in `filesystem` and
+/// nothing in `suid`.
+fn validate_scan_paths(section: &str, scan: &[String], exclude: &[String]) -> Result<()> {
+    for (field, paths) in [("scan_paths", scan), ("exclude_paths", exclude)] {
+        for p in paths {
+            let plain = p == "/"
+                || p.strip_prefix('/').is_some_and(|rest| {
+                    rest.split('/')
+                        .all(|c| !c.is_empty() && c != "." && c != "..")
+                });
+            if !plain || p.contains(char::is_control) {
+                return Err(invalid(
+                    &format!("{section}.{field}"),
+                    p,
+                    "a normalized absolute path (no '.', '..', '//', trailing '/' or control character)",
+                ));
+            }
+            if field == "exclude_paths" && p == "/" {
+                return Err(invalid(
+                    &format!("{section}.{field}"),
+                    p,
+                    "a path below '/' (an empty scan_paths scans nothing)",
+                ));
+            }
+            // `filesystem` also prunes the two temporary trees.
+            let tmp: &[&str] = if section == "filesystem" {
+                &["/tmp", "/var/tmp"]
+            } else {
+                &[]
+            };
+            if field == "scan_paths"
+                && crate::modules::suid::SCAN_PRUNE
+                    .iter()
+                    .chain(tmp)
+                    .any(|tree| in_pruned_tree(p, tree))
+            {
+                return Err(invalid(
+                    &format!("{section}.{field}"),
+                    p,
+                    "outside the trees no scan enters (pseudo-filesystems, /snap, container stores; in [filesystem] also /tmp and /var/tmp)",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Is `path` the pruned tree `tree` or inside it? The prunes match the top
+/// of a tree only, so a walk that starts inside one is not pruned. A `*` in
+/// `tree` stands for one component.
+fn in_pruned_tree(path: &str, tree: &str) -> bool {
+    let mut have = path.split('/');
+    tree.split('/')
+        .all(|want| have.next().is_some_and(|c| want == "*" || want == c))
+}
+
 fn invalid(field: &str, value: &str, want: &str) -> AnvilError {
     AnvilError::Validation(format!("{field}: {value:?} is invalid (must be {want})"))
 }
@@ -4101,6 +4167,112 @@ mod tests {
         // kernel.extra_sysctl key charset.
         validate_body("[kernel]\nextra_sysctl = { \"net.ipv4.tcp_syncookies\" = \"1\" }").unwrap();
         assert!(validate_body("[kernel]\nextra_sysctl = { \"bad key!\" = \"1\" }").is_err());
+    }
+
+    #[test]
+    fn scan_and_exclude_paths_are_normalized_absolute_paths() {
+        // #110: start points and prunes of a find, in both sections alike.
+        for section in ["suid", "filesystem"] {
+            for field in ["scan_paths", "exclude_paths"] {
+                let body = |p: &str| format!("[{section}]\n{field} = [\"/usr\", {p:?}]");
+                for good in ["/srv/data", "/opt/we ird'$(x)*{}", "/-dash"] {
+                    validate_body(&body(good)).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+                }
+                for bad in [
+                    "",
+                    "usr",
+                    "-delete",
+                    "~/x",
+                    "//var",
+                    "/var//lib",
+                    "/var/",
+                    "/bin/",
+                    "/a/./b",
+                    "/a/..",
+                    "/a/../b",
+                    "/a\nb",
+                    "/a\tb",
+                ] {
+                    let err = validate_body(&body(bad)).expect_err(bad).to_string();
+                    assert!(
+                        err.contains(&format!("{section}.{field}")),
+                        "{bad:?}: {err}"
+                    );
+                    assert!(err.contains("normalized absolute path"), "{bad:?}: {err}");
+                }
+            }
+            // An empty list scans nothing and is allowed.
+            validate_body(&format!("[{section}]\nscan_paths = []")).unwrap();
+            // "/" is the whole root filesystem as a start point. As an
+            // exclude it left out everything in one section and nothing in
+            // the other.
+            validate_body(&format!("[{section}]\nscan_paths = [\"/\"]")).unwrap();
+            let err = validate_body(&format!("[{section}]\nexclude_paths = [\"/\"]"))
+                .expect_err("/ as an exclude")
+                .to_string();
+            assert!(
+                err.contains(&format!("{section}.exclude_paths")) && err.contains("below '/'"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_point_inside_a_pruned_tree_is_refused() {
+        // The prunes match the top of a tree by its path text, so a walk
+        // that starts inside one (a container store) is not pruned: it
+        // would strip set-id bits and world-writable bits in image layers.
+        for section in ["suid", "filesystem"] {
+            let scan = |p: &str| validate_body(&format!("[{section}]\nscan_paths = [{p:?}]"));
+            for store in crate::modules::suid::SCAN_PRUNE {
+                let top = store.replace('*', "alice");
+                for p in [top.clone(), format!("{top}/overlay2"), format!("{top}/a/b")] {
+                    let err = scan(&p).expect_err(&p).to_string();
+                    assert!(
+                        err.contains(&format!("{section}.scan_paths"))
+                            && err.contains("outside the trees no scan enters"),
+                        "{p:?}: {err}"
+                    );
+                }
+            }
+            for near in [
+                "/",
+                "/var",
+                "/var/lib",
+                "/var/lib/dockerx",
+                "/var/lib/docker-data",
+                "/srv/var/lib/docker",
+                "/home",
+                "/home/alice",
+                "/home/alice/.local/share",
+                "/home/alice/work/.local/share/docker",
+                "/procx",
+                "/snapshots",
+            ] {
+                scan(near).unwrap_or_else(|e| panic!("{near:?}: {e}"));
+            }
+            // /tmp and /var/tmp are pruned by filesystem only; suid may
+            // scan them.
+            for p in ["/tmp", "/tmp/x", "/var/tmp", "/var/tmp/project/a"] {
+                match (section, scan(p)) {
+                    ("suid", r) => r.unwrap_or_else(|e| panic!("{p:?}: {e}")),
+                    (_, r) => assert!(
+                        r.expect_err(p)
+                            .to_string()
+                            .contains("outside the trees no scan enters"),
+                        "{p:?}"
+                    ),
+                }
+            }
+            for near in ["/tmpx", "/var/tmpfiles", "/srv/tmp"] {
+                scan(near).unwrap_or_else(|e| panic!("{near:?}: {e}"));
+            }
+            // An exclude may name such a tree: it only leaves more out.
+            validate_body(&format!(
+                "[{section}]\nexclude_paths = [\"/var/lib/docker/overlay2\"]"
+            ))
+            .unwrap();
+        }
     }
 
     #[test]
