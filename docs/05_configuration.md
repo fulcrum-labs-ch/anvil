@@ -308,6 +308,8 @@ million files on every `check`.
 - A start point on a filesystem that cannot take a `chmod` (NFS,
   read-only, vfat) is scanned too, and what is found there stays drift.
   Leave such a path out of `scan_paths` or add it to `exclude_paths`.
+- `exclude_paths` leaves out each path and everything below it, also a
+  start point that lies below an excluded path.
 - Entries of both lists must be normalized absolute paths: no `.`, `..`,
   `//` or trailing `/`.
 - A host swept with an older anvil: bits stripped from a file outside the
@@ -416,7 +418,10 @@ the count on a `NOTE:` line, also for an aligned module.
   did before, and prints no count. The scope stays the same: `scan_paths`,
   without `/tmp`, `/var/tmp` and the container stores. Set it on a host that mounts a path below a closed directory
   into a container (`-v ~/proj:/work`): the container enters at the mount
-  point, so every UID in it can write a `0666` file there. Set it too when
+  point, so every UID in it can write a `0666` file there. A path below a
+  home is outside the default `scan_paths`: name it there as well
+  (`scan_paths = [..., "/home/alice/proj"]`), or the switch changes nothing
+  for it. Set it too when
   an audit judges the host by file modes only.
 - Not covered by the skip: a process that is already inside a closed
   directory, or one that holds `CAP_DAC_READ_SEARCH`.

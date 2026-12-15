@@ -61,7 +61,7 @@ the environment.
 | `cis.toml` | Tutorial step 2 (`examples/fresh-vps-cis.toml`): `profile = "cis-level1"`, the same `ops`, `restrict_ssh = false`, `auto_reboot = false`, `[lynis]`, and `[filesystem] check_home_dirs = true` (#107; the profile leaves it off) |
 | `port.toml` | `cis.toml` plus `[sshd] port = 2222`. A full copy, because `profile` only works in the top-level file |
 | `fullscan.toml` | `cis.toml` plus `[filesystem] scan_closed_dirs = true` (#107). Only checked in step 7, never applied |
-| `wholedisk.toml` | `cis.toml` plus `scan_paths = ["/"]` in `[suid]` and `[filesystem]` (#110): the scope before the system-directory default. Only checked in step 4, never applied |
+| `wholedisk.toml` | `cis.toml` plus `scan_paths = ["/", "/home"]` in `[suid]` and `[filesystem]` (#110): the scope before the system-directory default, and `/home` also where it is its own filesystem. Only checked in step 4, never applied |
 | `ownfs.toml` | `cis.toml` plus `[filesystem] scan_paths = ["/srv/anvil-accept-fs"]` (#110): a start point that is its own filesystem. Only checked in step 4, never applied |
 | `homes-off.toml` | `cis.toml` without `check_home_dirs` (#110): the default, which only counts open homes. Only checked in step 7, never applied |
 | `step1-no-sshd.toml` | `step1.toml` with its `[sshd]` section deleted (#39 section removal) |
@@ -208,7 +208,7 @@ anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to ch
 #   state line "755 750 <uid> <inode> <home>",
 #   state file 0600; the home of ops (0755 before) has no g+w and no "other" bit; a fresh login as ops works
 anvil check -c $WORK/cis.toml --only filesystem --output json   # exit 0, a note "… world-writable file(s) below closed directories; not checked"; its time is printed
-anvil check -c $WORK/wholedisk.toml --only suid,filesystem --output json   # exit 3: scan_paths = ["/"] reports the 0666 and the set-id file in the home
+anvil check -c $WORK/wholedisk.toml --only suid,filesystem --output json   # exit 3: scan_paths = ["/", "/home"] reports the 0666 and the set-id file in the home
 anvil check -c $WORK/cis.toml --only suid --output json        # exit 0: the set-id file in the home is outside the scope
 anvil check -c $WORK/ownfs.toml --only filesystem --output json # exit 3: a start point on its own filesystem is scanned
 #   chmod 0644 /srv/anvil-accept-fs/f, then the same check: exit 0

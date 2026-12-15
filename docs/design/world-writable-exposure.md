@@ -344,7 +344,10 @@ A path in `exclude_paths`, and everything below it, is left out.
 
 - `suid` filters its list of found files by prefix, as before.
 - `filesystem` prints no file names, so it prunes: `-path <path> -prune`
-  in the outer and in the nested `find`. `-path` takes a pattern; the
+  in the outer and in the nested `find`, and `-path '<path>/*'` next to
+  it. The second pattern is for a start point below an excluded path:
+  `find` never visits the path itself then, and the prefix filter of
+  `suid` would leave such a start point out. `-path` takes a pattern; the
   characters `*`, `?`, `[` and `\` of a configured path get a backslash
   and match themselves.
 - The nested `find` is one word inside `-exec … {} +`, and GNU `find`
@@ -689,7 +692,7 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
 | root, `CAP_DAC_OVERRIDE` | Not bound by modes. | Out of scope, as today. |
 | **A process already inside** a closed directory | Path resolution checks search permission on each directory it walks (path_resolution(7)). A process that does not walk the closed directory is not stopped by it: an inherited working directory (`cd ~/proj; sudo -u svc tool`), a unit with `User=` and a working directory in a home, a passed directory descriptor, a process that was inside before the directory was closed. For it the file mode decides: `0644` stops it, `0666` does not. | **New gap** for the skipped files. Closing a directory evicts nobody. Not detected. |
 | **`CAP_DAC_READ_SEARCH`** without `CAP_DAC_OVERRIDE` | Such a process (some backup and log agents) passes every directory; then the file mode decides (capabilities(7): "Bypass file read permission checks and directory read and execute permission checks"). | **New gap** for the skipped files. No anvil unit grants this capability (`rg CAP_DAC src/modules` is empty). |
-| **Bind mount into a container** (`-v ~/proj:/work`) | The container enters at the mount point and never walks the home. Every UID in it can write a `0666` file. Today the host scan finds the file and `chmod o-w` fixes the inode, also for the container. After this change a file below a closed directory stays `0666`. | **New gap**, on the hosts anvil builds for agents and runners. Such a host sets `scan_closed_dirs = true`. Not run. |
+| **Bind mount into a container** (`-v ~/proj:/work`) | The container enters at the mount point and never walks the home. Every UID in it can write a `0666` file. Today the host scan finds the file and `chmod o-w` fixes the inode, also for the container. After this change a file below a closed directory stays `0666`. | **New gap**, on the hosts anvil builds for agents and runners. Such a host sets `scan_closed_dirs = true` and, since #110, names the mounted path in `scan_paths`: a home is outside the default scope. Not run. |
 | Hard link in `/tmp` or `/var/tmp` | The home name is skipped, the other name is in `PRUNE`. | Covered: more than one link below a closed directory is always drift. `fs.protected_hardlinks` does not help here and is not relied on. |
 | **ACL mask**, home check | A home with mode `0750` and an ACL can let named users in with `r-x`; the home check passes. | Accepted, not detected. Part 1 is not affected: such a directory is not closed, so it is scanned. |
 | ACL, scans | A named entry cannot open a closed directory: the mask has no `x`. | Covered by the definition. Not run on Linux. |

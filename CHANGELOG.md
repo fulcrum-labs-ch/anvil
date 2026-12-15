@@ -156,7 +156,8 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   `scan_paths` (see above), without `/tmp`, `/var/tmp` and the container stores. This ends the drift from tools
   that keep creating `0666` files in a private directory (#105, #107).
   **If a path below a closed directory is mounted into a container**
-  (`-v ~/proj:/work`), set `scan_closed_dirs = true`: the container enters at
+  (`-v ~/proj:/work`), set `scan_closed_dirs = true` and name that path in
+  `scan_paths` (homes are outside the default scope, see above): the container enters at
   the mount point, and from this release on anvil no longer clears the
   world-writable bit on files there. The same setting keeps the full scans
   for a host judged by an audit that reads file modes only.

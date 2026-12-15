@@ -200,7 +200,9 @@ impl Scope {
 
 /// `exclude_paths` as a prune: each path and what lies below it is left out,
 /// which is what `[suid]` does with its list of names. `-path` takes a
-/// pattern, so the pattern characters of a path are made literal.
+/// pattern, so the pattern characters of a path are made literal. The second
+/// pattern (`<path>/*`) covers a start point that lies below the path: find
+/// never visits the path itself then.
 fn exclude_prune(paths: &[String]) -> String {
     if paths.is_empty() {
         return String::new();
@@ -215,7 +217,12 @@ fn exclude_prune(paths: &[String]) -> String {
                 }
                 literal.push(c);
             }
-            format!("-path {}", shell_escape(&literal))
+            let below = format!("{}/*", literal.trim_end_matches('/'));
+            format!(
+                "-path {} -o -path {}",
+                shell_escape(&literal),
+                shell_escape(&below)
+            )
         })
         .collect::<Vec<_>>()
         .join(" -o ");
@@ -2362,6 +2369,20 @@ mod tests {
         left_alone(&f);
         assert_eq!(f.scan_detect(&w), (true, String::new()));
         assert!(!std::path::Path::new("pwned").exists());
+        // An excluded path above a start point leaves that start point out,
+        // as the prefix filter of [suid] does: find never visits the path
+        // itself, only what lies below it.
+        f.chmod_abs(&format!("{}/exA/ww", f.tree), 0o666);
+        for full in [false, true] {
+            let mut c = scope(&[&format!("{}/exA", f.tree)], full);
+            let w = world_writable_command(&c);
+            assert!(!f.scan_detect(&w).0, "control, full={full}");
+            c.exclude_paths = vec![f.tree.clone()];
+            let w = world_writable_command(&c);
+            assert_eq!(f.scan_detect(&w), (true, String::new()), "full={full}");
+            f.scan_converge(&w);
+            assert_eq!(f.mode("exA/ww"), 0o666, "full={full}");
+        }
         f.done();
     }
 
@@ -2377,9 +2398,16 @@ mod tests {
         let (probe, apply) = (d.render_probe(), d.render_apply());
         // The pattern characters of the path are literal; the rest is
         // shell_escape's.
+        let literal = "/srv/a'b \"c\" $(reboot) \\* {} \\[x] \\\\";
         let prune = format!(
-            "\\( -path {} \\) -prune -o ",
-            shell_escape("/srv/a'b \"c\" $(reboot) \\* {} \\[x] \\\\")
+            "\\( -path {} -o -path {} \\) -prune -o ",
+            shell_escape(literal),
+            shell_escape(&format!("{literal}/*"))
+        );
+        // "/" leaves everything out; its second pattern is "/*", not "//*".
+        assert_eq!(
+            exclude_prune(&["/".to_string()]),
+            "\\( -path '/' -o -path '/*' \\) -prune -o "
         );
         assert_eq!(exclude_prune(&m.cfg.exclude_paths), prune);
         assert_eq!(exclude_prune(&[]), "");
