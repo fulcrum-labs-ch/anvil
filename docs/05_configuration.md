@@ -302,8 +302,12 @@ million files on every `check`.
   `scan_paths` names it too. With `["/"]` a separate `/var` is not
   entered: write `["/", "/var"]`.
 - `/proc`, `/sys`, `/dev`, `/run`, `/snap` and the container stores are
-  never scanned, whatever `scan_paths` says. Do not name a path inside a
-  container store.
+  left out below every start point. A start point *inside* one of them is
+  scanned, so do not name a path inside a container store: a `chmod` there
+  damages images.
+- A start point on a filesystem that cannot take a `chmod` (NFS,
+  read-only, vfat) is scanned too, and what is found there stays drift.
+  Leave such a path out of `scan_paths` or add it to `exclude_paths`.
 - Entries of both lists must be normalized absolute paths: no `.`, `..`,
   `//` or trailing `/`.
 - A host swept with an older anvil: bits stripped from a file outside the

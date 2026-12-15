@@ -1573,10 +1573,10 @@ ww_drift() {
   # An open directory below the closed one, bind-mounted at an open path:
   # the file is reachable there, so it is drift. (A bind mount of the closed
   # directory itself would carry its 0700 and stay skipped.)
-  rsudo "$OPS" 22 "install -d -m 0755 $c/src /srv/anvil-accept-bind; mv $c/f $c/src/f; mount --bind $c/src /srv/anvil-accept-bind" || return 1
+  rsudo "$OPS" 22 "install -d -m 0755 $c/src /opt/anvil-accept-bind; mv $c/f $c/src/f; mount --bind $c/src /opt/anvil-accept-bind" || return 1
   local rc=0
   { fs_check cis.toml ww-bind 3 && fs_has ww-bind reasons "world-writable bit on files"; } || { note "the bind-mounted file is not reported"; rc=1; }
-  rsudo "$OPS" 22 "umount /srv/anvil-accept-bind; rmdir /srv/anvil-accept-bind; rm -rf $c" || return 1
+  rsudo "$OPS" 22 "umount /opt/anvil-accept-bind; rmdir /opt/anvil-accept-bind; rm -rf $c" || return 1
   [[ $rc == 0 ]] || return 1
   fs_check cis.toml ww-end 0
 }

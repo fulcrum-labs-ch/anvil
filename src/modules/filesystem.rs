@@ -2245,6 +2245,11 @@ mod tests {
         let shm = format!("/dev/shm/anvil-fs-xdev-{}", std::process::id());
         let dev = |p: &str| fs::metadata(p).map(|m| m.dev()).ok();
         if fs::create_dir_all(format!("{shm}/closed")).is_err() || dev(&shm) == dev(&f.tree) {
+            // The Linux CI has one; there this must not pass by skipping.
+            assert!(
+                !cfg!(target_os = "linux") || std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "no second filesystem at /dev/shm on the Linux CI"
+            );
             eprintln!("skipping: /dev/shm is not a second filesystem here");
             let _ = fs::remove_dir_all(&shm);
             f.done();

@@ -325,8 +325,8 @@ anvil check -c $WORK/fullscan.toml               # exit 3, and no note about clo
 setfacl -m u:nobody:--x /opt/anvil-accept-closed # (installs acl if missing) check: exit 3, the ACL opens it
 setfacl -b …; chmod 0700 …
 install -d -m 0755 /opt/anvil-accept-closed/src  # f moved into it
-mount --bind /opt/anvil-accept-closed/src /srv/anvil-accept-bind   # check: exit 3, reachable at the open path
-umount /srv/anvil-accept-bind; rm -rf /opt/anvil-accept-closed     # check: exit 0
+mount --bind /opt/anvil-accept-closed/src /opt/anvil-accept-bind   # check: exit 3, reachable at the open path
+umount /opt/anvil-accept-bind; rm -rf /opt/anvil-accept-closed     # check: exit 0
 ```
 
 The bind mount uses an open directory below the closed one. A bind mount of

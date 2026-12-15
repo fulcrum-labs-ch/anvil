@@ -701,6 +701,7 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
 | Home swapped for a symlink | Needs a writable directory above the home. | Covered by skip rule 4, in apply and in rollback. The race itself was not run. |
 | Audits that read file modes only | A CIS-style `find -perm -0002` still lists files below closed directories. anvil says aligned, the audit says finding. The `NOTE:` count is close to the audit's number, not equal: `PRUNE` paths and other filesystems differ. | `scan_closed_dirs = true` scans as today, with today's scope (`PRUNE`, `-xdev`). `docs/04_modules.md` and the `report` docs say that the rule measures reachability. |
 | Files on another filesystem | `find / -xdev` never scanned them. | A system directory on its own filesystem is a start point since #110 and is scanned. Others: open question 3. |
+| **A start point that is not a local read-write filesystem** (#110) | A separate `/var` or `/srv` on NFS, a read-only filesystem or vfat (`/boot` on some images) is walked now; `find / -xdev` stayed out. There `chmod` fails behind `2>/dev/null \|\| true`: the module drifts on every `check`, and `suid` appends a state line for the same file on every `apply`. The home check has a rule for local filesystems; the scans have none. | **New**, not handled. `exclude_paths` or a shorter `scan_paths` on such a host. Open question 11. |
 | **Outside the scan scope** (#110) | A world-writable or set-id file below `/home`, `/mnt`, `/data` or any top-level directory not in `scan_paths` is not seen. | **New gap**, decided. `scan_paths` names more, `["/"]` the whole root filesystem. Open homes are counted on a `NOTE:` line. |
 
 ## Alternatives
@@ -778,19 +779,20 @@ Only a real host can show (steps to add to `scripts/acceptance.sh` and
 
 | Stage | Step |
 |---|---|
-| before step 4 | Create `anvil-accept-home` and `anvil-accept-home2` (one `useradd -m` call each) and set each home to `0755` (`useradd` makes it `0750`). Put `0666` files: one in the home, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one in `/opt`. The config has `check_home_dirs = true`. |
-| 4, after apply | Home is `750`. The home file, the `/opt` file and both names of the linked file lost `o+w`. The file in the `0700` directory is still `0666`. The state file holds `755 750 <uid> <inode> <home>`. `check` is aligned and prints a `NOTE:` with a count of at least 1. GNU `find` and `printf` semantics are confirmed here. |
-| 4 | A closed mount point of another filesystem (a tmpfs with mode `0700` on `/mnt/anvil-accept-dev`, standing in for `/boot/efi`): a `0666` file with two names below it is not changed and `check` is aligned (device guard). Two names, because a file with one link would be left alone with or without the guard. |
+| before step 4 | Create `anvil-accept-home` and `anvil-accept-home2` (one `useradd -m` call each) and set each home to `0755` (`useradd` makes it `0750`). Put `0666` files in scope: one in `/opt/anvil-accept-scan`, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one more in `/opt`. Out of scope (#110): a `0666` file and a set-id file in the test home, and a `0666` file on a tmpfs mounted on `/srv/anvil-accept-fs`. The config has `check_home_dirs = true`. |
+| 4, after apply | Home is `750`. The open file, the `/opt` file and both names of the linked file lost `o+w`. The file in the `0700` directory is still `0666`. The state file holds `755 750 <uid> <inode> <home>`. `check` is aligned and prints a `NOTE:` with a count of at least 1. GNU `find` and `printf` semantics are confirmed here. |
+| 4, scan scope (#110) | The `0666` file and the set-id file in the home, and the file on the tmpfs below `/srv`, are unchanged and `check` is aligned for `suid` and `filesystem`. With `scan_paths = ["/"]` in both sections `check` exits 3 and names both modules. With `scan_paths = ["/srv/anvil-accept-fs"]` the file on the tmpfs is reported: a start point on its own filesystem is scanned (`-xdev` per start point). |
+| 4 | A closed mount point of another filesystem (a tmpfs with mode `0700` on `/opt/anvil-accept-dev`, standing in for `/boot/efi`): a `0666` file with two names below it is not changed and `check` is aligned (device guard). Two names, because a file with one link would be left alone with or without the guard. |
 | 4 | The login account's home, set to `0755` with the fixtures (`useradd` makes it `0750`, and then the check could not fail), has no `g+w` or `o+rwx` after the apply and the next SSH command still works (StrictModes). |
 | 4 | Print the time of `check --only filesystem` (not asserted). |
 | 5, after reboot | Still aligned. |
-| 7, drift | `chmod 755` on the `0700` directory: `check` reports the world-writable reason; apply fixes the file. `chmod o+x` on the test home (`0751`): `check` reports the home; apply closes it; the state line is replaced by `751 750 …`, which a `755` could not show. |
+| 7, drift | `chmod o+x` on the test home and a config without `check_home_dirs`: `check` exits 0 and prints the `NOTE:` with the number of open homes (#110). Then `chmod 755` on the `0700` directory: `check` reports the world-writable reason; apply fixes the file. `chmod o+x` on the test home (`0751`): `check` reports the home; apply closes it; the state line is replaced by `751 750 …`, which a `755` could not show. |
 | 7 | Set `scan_closed_dirs = true` and put a new `0666` file in a `0700` directory: `check` reports it and prints no `NOTE:`. Set it back. |
 | 7 | `setfacl -m u:nobody:--x` on a `0700` directory with a `0666` file: the directory is no longer closed and the file is reported. |
-| 7 | `mount --bind` an open (`0755`) directory that lies below a `0700` directory, with a `0666` file, to `/mnt/anvil-accept-bind`: `check` reports the file; unmount. The source must be open: a `0700` source is `0700` at the mount point too and the file would stay skipped. |
+| 7 | `mount --bind` an open (`0755`) directory that lies below a `0700` directory, with a `0666` file, to `/opt/anvil-accept-bind`: `check` reports the file; unmount. The source must be open: a `0700` source is `0700` at the mount point too and the file would stay skipped. |
 | `--podman` | Unchanged steps must still pass: rootless containers start with closed homes. |
 | 9, rollback | Test home back to `0751`, the mode before anvil's last `chmod` (step 7); state file gone. A second test home that was set to `700` by hand after the apply is left at `700`. |
-| 10, clean up | `userdel -r` each test account, one call per login; remove the `/opt` and `/var/tmp` files and the tmpfs. |
+| 10, clean up | `userdel -r` each test account, one call per login; remove the `/opt` and `/var/tmp` files and both tmpfs mounts. |
 
 ## Implementation plan
 
@@ -904,13 +906,28 @@ breaks and one non-status marker in use already).
 10. **`suid` still walks its `exclude_paths`** and filters afterwards. A
    prune as in `filesystem` would save the walk. Recommended: a separate
    change.
+11. **Start points that are not local and writable** (NFS, read-only,
+   vfat): skip them like the home check does, with a note? See "Residual
+   risks". Recommended: yes, as its own change, after a host shows the
+   case; `/boot/efi` is not a start point, `/boot` on ext4 is the usual
+   layout.
+12. **A skipped start point prints nothing.** A host with `/opt` or `/srv`
+   moved behind a symlink loses that tree without a word; the operator
+   must name the real path. In `suid` a start point that is a regular file
+   was scanned before and is skipped now. Recommended: accept; a note per
+   skipped default (`/bin`, `/sbin`, `/lib`, `/lib64`) would print on
+   every Ubuntu host.
 
 ## Not verified
 
 - **The top-level layout of Ubuntu 26.04.** That `/bin`, `/sbin`, `/lib`
   and `/lib64` are symlinks into `/usr` is known from merged-`/usr`
   (Debian's `usrmerge`, required since Debian 12; Ubuntu installs have
-  been merged since 19.04). Not read on a 26.04 host for this change.
+  been merged by default since 19.04, per the main-inclusion report of
+  `usrmerge`, Launchpad bug 1906671). Launchpad bug 2070061 lists `lib32`,
+  `lib64` and `libx32` as symlinks into `usr/` next to an empty
+  `lib.usr-is-merged` directory on a current Ubuntu. Neither source is a
+  26.04 file list, and no 26.04 host was read for this change.
 - **`-xdev` per start point.** find(1) does not say in so many words that
   the device is taken anew for each start point. No unit test can prove
   it: the `stat` shim fakes devices for `stat` only. A test with two
