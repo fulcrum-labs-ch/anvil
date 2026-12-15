@@ -719,6 +719,7 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   (it ran first and allowed the old one).
 - `[suid]`: an allowlisted path that is a symlink also allows its target, so the sweep no longer strips sudo-rs on Ubuntu 26.04 (`/usr/bin/sudo` → `/usr/lib/cargo/bin/sudo`).
 - `[suid]`: the `su` that sudo-rs ships on Ubuntu 26.04 (`/usr/lib/cargo/bin/su`) is on the stock allowlist, so `check` no longer reports `suid` drifted after every sudo-rs upgrade. A copy already stripped stays stripped until the next sudo-rs upgrade restores it (#105).
+- `[suid]`: both sudo binaries of Ubuntu 26.04 are on the stock allowlist (`/usr/bin/sudo.ws` from `sudo`, `/usr/lib/cargo/bin/sudo` from `sudo-rs`), whichever one the `/usr/bin/sudo` alternative points at. The one not selected was reported as drift and stripped, every package upgrade restored it, and switching the alternative gave a sudo without its setuid bit. A copy already stripped stays stripped until the next upgrade of its package restores it.
 - `[github_runner]` rollback no longer ends with `FAILED: github runner
   services restored config did not validate or reload` after removing a
   runner: the reload guard now skips runners whose unit is gone.

@@ -39,6 +39,10 @@ pub const STATE_FILE: &str = "/var/lib/anvil/suid.state";
 pub const STOCK_ALLOWLIST: &[&str] = &[
     // --- setuid ---
     "/usr/bin/sudo",
+    // Ubuntu 26.04: /usr/bin/sudo is an alternatives link to one of these two;
+    // the other one is still a stock setuid file that upgrades restore.
+    "/usr/bin/sudo.ws",
+    "/usr/lib/cargo/bin/sudo",
     "/usr/bin/su",
     "/bin/su",
     // sudo-rs on Ubuntu 26.04 ships its own su; package upgrades restore the bit.
@@ -407,6 +411,19 @@ mod tests {
         let quoted = shell_escape(su);
         assert!(decl.render_probe().contains(&quoted), "probe allows {su}");
         assert!(decl.render_apply().contains(&quoted), "apply allows {su}");
+    }
+
+    #[test]
+    fn allowlist_keeps_both_stock_sudo_binaries() {
+        // Ubuntu 26.04: /usr/bin/sudo is an alternatives link to one of two
+        // setuid binaries, and the symlink step covers only the current one.
+        let decl = module(|_| {}).declaration();
+        for sudo in ["/usr/bin/sudo.ws", "/usr/lib/cargo/bin/sudo"] {
+            assert!(STOCK_ALLOWLIST.contains(&sudo), "{sudo} missing");
+            let quoted = shell_escape(sudo);
+            assert!(decl.render_probe().contains(&quoted), "probe allows {sudo}");
+            assert!(decl.render_apply().contains(&quoted), "apply allows {sudo}");
+        }
     }
 
     #[test]
