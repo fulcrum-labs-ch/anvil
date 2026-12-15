@@ -829,9 +829,9 @@ Only a real host can show (steps to add to `scripts/acceptance.sh` and
 
 | Stage | Step |
 |---|---|
-| before step 4 | Create `anvil-accept-home` and `anvil-accept-home2` (one `useradd -m` call each) and set each home to `0755` (`useradd` makes it `0750`). Put `0666` files in scope: one in `/opt/anvil-accept-scan`, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one more in `/opt`. Out of scope (#110): a `0666` file and a set-id file in the test home, and a `0666` file on a tmpfs mounted on `/srv/anvil-accept-fs`. The config has `check_home_dirs = true`. |
+| before step 4 | Create `anvil-accept-home` and `anvil-accept-home2` (one `useradd -m` call each) and set each home to `0755` (`useradd` makes it `0750`). Put `0666` files in scope: one in `/opt/anvil-accept-scan`, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one more in `/opt`. Out of scope (#110): a `0666` file and a set-id file in the test home, and a `0666` file on an ext4 loop mount on `/srv/anvil-accept-fs`. The config has `check_home_dirs = true`. |
 | 4, after apply | Home is `750`. The open file, the `/opt` file and both names of the linked file lost `o+w`. The file in the `0700` directory is still `0666`. The state file holds `755 750 <uid> <inode> <home>`. `check` is aligned and prints a `NOTE:` with a count of at least 1. GNU `find` and `printf` semantics are confirmed here. |
-| 4, scan scope (#110) | The `0666` file and the set-id file in the home, and the file on the tmpfs below `/srv`, are unchanged and `check` is aligned for `suid` and `filesystem`. With `scan_paths = ["/"]` in both sections `check` exits 3 and names both modules. With `scan_paths = ["/srv/anvil-accept-fs"]` the file on the tmpfs is reported: a start point on its own filesystem is scanned (`-xdev` per start point). |
+| 4, scan scope (#110) | The `0666` file and the set-id file in the home, and the file on the loop mount below `/srv`, are unchanged and `check` is aligned for `suid` and `filesystem`. With `scan_paths = ["/"]` in both sections `check` exits 3 and names both modules. With `/srv/anvil-accept-fs` in `scan_paths` the file there is reported: a start point on its own local filesystem is scanned (`-xdev` per start point). The closed tmpfs and a missing path in the same list are left out and counted on two `NOTE:` lines; with the file fixed, `check` is aligned although the tmpfs holds a `0666` file with two names. |
 | 4 | A closed mount point of another filesystem (a tmpfs with mode `0700` on `/opt/anvil-accept-dev`, standing in for `/boot/efi`): a `0666` file with two names below it is not changed and `check` is aligned (device guard). Two names, because a file with one link would be left alone with or without the guard. |
 | 4 | The login account's home, set to `0755` with the fixtures (`useradd` makes it `0750`, and then the check could not fail), has no `g+w` or `o+rwx` after the apply and the next SSH command still works (StrictModes). |
 | 4 | Print the time of `check --only filesystem` (not asserted). |
@@ -842,7 +842,7 @@ Only a real host can show (steps to add to `scripts/acceptance.sh` and
 | 7 | `mount --bind` an open (`0755`) directory that lies below a `0700` directory, with a `0666` file, to `/opt/anvil-accept-bind`: `check` reports the file; unmount. The source must be open: a `0700` source is `0700` at the mount point too and the file would stay skipped. |
 | `--podman` | Unchanged steps must still pass: rootless containers start with closed homes. |
 | 9, rollback | Test home back to `0751`, the mode before anvil's last `chmod` (step 7); state file gone. A second test home that was set to `700` by hand after the apply is left at `700`. |
-| 10, clean up | `userdel -r` each test account, one call per login; remove the `/opt` and `/var/tmp` files and both tmpfs mounts. |
+| 10, clean up | `userdel -r` each test account, one call per login; remove the `/opt` and `/var/tmp` files, both mounts and the image file. |
 
 ## Implementation plan
 

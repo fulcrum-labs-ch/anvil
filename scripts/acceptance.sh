@@ -1389,10 +1389,15 @@ install -d /opt/anvil-accept-dev
 mountpoint -q /opt/anvil-accept-dev || mount -t tmpfs -o mode=0700 tmpfs /opt/anvil-accept-dev
 : > /opt/anvil-accept-dev/a; chmod 0666 /opt/anvil-accept-dev/a
 ln -f /opt/anvil-accept-dev/a /opt/anvil-accept-dev/b
-# An open filesystem of its own below a start point: -xdev keeps the default
-# scan out of it; named in scan_paths (ownfs.toml) it is a start point.
+# An open local filesystem of its own below a start point (ext4 on a loop
+# device): -xdev keeps the default scan out of it; named in scan_paths
+# (ownfs.toml) it is a start point. A tmpfs would be left out as not local.
 install -d /srv/anvil-accept-fs
-mountpoint -q /srv/anvil-accept-fs || mount -t tmpfs -o mode=0755 tmpfs /srv/anvil-accept-fs
+if ! mountpoint -q /srv/anvil-accept-fs; then
+  truncate -s 16M /opt/anvil-accept-fs.img
+  mkfs.ext4 -q -F /opt/anvil-accept-fs.img
+  mount -o loop /opt/anvil-accept-fs.img /srv/anvil-accept-fs
+fi
 : > /srv/anvil-accept-fs/f; chmod 0666 /srv/anvil-accept-fs/f
 echo "  ww: fixtures in $s, $h, /opt, /var/tmp, /opt/anvil-accept-dev and /srv/anvil-accept-fs"
 EOF
@@ -1449,10 +1454,17 @@ ww_applied() {
     || { note "scan_paths = [\"/\"] does not report the 0666 and the set-id file in the home"; return 1; }
   rc=0; ff check -c "$WORK/cis.toml" --only suid --output json --timeout "$TIMEOUT" > "$WORK/suid-check.json" || rc=$?
   want_rc 0 "$rc" || { note "suid drifts on a set-id file outside its scope"; return 1; }
-  # A start point on its own filesystem is scanned: -xdev holds per start point.
+  # A start point on its own local filesystem is scanned: -xdev holds per start point.
   { fs_check ownfs.toml ww-ownfs 3 && fs_has ww-ownfs reasons "world-writable bit on files"; } \
     || { note "a start point that is its own filesystem is not scanned"; return 1; }
+  # ownfs.toml also names the closed tmpfs and a path that does not exist:
+  # both are left out and counted.
+  { fs_has ww-ownfs notes "1 start point(s) of scan_paths not on a local read-write filesystem; not scanned" \
+    && fs_has ww-ownfs notes "1 start point(s) of scan_paths missing, not a directory or behind a symlink; not scanned"; } \
+    || { note "no NOTE for the start points left out"; return 1; }
   rsudo "$OPS" 22 'chmod 0644 /srv/anvil-accept-fs/f' || return 1
+  # Aligned although the tmpfs holds a 0666 file with two names: as a
+  # scanned start point that would be drift.
   fs_check ownfs.toml ww-ownfs2 0
 }
 step "world-writable: homes 0750, open and linked files fixed, closed ones skipped and counted; scan scope" ww_applied
@@ -1994,6 +2006,7 @@ for m in /opt/anvil-accept-dev /srv/anvil-accept-fs; do
   if mountpoint -q "$m"; then umount "$m"; fi
   rmdir "$m" 2>/dev/null || true
 done
+rm -f /opt/anvil-accept-fs.img
 ! id anvil-accept-home >/dev/null 2>&1 && ! id anvil-accept-home2 >/dev/null 2>&1
 EOF
 )

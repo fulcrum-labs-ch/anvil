@@ -62,7 +62,7 @@ the environment.
 | `port.toml` | `cis.toml` plus `[sshd] port = 2222`. A full copy, because `profile` only works in the top-level file |
 | `fullscan.toml` | `cis.toml` plus `[filesystem] scan_closed_dirs = true` (#107). Only checked in step 7, never applied |
 | `wholedisk.toml` | `cis.toml` plus `scan_paths = ["/", "/home"]` in `[suid]` and `[filesystem]` (#110): the scope before the system-directory default, and `/home` also where it is its own filesystem. Only checked in step 4, never applied |
-| `ownfs.toml` | `cis.toml` plus `[filesystem] scan_paths = ["/srv/anvil-accept-fs"]` (#110): a start point that is its own filesystem. Only checked in step 4, never applied |
+| `ownfs.toml` | `cis.toml` plus `[filesystem] scan_paths = ["/srv/anvil-accept-fs", "/opt/anvil-accept-dev", "/opt/anvil-accept-gone"]` (#110): a start point that is its own local filesystem, a tmpfs and a missing path, which are left out and counted. Only checked in step 4, never applied |
 | `homes-off.toml` | `cis.toml` without `check_home_dirs` (#110): the default, which only counts open homes. Only checked in step 7, never applied |
 | `step1-no-sshd.toml` | `step1.toml` with its `[sshd]` section deleted (#39 section removal) |
 | `containers.toml` | `--containers` only: `[docker]` (default `iptables_off = true`) and one compose project, `accept`: `nginx:alpine` on `127.0.0.1:18080` and `0.0.0.0:18081`, with a named volume `data` |
@@ -199,7 +199,7 @@ chmod 0755 "$(getent passwd ops | cut -d: -f6)"        # the apply has to close 
 #   $s/closed/linked with a second name /var/tmp/anvil-accept-linked, and /opt/anvil-accept-ww
 #   out of scope (#110): ~home/open (0666) and ~home/setid (4755)
 #   tmpfs (mode 0700) on /opt/anvil-accept-dev with one 0666 file under two names
-#   tmpfs (mode 0755) on /srv/anvil-accept-fs with one 0666 file
+#   ext4 on a loop device (16M image /opt/anvil-accept-fs.img) on /srv/anvil-accept-fs with one 0666 file
 anvil apply -c $WORK/cis.toml --output json
 anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to change
 # after it, as root: both test homes 750; $s/open, /opt/anvil-accept-ww and both linked names 664;
@@ -210,8 +210,9 @@ anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to ch
 anvil check -c $WORK/cis.toml --only filesystem --output json   # exit 0, a note "… world-writable file(s) below closed directories; not checked"; its time is printed
 anvil check -c $WORK/wholedisk.toml --only suid,filesystem --output json   # exit 3: scan_paths = ["/", "/home"] reports the 0666 and the set-id file in the home
 anvil check -c $WORK/cis.toml --only suid --output json        # exit 0: the set-id file in the home is outside the scope
-anvil check -c $WORK/ownfs.toml --only filesystem --output json # exit 3: a start point on its own filesystem is scanned
-#   chmod 0644 /srv/anvil-accept-fs/f, then the same check: exit 0
+anvil check -c $WORK/ownfs.toml --only filesystem --output json # exit 3: a start point on its own local filesystem is scanned;
+#   two notes "1 start point(s) of scan_paths …": the tmpfs is not a local read-write filesystem, /opt/anvil-accept-gone is missing
+#   chmod 0644 /srv/anvil-accept-fs/f, then the same check: exit 0, although the tmpfs still holds a 0666 file with two names
 anvil score -c $WORK/cis.toml --output json      # prints the Lynis index
 anvil status -c $WORK/cis.toml   # deprecated; warns on stderr
 anvil report -c $WORK/cis.toml --check
@@ -243,12 +244,16 @@ anvil report -c $WORK/cis.toml --check
   Scan scope (#110): the scans start at system directories, so the scan
   fixtures lie in `/opt` and `/srv`. A `0666` file and a set-id file in a
   test home are left alone and not reported; `wholedisk.toml` reports
-  both. A tmpfs on `/srv/anvil-accept-fs` is not entered by the default scan
-  (`-xdev` below the start point `/srv`) and is scanned when `ownfs.toml`
-  names it: this is the run that shows `-xdev` holds per start point. Two
-  tmpfs mounts are added for this step (`/opt/anvil-accept-dev`,
-  `/srv/anvil-accept-fs`); a reboot drops them and step 10 removes the
-  directories.
+  both. An ext4 filesystem on a loop device at `/srv/anvil-accept-fs` is
+  not entered by the default scan (`-xdev` below the start point `/srv`)
+  and is scanned when `ownfs.toml` names it: this is the run that shows
+  `-xdev` holds per start point. The same fixture names the closed tmpfs
+  and a missing path as start points: both are left out and counted on
+  `NOTE:` lines, and the tmpfs is not scanned. Two mounts are added for
+  this step (a tmpfs on `/opt/anvil-accept-dev`, the loop mount on
+  `/srv/anvil-accept-fs` with its 16M image `/opt/anvil-accept-fs.img`,
+  made with `mkfs.ext4`); a reboot drops them and step 10 removes the
+  directories and the image.
 - **auditd:** installs `auditd` and writes `rules.d/99-anvil.rules`.
 - **fail2ban:** installs `fail2ban` and writes `jail.d/99-anvil.conf`.
 - **lynis:** installs `lynis`. `score` runs a full Lynis audit, which takes
@@ -569,7 +574,7 @@ anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to ch
 ssh ops@<host> sudo -n ufw delete allow 2222/tcp
 # as root: userdel -r for anvil-accept-home, then for anvil-accept-home2 (one login per call);
 #   rm -rf /opt/anvil-accept-ww /var/tmp/anvil-accept-linked /opt/anvil-accept-scan;
-#   umount and rmdir /opt/anvil-accept-dev and /srv/anvil-accept-fs
+#   umount and rmdir /opt/anvil-accept-dev and /srv/anvil-accept-fs; rm /opt/anvil-accept-fs.img
 ssh -S $WORK/lifeline.sock -O exit <host>        # at exit, when all gates passed
 ```
 
