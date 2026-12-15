@@ -1112,14 +1112,73 @@ fn check_times_each_probe_and_is_silent_without_a_terminal() {
     let out = run("timing-v", ok, &["-v"]);
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     let text = String::from_utf8_lossy(&out.stdout);
-    let took = text
-        .strip_prefix("== host 10.0.0.9 ==\n  sshd           ok (")
-        .and_then(|l| l.strip_suffix("s)\n"))
+    // Above the rows: the time the connection and the registry read took.
+    let rest = text
+        .strip_prefix("== host 10.0.0.9 ==\n  connect        ok (")
         .unwrap_or_else(|| panic!("{text}"));
-    let (whole, tenth) = took.split_once('.').unwrap_or_else(|| panic!("{text}"));
+    let (connect, rest) = rest
+        .split_once("s)\n  sshd           ok (")
+        .unwrap_or_else(|| panic!("{text}"));
+    let probe = rest
+        .strip_suffix("s)\n")
+        .unwrap_or_else(|| panic!("{text}"));
+    for took in [connect, probe] {
+        let (whole, tenth) = took.split_once('.').unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            whole.parse::<u64>().is_ok() && tenth.len() == 1 && tenth.parse::<u8>().is_ok(),
+            "{text}"
+        );
+    }
+    // A registry that cannot be read keeps its row; the step above it failed.
+    let unread = |t: &str, args: &[&str]| {
+        Command::new(bin())
+            .env("PATH", fake_ssh(t, "exit 1"))
+            .env("XDG_CONFIG_HOME", &home)
+            .env("FAKE_REGISTRY", "body")
+            .arg("check")
+            .args(args)
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap()
+    };
+    let plain = unread("timing-unread", &[]);
+    let plain = String::from_utf8_lossy(&plain.stdout);
+    let (head, rows) = plain.split_once('\n').unwrap_or_else(|| panic!("{plain}"));
     assert!(
-        whole.parse::<u64>().is_ok() && tenth.len() == 1 && tenth.parse::<u8>().is_ok(),
+        rows.starts_with("  registry       failed: could not read the registry: "),
+        "{plain}"
+    );
+    let out = unread("timing-unread-v", &["-v"]);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    // The same report, plus the step's line and the times.
+    let timeless: String = text
+        .lines()
+        .filter(|l| !l.starts_with("  connect        failed ("))
+        .map(|l| {
+            l.strip_suffix("s)")
+                .map_or(l, |l| l.rsplit_once(" (").unwrap().0)
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_eq!(timeless, plain, "{text}");
+    assert!(
+        text.starts_with(&format!("{head}\n  connect        failed (")),
         "{text}"
+    );
+    let out = unread("timing-unread-json", &["--output", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let registry = &v[0]["modules"][0];
+    assert_eq!(registry["module"], "registry", "{v}");
+    assert!(
+        registry["error"].is_string() && registry.get("probe_seconds").is_none(),
+        "{v}"
+    );
+    assert!(
+        v[0]["connect_seconds"].as_f64().is_some_and(|s| s >= 0.0),
+        "{v}"
     );
 
     // Machine formats: a number per module, also for a failed probe, and
@@ -1141,17 +1200,31 @@ fn check_times_each_probe_and_is_silent_without_a_terminal() {
             "{format} {status}"
         );
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let module = if format == "json" {
-            &v[0]["modules"][0]
-        } else {
-            &v["modules"][0]
-        };
+        let host = if format == "json" { &v[0] } else { &v };
+        // Per host: the connection and the registry read.
+        assert!(
+            host["connect_seconds"].as_f64().is_some_and(|s| s >= 0.0),
+            "{format} {status}: {v}"
+        );
+        let module = &host["modules"][0];
         assert_eq!(module["status"], status);
         assert!(
             module["probe_seconds"].as_f64().is_some_and(|s| s >= 0.0),
             "{format} {status}: {v}"
         );
     }
+
+    // `status` keeps its JSON: no times.
+    let out = Command::new(bin())
+        .env("PATH", fake_ssh("timing-status", ok))
+        .env("XDG_CONFIG_HOME", &home)
+        .args(["status", "--output", "json", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["modules"][0]["status"], "aligned");
+    assert!(v[0].get("connect_seconds").is_none(), "{v}");
 }
 
 #[test]
@@ -4957,6 +5030,12 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
         progress < text.find("== host 10.0.0.9 ==").unwrap(),
         "{text}"
     );
+    // Before the first module: the connection and the registry read.
+    let connect = text
+        .find("10.0.0.9: connect ... ok (")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(connect < progress, "{text}");
+    assert_eq!(text.matches("connect ... ").count(), 1, "{text}");
     // Plan probe + apply probe + flush re-probe (#90.12).
     assert_eq!(log, "list\nprobe\nprobe\nprobe\nrecord\n");
 
@@ -5078,7 +5157,10 @@ fn apply_at_a_terminal_asks_once_for_all_hosts_and_yes_never_removes() {
     assert_eq!(code, Some(0), "{text}");
     assert!(text.trim_end().ends_with("[]"), "{text}");
     // #110: no progress in a machine format, terminal or not.
-    assert!(!text.contains("sshd ... "), "{text}");
+    assert!(
+        !text.contains("sshd ... ") && !text.contains("connect ..."),
+        "{text}"
+    );
 }
 
 #[test]

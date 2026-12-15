@@ -1666,7 +1666,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
         .count();
     if let Some(plans) = &plans {
         for ((host, left), rows) in hosts.iter().zip(&lefts).zip(plans) {
-            eprint!("{}", plan_text(&host.address, Some(left), rows));
+            eprint!("{}", plan_text(&host.address, Some(left), rows, None));
         }
     }
     let removable_apps: usize = pending.iter().map(|(_, a)| a.len()).sum();
@@ -2273,8 +2273,18 @@ fn plan_text(
     host: &str,
     left: Option<&std::result::Result<Vec<Left>, String>>,
     rows: &[PlanRow],
+    connect: Option<Duration>,
 ) -> String {
     let mut s = format!("== host {host} ==\n");
+    // The time the connection and the registry read took (`check -v`).
+    if let Some(took) = connect {
+        let status = connect_status(left.is_none_or(|l| l.is_ok()));
+        s.push_str(&format!(
+            "  {:<14} {status} ({})\n",
+            "connect",
+            fmt_secs(took)
+        ));
+    }
     if let Some(l) = left {
         s.push_str(&left_text(l));
     }
@@ -2473,7 +2483,8 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
     if args.output == OutputFormat::Human {
         for (h, rows) in results.iter().zip(&plans) {
             // What apply would do with each module (#52).
-            print!("{}", plan_text(&h.host, h.left.as_ref(), rows));
+            let connect = h.connect.filter(|_| args.verbose);
+            print!("{}", plan_text(&h.host, h.left.as_ref(), rows, connect));
         }
     } else {
         let docs: Vec<serde_json::Value> = results
@@ -2495,7 +2506,11 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
                         v
                     })
                     .collect();
-                host_status_doc(h, modules)
+                let mut doc = host_status_doc(h, modules);
+                if let Some(took) = h.connect {
+                    doc["connect_seconds"] = json!(secs_ms(took));
+                }
+                doc
             })
             .collect();
         print_machine(args.output, &docs)?;
@@ -2761,6 +2776,8 @@ struct HostStatus {
     modules: Vec<(&'static str, ProbeOutcome)>,
     /// The time each module's probe took, in the order of `modules`.
     times: Vec<Duration>,
+    /// The time the connection and the registry read took, when it was read.
+    connect: Option<Duration>,
 }
 
 /// Whether the probes report progress on stderr (#110), and how. `None`:
@@ -2796,6 +2813,61 @@ fn secs_ms(d: Duration) -> f64 {
     d.as_millis() as f64 / 1000.0
 }
 
+/// One timed step. With `progress` (see [`progress_mode`]), `say` gets
+/// `start` when it begins and its status and time when it ends; with hosts
+/// at once, both as one line at the end.
+fn timed_step<T>(
+    start: String,
+    run: impl FnOnce() -> T,
+    status: impl FnOnce(&T) -> &'static str,
+    progress: Option<bool>,
+    say: &dyn Fn(&str),
+) -> (T, Duration) {
+    if progress == Some(true) {
+        say(&start);
+    }
+    let began = Instant::now();
+    let result = run();
+    let took = began.elapsed();
+    if let Some(live) = progress {
+        let done = format!("{} ({})\n", status(&result), fmt_secs(took));
+        say(&if live { done } else { start + &done });
+    }
+    (result, took)
+}
+
+/// How the step before the first module ended, in the progress line and the
+/// plan.
+fn connect_status(ok: bool) -> &'static str {
+    if ok {
+        "ok"
+    } else {
+        "failed"
+    }
+}
+
+/// The step before the first module (#110): `run` opens the connection and
+/// reads the registry. Named when it starts, so the wait does not look like
+/// a hang: with hosts at once in a line of its own, since the line that
+/// marks it comes only when it ends.
+fn connect_step<T, E>(
+    host: &str,
+    run: impl FnOnce() -> std::result::Result<T, E>,
+    progress: Option<bool>,
+    say: &dyn Fn(&str),
+) -> (std::result::Result<T, E>, Duration) {
+    if progress == Some(false) {
+        say(&format!("{host}: connect ...\n"));
+    }
+    timed_step(
+        format!("{host}: connect ... "),
+        run,
+        |r| connect_status(r.is_ok()),
+        progress,
+        say,
+    )
+}
+
 /// Probe one host's modules in order, one `run` each, timing every one.
 /// With `progress` (see [`progress_mode`]), `say` gets the text to show as
 /// it happens.
@@ -2809,17 +2881,13 @@ fn probe_modules(
     probes
         .iter()
         .map(|(id, script, local)| {
-            let start = format!("{host}: {id} ... ");
-            if progress == Some(true) {
-                say(&start);
-            }
-            let began = Instant::now();
-            let outcome = ProbeOutcome::from_run(run(script, *local));
-            let took = began.elapsed();
-            if let Some(live) = progress {
-                let done = format!("{} ({})\n", outcome.status(), fmt_secs(took));
-                say(&if live { done } else { start + &done });
-            }
+            let (outcome, took) = timed_step(
+                format!("{host}: {id} ... "),
+                || ProbeOutcome::from_run(run(script, *local)),
+                ProbeOutcome::status,
+                progress,
+                say,
+            );
             ((*id, outcome), took)
         })
         .unzip()
@@ -2846,7 +2914,16 @@ fn probe_fleet(
         })
         .collect();
     fanout(hosts, parallel, |host| {
-        let registry = plan.map(|c| read_registry(host, c, timeout.map(Duration::from_secs)));
+        let (registry, connect) = plan
+            .map(|c| {
+                connect_step(
+                    &host.address,
+                    || read_registry(host, c, timeout.map(Duration::from_secs)),
+                    progress,
+                    &to_stderr,
+                )
+            })
+            .unzip();
         let (modules, times) = probe_modules(
             &host.address,
             &probes,
@@ -2863,6 +2940,7 @@ fn probe_fleet(
             left: registry.map(|r| r.map(|(left, _)| left)),
             modules,
             times,
+            connect,
         }
     })
 }
@@ -5740,13 +5818,13 @@ mod tests {
         ];
         let left: std::result::Result<Vec<Left>, String> = Err("no\u{7}pe".into());
         assert_eq!(
-            super::plan_text("h1", Some(&left), &rows),
+            super::plan_text("h1", Some(&left), &rows, None),
             "== host h1 ==\n  registry       failed: could not read the registry: no?pe\n  \
              sshd           change\n      - a\n      - b\n  kernel         apply\n      \
              - not probed (--no-check)\n"
         );
         assert_eq!(
-            super::plan_text("h1", None, &[]),
+            super::plan_text("h1", None, &[], None),
             "== host h1 ==\n  (no implemented modules selected)\n"
         );
         let one = Ok(lc(&[], &[listed("kernel")], ""));
@@ -5769,8 +5847,19 @@ mod tests {
         row.details.clear();
         row.took = Some(Duration::from_millis(56_940));
         assert_eq!(
-            super::plan_text("h1", None, &[row]),
+            super::plan_text("h1", None, &[row], None),
             "== host h1 ==\n  filesystem     apply (56.9s)\n"
+        );
+        // The connection's time, when it is to be shown: above everything.
+        let took = Some(Duration::from_millis(1_940));
+        assert_eq!(
+            super::plan_text("h1", Some(&Ok(Vec::new())), &[], took),
+            "== host h1 ==\n  connect        ok (1.9s)\n  (no implemented modules selected)\n"
+        );
+        assert_eq!(
+            super::plan_text("h1", Some(&Err("no".into())), &[], took),
+            "== host h1 ==\n  connect        failed (1.9s)\n  registry       failed: could \
+             not read the registry: no\n  (no implemented modules selected)\n"
         );
         assert_eq!(super::fmt_secs(Duration::from_millis(1250)), "1.2s");
         assert_eq!(super::fmt_secs(Duration::ZERO), "0.0s");
@@ -5890,6 +5979,47 @@ mod tests {
         let (_, times) = super::probe_modules("h1", &probes, run, None, &say);
         assert!(said.borrow().is_empty());
         assert_eq!(times.len(), 3);
+    }
+
+    #[test]
+    fn the_connection_is_named_at_once_and_marked_with_its_time() {
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |s: &str| said.borrow_mut().push(s.to_string());
+        // What was shown before the step started, then its result.
+        let run = |r: std::result::Result<u8, String>| {
+            let n = said.borrow().len();
+            std::thread::sleep(Duration::from_millis(5));
+            r.map(|v| (v, n))
+        };
+        let time = |s: &str| -> String {
+            let (head, t) = s.rsplit_once(" (").expect(s);
+            let n = t.strip_suffix("s)\n").expect(s);
+            assert!(n.len() >= 3 && n.parse::<f64>().is_ok(), "{s}");
+            format!("{head} (T)\n")
+        };
+
+        // One host at a time: one line, begun before the step runs.
+        let (got, took) = super::connect_step("h1", || run(Ok(7)), Some(true), &say);
+        assert_eq!(got, Ok((7, 1)));
+        assert!(took >= Duration::from_millis(5), "{took:?}");
+        assert_eq!(said.borrow()[0], "h1: connect ... ");
+        assert_eq!(time(&said.borrow()[1]), "ok (T)\n");
+        assert_eq!(said.borrow().len(), 2);
+
+        // Hosts at once: a whole line at the start, another at the end.
+        said.borrow_mut().clear();
+        let (got, _) = super::connect_step("h1", || run(Err("no".into())), Some(false), &say);
+        assert_eq!(got, Err("no".into()));
+        assert_eq!(said.borrow()[0], "h1: connect ...\n");
+        assert_eq!(time(&said.borrow()[1]), "h1: connect ... failed (T)\n");
+        assert_eq!(said.borrow().len(), 2);
+
+        // No progress: nothing is said, the time is still taken.
+        said.borrow_mut().clear();
+        let (got, took) = super::connect_step("h1", || run(Ok(7)), None, &say);
+        assert_eq!(got, Ok((7, 0)));
+        assert!(took >= Duration::from_millis(5), "{took:?}");
+        assert!(said.borrow().is_empty());
     }
 
     #[test]
