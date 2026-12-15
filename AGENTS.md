@@ -180,8 +180,8 @@ To add a module: create `src/modules/<id>.rs` with a struct wrapping its
   `Box<dyn Error>`, mapped to exit codes there.
 - **Marker vocabulary** (`CHANGED:` / `DRIFTED:` / `OK:` / `FAILED:`) is defined
   once in `engine.rs` and parsed by the control plane — don't reword it.
-  `NOTE:` is a fifth marker and not a status: a probe says what it left out,
-  `check` shows the text, and no verdict depends on it.
+  `NOTE:` is no status: a probe says what it left out, `check` shows the
+  text, and no verdict depends on it.
 - **Plugin trust checks are mandatory** (`plugin.rs`, R93): names match
   `^[A-Za-z0-9_-]+$`, plugin files must be owned by the invoking user and not
   group/world-writable, symlinked paths are rejected, `{{VAR}}` substitutions
