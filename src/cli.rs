@@ -2973,7 +2973,8 @@ impl<'a> Steps<'a> {
         let (stop, ticks) = mpsc::channel::<()>();
         let result = std::thread::scope(|scope| {
             scope.spawn(move || {
-                while ticks.recv_timeout(TICK) == Err(mpsc::RecvTimeoutError::Timeout) {
+                // A pattern, not a comparison: no mutant of it can spin.
+                while let Err(mpsc::RecvTimeoutError::Timeout) = ticks.recv_timeout(TICK) {
                     self.draw("");
                 }
             });
