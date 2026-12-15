@@ -803,6 +803,26 @@ mod tests {
         ] {
             assert!(PRUNE.contains(&format!("-path '{dir}' ")), "{dir}");
         }
+        // Validation refuses a start point inside a tree of suid's list
+        // (config/mod.rs): every tree pruned here but /tmp and /var/tmp
+        // must be on it.
+        let pruned: Vec<String> = PRUNE
+            .split(" -o ")
+            .filter_map(|w| w.split("-path ").nth(1))
+            .map(|p| {
+                p.trim_end_matches(" \\) -prune -o")
+                    .trim_matches('\'')
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(pruned.len(), 14, "{pruned:?}");
+        for p in &pruned {
+            assert!(
+                crate::modules::suid::SCAN_PRUNE.contains(&p.as_str())
+                    || ["/tmp", "/var/tmp"].contains(&p.as_str()),
+                "{p}"
+            );
+        }
         // Both scans carry the prune.
         let apply = module(|_| {}).declaration().render_apply();
         assert!(apply.contains("-path /var/lib/docker"));
