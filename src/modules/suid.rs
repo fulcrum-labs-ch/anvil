@@ -21,7 +21,7 @@ use crate::config::schema::SuidSection;
 use crate::engine::{Declaration, ManagedCommand, MARK_CHANGED, MARK_FAILED, MARK_OK};
 use crate::escape::{shell_escape, shell_escape_join};
 
-use super::{scan_starts, Module};
+use super::{scan_note, scan_starts, Module};
 
 /// Directory holding anvil state (also used by the engine's manifests).
 const STATE_DIR: &str = "/var/lib/anvil";
@@ -124,8 +124,11 @@ impl SuidModule {
         // depends on state converge doesn't produce. The `{ … }` group is
         // purely read-only, so it is safe to reuse verbatim inside the probe's
         // `if` test.
+        // The note on start points left out comes first: it is also due on
+        // a host that has no state file yet.
         format!(
-            "[ -f {state} ] && {{\n{block}[ -z \"$__unexpected\" ]\n}}",
+            "{{\n{note}\n[ -f {state} ] && {{\n{block}[ -z \"$__unexpected\" ]\n}}\n}}",
+            note = scan_note("suid", &self.cfg.scan_paths),
             state = shell_escape(STATE_FILE),
             block = compute_block(&self.cfg),
         )
@@ -231,7 +234,7 @@ fn compute_block(cfg: &SuidSection) -> String {
     ));
 
     // Set-id binaries actually present under the scan roots. One `find` for
-    // all roots that are real directories; `-xdev` confines the walk from
+    // all roots `scan_starts` lets through; `-xdev` confines the walk from
     // each root to that root's own filesystem. Pseudo-filesystems and
     // container/snap image storage are pruned.
     if cfg.scan_paths.is_empty() {
@@ -303,6 +306,25 @@ mod tests {
         let apply = module(|_| {}).declaration().render_apply();
         assert!(apply.contains("chmod u-s,g-s"));
         assert!(apply.contains(STATE_FILE));
+    }
+
+    /// Where the tests build their trees: no symlink in the path, since a
+    /// start point behind one is left out (/tmp is a symlink on macOS).
+    fn scratch_base() -> String {
+        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        std::fs::canonicalize(base)
+            .expect("canonical scratch base")
+            .display()
+            .to_string()
+    }
+
+    /// `script` reading a mount table in `dir` that calls `/` a local
+    /// read-write filesystem, then `more` lines: no test reads the real one.
+    fn mounts(script: &str, dir: &str, more: &str) -> String {
+        let table = format!("{dir}/mounts");
+        std::fs::write(&table, format!("/dev/root / ext4 rw,relatime 0 0\n{more}"))
+            .expect("write mount table");
+        script.replace(&shell_escape(crate::modules::MOUNTS), &shell_escape(&table))
     }
 
     #[test]
@@ -397,7 +419,7 @@ mod tests {
         // layer's setuid sudo is skipped, a stray host setuid file is not.
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let root = format!("{base}/anvil-suid-ctrd-{}", std::process::id());
         let layer = format!(
             "{root}/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1/fs/usr/bin"
@@ -413,6 +435,7 @@ mod tests {
             shell_escape(&format!("{root}/var/lib/containerd"))
         );
         let block = compute_block(&module(|c| c.scan_paths = vec![root.clone()]).cfg);
+        let block = mounts(&block, &root, "");
         assert!(block.contains(&real), "containerd pruned:\n{block}");
         let out = Command::new("bash")
             .arg("-c")
@@ -534,7 +557,7 @@ mod tests {
             return;
         }
 
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let dir = format!("{base}/anvil-suid-rb-{n}");
         fs::create_dir_all(&dir).expect("mkdir scratch");
@@ -627,7 +650,7 @@ mod tests {
             return;
         }
 
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let dir = format!("{base}/anvil-suid-2sweep-{}", std::process::id());
         let _ = fs::remove_dir_all(&dir);
         let root = format!("{dir}/root");
@@ -671,7 +694,7 @@ mod tests {
             )
             .replace(&shell_escape(STATE_DIR), &shell_escape(&state_dir))
         };
-        let converge = redirect(m.converge());
+        let converge = mounts(&redirect(m.converge()), &dir, "");
         let rollback = redirect(m.rollback());
         let run = |script: &str| {
             let mut child = Command::new("bash")
@@ -732,7 +755,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let dir = format!("{base}/anvil-suid-link-{}", std::process::id());
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir scratch");
@@ -752,7 +775,10 @@ mod tests {
                 c.scan_paths = vec![root.clone()];
                 c.extra_whitelist = white;
             });
-            let script = format!("{}printf '%s' \"$__unexpected\"", compute_block(&m.cfg));
+            let script = format!(
+                "{}printf '%s' \"$__unexpected\"",
+                mounts(&compute_block(&m.cfg), &root, "")
+            );
             let out = Command::new("bash")
                 .arg("-c")
                 .arg(&script)
@@ -776,7 +802,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let root = format!("{base}/anvil-suid-starts-{}", std::process::id());
         let _ = fs::remove_dir_all(&root);
         // Hostile names: each start point is one word for the shell.
@@ -798,7 +824,7 @@ mod tests {
                 c.scan_paths = abs(scan);
                 c.exclude_paths = abs(exclude);
             });
-            let block = compute_block(&m.cfg);
+            let block = mounts(&compute_block(&m.cfg), &root, "");
             assert_eq!(block.matches("find ").count(), 1, "one find for all roots");
             let out = Command::new("bash")
                 .arg("-c")
@@ -819,7 +845,7 @@ mod tests {
         // Several roots in one find; the missing one and the symlink are
         // skipped without an error, and the link is not followed.
         assert_eq!(
-            found(&[a, "missing", "link", b], &[]),
+            found(&[a, "missing", "link", "link/sub", b], &[]),
             format!("{}\n{}", evil(b), evil(a))
         );
         // exclude_paths still filters by prefix.
@@ -827,6 +853,83 @@ mod tests {
         // No root left: no find, so nothing of the current directory.
         assert_eq!(found(&["missing", "link"], &[]), "");
         assert!(!std::path::Path::new(&format!("{root}/cwd/pwned")).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_start_point_off_a_local_filesystem_or_behind_a_symlink_is_left_out_and_counted() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let root = format!("{}/anvil-suid-local-{}", scratch_base(), std::process::id());
+        let _ = fs::remove_dir_all(&root);
+        for d in ["ok", "nfs", "ro", "real/sub"] {
+            fs::create_dir_all(format!("{root}/{d}")).expect("mkdir");
+            let f = format!("{root}/{d}/evil");
+            fs::write(&f, b"x").expect("write fixture");
+            if fs::set_permissions(&f, fs::Permissions::from_mode(0o4755)).is_err() {
+                eprintln!("skipping: setuid bits are refused here (RestrictSUIDSGID)");
+                return;
+            }
+        }
+        std::os::unix::fs::symlink(format!("{root}/real"), format!("{root}/link"))
+            .expect("symlink");
+        let table = format!(
+            "srv:/x {root}/nfs nfs4 rw,relatime 0 0\n/dev/b {root}/ro xfs ro,noatime 0 0\n"
+        );
+        let run = |script: String| {
+            let out = Command::new("bash")
+                .args([
+                    "-c",
+                    &format!("set -euo pipefail\n{}", mounts(&script, &root, &table)),
+                ])
+                .output()
+                .expect("run bash");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let m = module(|c| {
+            c.scan_paths = ["ok", "nfs", "ro", "link/sub", "opne"]
+                .iter()
+                .map(|p| format!("{root}/{p}"))
+                .collect();
+        });
+        // Detect and converge share this list: nothing off a local
+        // read-write filesystem or behind a symlink is found, so none of it
+        // is stripped or recorded.
+        assert_eq!(
+            run(format!(
+                "{}printf '%s' \"$__unexpected\"",
+                compute_block(&m.cfg)
+            )),
+            format!("{root}/ok/evil")
+        );
+        // The count comes before the state file is asked for: a host that
+        // was never swept gets it too.
+        let detect = m.detect().replace(
+            &shell_escape(STATE_FILE),
+            &shell_escape(&format!("{root}/no-state")),
+        );
+        assert_eq!(
+            run(format!("if {detect}; then echo ALIGNED; else echo DRIFT; fi")),
+            "NOTE: suid: 2 start point(s) of scan_paths not on a local read-write filesystem; not scanned\n\
+             NOTE: suid: 2 start point(s) of scan_paths missing, not a directory or behind a symlink; not scanned\n\
+             DRIFT\n"
+        );
+        // Built-in default entries (/bin is a symlink on merged-/usr) are
+        // not counted as missing; no start point, no count at all.
+        let default = module(|_| {}).detect();
+        assert!(default.contains("not on a local read-write filesystem"));
+        assert!(!default.contains("missing, not a directory"), "{default}");
+        assert!(!module(|c| c.scan_paths = Vec::new())
+            .detect()
+            .contains("NOTE:"));
+        assert!(!m.converge().contains("NOTE:"), "the probe says it once");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -840,7 +943,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
-        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let base = scratch_base();
         let dir = format!("{base}/anvil-suid-narrow-{}", std::process::id());
         let _ = fs::remove_dir_all(&dir);
         let (root, state_dir, bin) = (
@@ -891,7 +994,10 @@ mod tests {
         };
         let run = |script: String| {
             let out = Command::new("bash")
-                .args(["-c", &format!("set -euo pipefail\n{}", redirect(script))])
+                .args([
+                    "-c",
+                    &format!("set -euo pipefail\n{}", mounts(&redirect(script), &dir, "")),
+                ])
                 .env(
                     "PATH",
                     format!("{bin}:{}", std::env::var("PATH").unwrap_or_default()),
