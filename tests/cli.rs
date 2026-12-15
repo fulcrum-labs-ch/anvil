@@ -1023,6 +1023,66 @@ fn check_exits_3_on_drift_and_deprecated_status_exits_0() {
 }
 
 #[test]
+fn check_shows_notes_under_an_aligned_module_and_in_json() {
+    // A probe's `NOTE:` lines say what it left out. They are no verdict:
+    // the module stays aligned and check exits 0, but the text is shown.
+    let dir = tmpdir();
+    let cfg = dir.join("notes.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+            [host]
+            address = "10.0.0.9"
+            user = "admin"
+            [sshd]
+        "#,
+    )
+    .unwrap();
+    let body = "printf 'OK: aligned\\nNOTE: sshd: 3 thing(s) not checked\\033[2J\\n'\nexit 0";
+
+    let out = Command::new(bin())
+        .env("PATH", fake_ssh("notes-human", body))
+        .args(["check", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "a note is not drift");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("  sshd           ok\n      - note: sshd: 3 thing(s) not checked?[2J\n"),
+        "{text}"
+    );
+
+    for cmd in ["check", "status"] {
+        let out = Command::new(bin())
+            .env("PATH", fake_ssh(&format!("notes-{cmd}"), body))
+            .args([cmd, "--output", "json", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{cmd}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let module = &v[0]["modules"][0];
+        assert_eq!(module["status"], "aligned", "{cmd}");
+        assert_eq!(
+            module["notes"],
+            serde_json::json!(["sshd: 3 thing(s) not checked\u{1b}[2J"]),
+            "{cmd}"
+        );
+    }
+
+    // Without a note the key is absent.
+    let out = Command::new(bin())
+        .env("PATH", fake_ssh("notes-none", "echo 'OK: aligned'\nexit 0"))
+        .args(["check", "--output", "json", "-c"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v[0]["modules"][0].get("notes").is_none(), "{v}");
+}
+
+#[test]
 fn check_prints_the_plan_add_versus_change_from_the_registry() {
     // #52: check says what apply would do. A drifted module not recorded on
     // the host is `add`, a recorded one `change`; the reason follows.

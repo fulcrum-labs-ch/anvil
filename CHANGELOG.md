@@ -115,6 +115,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `check` shows a probe's `NOTE:` lines under the module's row, also when
+  the module is `ok`, and in JSON as `notes` (`check` and `status`). A
+  note says what a probe left out; it never changes a verdict or an exit
+  code. No module prints one yet (#107).
+
 - `[openbao]`: OpenBao from its pinned, SHA-256-verified release `.deb`, with
   Raft storage and a loopback listener meant for a `[caddy]` tailnet site.
   It starts only after its config validates and restarts (sealing it) only

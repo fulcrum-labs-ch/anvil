@@ -113,9 +113,12 @@ module (#52). Exit `3` on drift (including an app that
 | `ok` | aligned; apply changes nothing there (it may still refresh the module's registry record) |
 | `unknown` | the probe failed. If an earlier module is `add` or `change`, the row names it, since that change may fix it. A forecast, not a promise: apply probes the module again only if no earlier failure or safety gate skips it |
 
-Under each row: the probe's reasons, the packages the module installs, and
-for a changing module with managed files, `anvil diff --only <module>` with
-the same `-c` and `--host`.
+Under each row: the probe's reasons, its notes (`note: …`), the packages the
+module installs, and for a changing module with managed files,
+`anvil diff --only <module>` with the same `-c` and `--host`.
+A note says what a probe left out, for example how many files a scan
+skipped. It is shown under an `ok` row too and never changes the exit code.
+At most 20 notes per module are kept.
 Modules that left the config are listed above the plan, as described below.
 
 ```json
@@ -125,7 +128,9 @@ Modules that left the config are listed above the plan, as described below.
 ```
 
 `status` vocabulary (stable, for machines): `aligned`, `drifted`, `failed`. A
-`drifted` entry carries `reasons`; a `failed` entry carries `error`. `action`
+`drifted` entry carries `reasons`; a `failed` entry carries `error`. An
+`aligned` or `drifted` entry carries `notes` (a list of strings) when its
+probe printed any. `action`
 is the plan's word for the same row (`add`, `change`, `ok`, `unknown`). This
 matches `apply`/`rollback` in always emitting `status` — the one field a
 consumer reads for the outcome.
