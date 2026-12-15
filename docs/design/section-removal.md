@@ -409,7 +409,9 @@ or unreadable.
 
 Every command that connects reads `/var/lib/anvil/applied` with one read-only
 listing per host, in a step of its own before the probes. It does not depend
-on the probe phase, so `apply --no-check` reads it too.
+on the probe phase, so `apply --no-check` reads it too. The listing starts
+one `base64`, one `sha256sum` and one `grep` for the whole registry and one
+`cat` per stored script, not several processes per entry (#110).
 
 ```text
 == host 203.0.113.7 ==

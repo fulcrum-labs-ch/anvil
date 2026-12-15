@@ -646,57 +646,180 @@ fn run(id: &str, item: Option<&str>, hash: &str) -> String {
 /// is 1 when `rollback.sh` exists. Ends with [`DONE`]. A registry path that
 /// is there but not a plain directory fails: it is not a fresh host.
 pub fn render_list() -> String {
-    let mut s = prologue("list");
-    s.push_str(COMMITTED);
-    s.push_str(&format!(
-        "if [ -L \"$__d\" ] || {{ [ -e \"$__d\" ] && [ ! -d \"$__d\" ]; }}; then\n\
-         \x20 echo \"anvil: $__d is not a directory\" >&2\n\
-         \x20 exit 1\n\
-         fi\n\
-         if [ -d \"$__d\" ]; then\n\
-         \x20 # A glob that cannot read the directory expands to nothing:\n\
-         \x20 # make sure it can, so a failed read is never an empty registry.\n\
-         \x20 # Names readable but not searchable (mode 0400) would skip every entry.\n\
-         \x20 {{ [ -x \"$__d\" ] && ls -A -- \"$__d\" > /dev/null; }} || {{ echo \"anvil: cannot read $__d\" >&2; exit 1; }}\n\
-         # __read <dir>: its base64 name, meta, whether it has a script, hash.\n\
-         __read() {{\n\
-         \x20 __n=$(printf '%s' \"${{1##*/}}\" | base64 -w0)\n\
-         \x20 __m=-\n\
-         \x20 __r=0\n\
-         \x20 __h=-\n\
-         \x20 if [ ! -L \"$1\" ]; then\n\
-         \x20\x20 if [ -f \"$1/meta\" ] && [ ! -L \"$1/meta\" ] && [ -s \"$1/meta\" ]; then __m=$(base64 -w0 < \"$1/meta\"); fi\n\
-         \x20\x20 if [ -f \"$1/rollback.sh\" ] && [ ! -L \"$1/rollback.sh\" ]; then __r=1; fi\n\
-         \x20\x20 # The entry's hash, as the delete and forget steps take it.\n\
-         \x20\x20 __f=\"$1/rollback.sh\"\n\
-         \x20\x20 if [ ! -f \"$__f\" ] || [ -L \"$__f\" ]; then __f=\"$1/meta\"; fi\n\
-         \x20\x20 if [ -f \"$__f\" ] && [ ! -L \"$__f\" ]; then __h=$(__sum \"$__f\" \"$1\"); fi\n\
-         \x20 fi\n\
-         }}\n\
-         for __e in \"$__d\"/* \"$__d\"/.[!.]* \"$__d\"/..?*; do\n\
-         \x20 # A symlinked entry is listed but never read through.\n\
-         \x20 [ -d \"$__e\" ] || [ -L \"$__e\" ] || continue\n\
-         \x20 __read \"$__e\"\n\
-         \x20 __en=$__n\n\
-         \x20 printf 'entry %s %s %s %s\\n' \"$__n\" \"$__m\" \"$__r\" \"$__h\"\n\
-         \x20 # Items count only once their layout was committed (#51).\n\
-         \x20 if [ ! -L \"$__e\" ] && __committed \"$__e\" && {{ [ -e \"$__e/items\" ] || [ -L \"$__e/items\" ]; }}; then\n\
-         \x20\x20 {{ [ -d \"$__e/items\" ] && [ ! -L \"$__e/items\" ] && [ -r \"$__e/items\" ] && [ -x \"$__e/items\" ] \\\n\
-         \x20\x20\x20 && ls -A -- \"$__e/items\" > /dev/null; }} \\\n\
-         \x20\x20\x20 || {{ echo \"anvil: cannot read $__e/items\" >&2; exit 1; }}\n\
-         \x20\x20 for __i in \"$__e/items\"/* \"$__e/items\"/.[!.]* \"$__e/items\"/..?*; do\n\
-         \x20\x20\x20 [ -d \"$__i\" ] || [ -L \"$__i\" ] || continue\n\
-         \x20\x20\x20 __read \"$__i\"\n\
-         \x20\x20\x20 printf 'item %s %s %s %s %s\\n' \"$__en\" \"$__n\" \"$__m\" \"$__r\" \"$__h\"\n\
-         \x20\x20 done\n\
-         \x20 fi\n\
-         done\n\
-         fi\n\
-         printf '%s\\n' {done}\n",
-        done = shell_escape(DONE),
-    ));
-    s
+    format!(
+        "{}{COMMITTED}{LIST}printf '%s\\n' {}\n",
+        prologue("list"),
+        shell_escape(DONE)
+    )
 }
+
+/// The body of [`render_list`]. It collects every line first, then starts
+/// one `base64`, one `sha256sum` and one `grep` for all of them (#110): a
+/// process for each field of each entry took longer than the SSH login.
+/// What it prints is what a `base64` of each name and `meta` and a
+/// [`ENTRY_SUM`] of each entry print; a test holds it to that.
+const LIST: &str = r#"if [ -L "$__d" ] || { [ -e "$__d" ] && [ ! -d "$__d" ]; }; then
+  echo "anvil: $__d is not a directory" >&2
+  exit 1
+fi
+if [ -d "$__d" ]; then
+  # A glob that cannot read the directory expands to nothing:
+  # make sure it can, so a failed read is never an empty registry.
+  # Names readable but not searchable (mode 0400) would skip every entry.
+  { [ -x "$__d" ] && ls -A -- "$__d" > /dev/null; } || { echo "anvil: cannot read $__d" >&2; exit 1; }
+# The shell reads a small plain file itself, and one base64, sha256sum and
+# grep serve every entry: a process for each field of each entry made the
+# listing the slowest step before the first module (#110). Anything else (a
+# NUL, a control or non-ASCII byte, 4096 bytes or more) takes the plain
+# command, so no byte of the output depends on which way was taken.
+# __small <file>: __x is its text; 1 when the shell must not stand in for cat.
+__small() {
+  __x=
+  if IFS= read -r -d '' -n 4096 __x; then return 1; fi 2>/dev/null < "$1" || return 1
+  __plain "$__x"
+}
+# __plain <text>: printable ASCII, tabs and newlines only, so as many bytes as characters.
+__plain() { case $1 in *[![:ascii:]]*|*[![:print:]$'\t\n']*) return 1 ;; esac; }
+# __cat <file>: cat.
+__cat() { if __small "$1"; then printf '%s' "$__x"; else cat "$1"; fi; }
+__k=0
+__q=0
+# __read <dir> <kind> <entry>: one line, its base64 fields and hash still owed.
+__read() {
+  if __plain "${1##*/}"; then __Q[__q]=${1##*/}; __n=@$__q; __q=$((__q + 1))
+  else __n=$(printf '%s' "${1##*/}" | base64 -w0); fi
+  __m=-
+  __r=0
+  __f=
+  if [ ! -L "$1" ]; then
+   if [ -f "$1/meta" ] && [ ! -L "$1/meta" ] && [ -s "$1/meta" ]; then
+    if __small "$1/meta"; then __Q[__q]=$__x; __m=@$__q; __q=$((__q + 1))
+    else __m=$(base64 -w0 < "$1/meta"); fi
+   fi
+   if [ -f "$1/rollback.sh" ] && [ ! -L "$1/rollback.sh" ]; then __r=1; fi
+   # The entry's hash, as the delete and forget steps take it.
+   __f="$1/rollback.sh"
+   if [ ! -f "$__f" ] || [ -L "$__f" ]; then __f="$1/meta"; fi
+   if [ ! -f "$__f" ] || [ -L "$__f" ]; then __f=; fi
+  fi
+  __P[__k]=$2; __A[__k]=$3; __N[__k]=$__n; __M[__k]=$__m; __R[__k]=$__r; __F[__k]=$__f; __G[__k]=$1
+  __k=$((__k + 1))
+}
+__g=0
+for __e in "$__d"/* "$__d"/.[!.]* "$__d"/..?*; do
+  # A symlinked entry is listed but never read through.
+  [ -d "$__e" ] || [ -L "$__e" ] || continue
+  __C[__k]=
+  if [ ! -L "$__e" ] && [ -f "$__e/rollback.sh" ] && [ ! -L "$__e/rollback.sh" ]; then
+    __S[__g]=$__e/rollback.sh; __C[__k]=$__g; __g=$((__g + 1))
+  fi
+  __read "$__e" entry -
+done
+__ne=$__k
+# How often each script holds the line that commits its items: one count a
+# script, in their order. Fewer counts (a script grep cannot read) decide
+# nothing, and __committed asks for each entry.
+__j=0
+if [ "$__g" -gt 0 ]; then
+  for __c in $(grep -cxFh -- '# anvil-items: 1' "${__S[@]}" 2>/dev/null || true); do __T[__j]=$__c; __j=$((__j + 1)); done
+fi
+# __has <line>: __committed of that entry.
+__has() {
+  if [ -n "${__C[$1]}" ] && [ "$__j" -eq "$__g" ]; then [ "${__T[${__C[$1]}]}" != 0 ]
+  elif [ -z "${__C[$1]}" ] && __small "${__G[$1]}/meta"; then case $'\n'$__x$'\n' in *$'\n'items=1$'\n'*) ;; *) return 1 ;; esac
+  else __committed "${__G[$1]}"; fi
+}
+__s=0
+while [ "$__s" -lt "$__ne" ]; do
+  __e=${__G[__s]}
+  __I[__s]=$__k
+  # Items count only once their layout was committed (#51).
+  if [ ! -L "$__e" ] && __has "$__s" && { [ -e "$__e/items" ] || [ -L "$__e/items" ]; }; then
+   { [ -d "$__e/items" ] && [ ! -L "$__e/items" ] && [ -r "$__e/items" ] && [ -x "$__e/items" ] \
+    && ls -A -- "$__e/items" > /dev/null; } \
+    || { echo "anvil: cannot read $__e/items" >&2; exit 1; }
+   for __i in "$__e/items"/* "$__e/items"/.[!.]* "$__e/items"/..?*; do
+    [ -d "$__i" ] || [ -L "$__i" ] || continue
+    __read "$__i" item "${__N[__s]}"
+   done
+  fi
+  __s=$((__s + 1))
+done
+__I[__ne]=$__k
+# Every plain name and meta through one base64, each padded with NUL bytes
+# to whole groups of three: its characters are then its own, and only the
+# padding's "A" has to become "=".
+__all() {
+  __j=0
+  while [ "$__j" -lt "$__q" ]; do
+    printf '%s' "${__Q[__j]}"
+    case $(( ${#__Q[__j]} % 3 )) in 1) printf '\0\0' ;; 2) printf '\0' ;; esac
+    __j=$((__j + 1))
+  done
+}
+__B=
+[ "$__q" -eq 0 ] || __B=$(__all | base64 -w0)
+__j=0
+__o=0
+while [ "$__j" -lt "$__q" ]; do
+  __O[__j]=$__o
+  __o=$(( __o + (${#__Q[__j]} + 2) / 3 * 4 ))
+  __j=$((__j + 1))
+done
+[ "${#__B}" -eq "$__o" ] || { echo "anvil: the registry's base64 has the wrong length" >&2; exit 1; }
+# __b64 <field>: __o is the field, one that was queued cut out of the run.
+__b64() {
+  __o=$1
+  case $1 in @*) ;; *) return 0 ;; esac
+  __j=${1#@}
+  __o=${__B:${__O[__j]}:$(( (${#__Q[__j]} + 2) / 3 * 4 ))}
+  case $(( ${#__Q[__j]} % 3 )) in 1) __o=${__o%AA}== ;; 2) __o=${__o%A}= ;; esac
+}
+# __feed <line>: what the hash of that line is taken of, as __sum reads it.
+__feed() {
+  if [ "${__F[$1]}" = "${__G[$1]}/meta" ]; then __cat "${__F[$1]}" || true
+  else cat "${__F[$1]}" || true; __cat "${__G[$1]}/meta" 2>/dev/null || true; fi
+}
+# One sha256sum for up to 64 lines, each read through a pipe of its own.
+# The command that eval runs holds line numbers only.
+__j=0
+while [ "$__j" -lt "$__k" ]; do
+  __c=
+  __w=0
+  __s=$__j
+  while [ "$__j" -lt "$__k" ] && [ "$__w" -lt 64 ]; do
+    if [ -n "${__F[__j]}" ]; then __c="$__c <(__feed $__j)"; __w=$((__w + 1)); fi
+    __j=$((__j + 1))
+  done
+  [ -n "$__c" ] || continue
+  __sums=$(eval "sha256sum $__c")
+  for __h in $__sums; do
+    case $__h in /*) continue ;; esac
+    while [ -z "${__F[__s]}" ]; do __s=$((__s + 1)); done
+    __H[__s]=$__h
+    __s=$((__s + 1))
+    __w=$((__w - 1))
+  done
+  [ "$__w" -eq 0 ] || { echo "anvil: sha256sum left a registry entry without its hash" >&2; exit 1; }
+done
+# __line <line>: print it.
+__line() {
+  __b64 "${__N[$1]}"; __n=$__o
+  __b64 "${__M[$1]}"; __m=$__o
+  __h=-
+  [ -z "${__F[$1]}" ] || __h=${__H[$1]}
+  if [ "${__P[$1]}" = entry ]; then printf 'entry %s %s %s %s\n' "$__n" "$__m" "${__R[$1]}" "$__h"
+  else __b64 "${__A[$1]}"; printf 'item %s %s %s %s %s\n' "$__o" "$__n" "$__m" "${__R[$1]}" "$__h"; fi
+}
+__s=0
+while [ "$__s" -lt "$__ne" ]; do
+  __line "$__s"
+  __i=${__I[__s]}
+  while [ "$__i" -lt "${__I[__s + 1]}" ]; do __line "$__i"; __i=$((__i + 1)); done
+  __s=$((__s + 1))
+done
+fi
+"#;
 
 /// One entry as [`render_list`] reported it. Everything here came from the
 /// host: untrusted, for display and matching only.
@@ -1604,6 +1727,284 @@ mod tests {
         assert_ne!(bare, hash);
         on_host(&dir, "t1", &render_forget(&e.id, &bare));
         assert!(!dir.join("applied").join(&e.id).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The listing as it was before #110, a process for each field of each
+    /// entry: what the batched listing must still print, byte for byte.
+    const LIST_BEFORE: &str = include_str!("../tests/fixtures/registry_list_before_110.sh");
+
+    /// Whether a listing completed in `dir`, and what it printed.
+    fn listing(dir: &Path, script: &str, env: &[(&str, &str)]) -> (bool, String) {
+        use std::io::Write;
+        let mut c = std::process::Command::new("bash")
+            .arg("-s")
+            .env("ANVIL_STATE_DIR", dir)
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        c.stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = c.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    #[test]
+    fn the_listing_prints_what_it_printed_before_it_was_batched() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("anvil-list-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Ordinary entries: with a script, without one, and with items.
+        let part = |n: &str| Declaration::new("x").rollback_script(format!("echo {n}\n"));
+        let items = decl()
+            .item("project:a", part("a"))
+            .item("project:b", part("b"));
+        let mut other = Entry::new(&decl(), "app");
+        other.id = "other".into();
+        let entries = [
+            Entry::new(&items, "app"),
+            other,
+            Entry::new(&Declaration::new("hetzner").local(), "no-rollback"),
+        ];
+        let entries: Vec<&Entry> = entries.iter().collect();
+        on_host(&dir, "t1", &render_record(&entries, Path::new("h.toml")));
+        let a = dir.join("applied");
+        let put = |rel: &str, bytes: &[u8]| {
+            let p = a.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        let mkdir = |rel: &str| std::fs::create_dir_all(a.join(rel)).unwrap();
+        // Symlinks: an entry, a meta (alone and beside a script), a script,
+        // an item. None is read through, but the hash of a script takes the
+        // meta beside it as it is.
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(outside.join("items/61")).unwrap();
+        std::fs::write(outside.join("meta"), "version=9.9.9\nitems=1\n").unwrap();
+        std::fs::write(outside.join("rollback.sh"), "echo outside\n").unwrap();
+        symlink(&outside, a.join("linked")).unwrap();
+        mkdir("metalink/items/61");
+        symlink(outside.join("meta"), a.join("metalink/meta")).unwrap();
+        put("metalink-script/rollback.sh", b"echo y\n");
+        symlink(outside.join("meta"), a.join("metalink-script/meta")).unwrap();
+        put("scriptlink/meta", b"class=app\n");
+        symlink(
+            outside.join("rollback.sh"),
+            a.join("scriptlink/rollback.sh"),
+        )
+        .unwrap();
+        // Metas: empty, without a final newline, of every length modulo
+        // three, and with bytes the shell must not pass on itself.
+        put("empty-meta/meta", b"");
+        put("empty-meta-script/meta", b"");
+        put("empty-meta-script/rollback.sh", b"echo z\n");
+        put("no-newline/meta", b"class=app");
+        put("len1/meta", b"a");
+        put("len2/meta", b"ab");
+        put("len3/meta", b"abc");
+        put("nul/meta", b"class=app\0x\n");
+        put("nul/rollback.sh", b"echo\0 1\n");
+        put("utf8/meta", "config=h\u{e9}.toml\n".as_bytes());
+        put("utf8/rollback.sh", "echo \u{e9}\n".as_bytes());
+        put("not-utf8/meta", b"config=\xff\xfe\x80\n");
+        put("not-utf8/rollback.sh", b"echo \xff\n");
+        put("control/meta", b"a\x01b\x7fc\rd\x1b\n");
+        put("control/rollback.sh", b"echo \x01\x7f\n");
+        let every: Vec<u8> = (1..=255).collect();
+        put("every-byte/meta", &every);
+        put("every-byte/rollback.sh", &every);
+        put("shell/meta", b"x=\\n %s $(id) '\"\t*?[a]\n\n\n");
+        put("shell/rollback.sh", b"#!/bin/sh\n\\\\ %d * ? \n\n");
+        put(
+            "long/meta",
+            "owns=0123456789abcdef\n".repeat(400).as_bytes(),
+        );
+        put("script-only/rollback.sh", b"echo only\n");
+        // Names.
+        for name in [
+            "bare",
+            "evil\nentry x - 1",
+            "a b",
+            "-n",
+            ".retired",
+            "..x",
+            "@0",
+            "caf\u{e9}",
+            "*",
+            "a\\b",
+        ] {
+            mkdir(name);
+        }
+        // Not every file system takes these.
+        for name in [&b"not\xffutf8"[..], &b"c\x01\x7f"[..]] {
+            let _ = std::fs::create_dir(a.join(std::ffi::OsStr::from_bytes(name)));
+        }
+        put("not-a-dir", b"x");
+        // Items: committed by meta alone (one symlinked, one oddly named,
+        // one hidden, one a file), lines that only look like the commit,
+        // staged items, and a script that decides against its meta.
+        put("meta-items/meta", b"class=app\nitems=1\n");
+        put("meta-items/items/6162/meta", b"owns=x\n");
+        mkdir("meta-items/items/zz top");
+        mkdir("meta-items/items/.h");
+        put("meta-items/items/file", b"x");
+        symlink(&outside, a.join("meta-items/items/6c")).unwrap();
+        for (name, file, text) in [
+            ("almost-meta", "meta", &b"class=app\nxitems=1\n"[..]),
+            ("almost-script", "rollback.sh", b"# anvil-items: 1 \necho\n"),
+            ("nul-in-line", "meta", b"items=1\0\n"),
+            ("nul-before", "meta", b"a\0\nitems=1\n"),
+            ("last-line", "meta", b"x\nitems=1"),
+            ("staged", "meta", b"class=app\n"),
+            ("late-line", "rollback.sh", b"echo\n# anvil-items: 1\n"),
+        ] {
+            put(&format!("{name}/{file}"), text);
+            mkdir(&format!("{name}/items/61"));
+        }
+        put("script-decides/meta", b"items=1\n");
+        put("script-decides/rollback.sh", b"echo\n");
+        mkdir("script-decides/items/61");
+        // More hashes than one sha256sum takes.
+        for i in 0..70 {
+            put(&format!("many{i}/meta"), format!("n={i}\n").as_bytes());
+            if i % 3 != 0 {
+                put(
+                    &format!("many{i}/rollback.sh"),
+                    format!("echo {i}\n").as_bytes(),
+                );
+            }
+        }
+
+        let both = |env: &[(&str, &str)]| {
+            (
+                listing(&dir, LIST_BEFORE, env),
+                listing(&dir, &render_list(), env),
+            )
+        };
+        // The locale decides the order of the lines and what a character is.
+        for locale in ["C", "C.UTF-8", "en_US.UTF-8"] {
+            let (before, now) = both(&[("LC_ALL", locale)]);
+            assert!(completed(before.0, &before.1), "{locale}: {}", before.1);
+            assert_eq!(now, before, "{locale}");
+            let l = parse_listing(&now.1);
+            assert!(l.entries.len() >= 110, "{locale}: {}", l.entries.len());
+            let of = |id: &str| l.items_of(id).count();
+            // A symlinked meta and a line after a NUL commit items too.
+            let holding = [
+                "demo",
+                "meta-items",
+                "last-line",
+                "late-line",
+                "metalink",
+                "nul-before",
+            ];
+            assert_eq!(holding.map(of), [2, 4, 1, 1, 1, 1], "{locale}");
+            assert_eq!(l.items.len(), 10, "{locale}: only those hold items");
+        }
+        // What cannot be read fails as before, never a shorter listing. Root
+        // reads it anyway, so this needs an ordinary user.
+        let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+        if String::from_utf8_lossy(&uid.stdout).trim() != "0" {
+            let mode = |rel: &str, mode: u32| {
+                std::fs::set_permissions(a.join(rel), std::fs::Permissions::from_mode(mode))
+                    .unwrap()
+            };
+            for (rel, fails) in [
+                ("other/meta", true),
+                ("meta-items/items", true),
+                ("meta-items/items/6162/meta", true),
+                // An unreadable script was never a failure: its hash is
+                // taken of the meta alone, here as in the other steps.
+                ("other/rollback.sh", false),
+                ("demo/rollback.sh", false),
+            ] {
+                let was = std::fs::metadata(a.join(rel)).unwrap().permissions().mode();
+                mode(rel, 0o000);
+                let (before, now) = both(&[]);
+                mode(rel, was);
+                assert_eq!(completed(before.0, &before.1), !fails, "{rel}");
+                assert_eq!(now.0, before.0, "{rel}");
+                if !fails {
+                    assert_eq!(now, before, "{rel}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_listing_starts_no_process_for_each_field_of_an_entry() {
+        // #110: two base64, a grep, two cat, sha256sum and cut for each
+        // entry took longer than the SSH login before them.
+        let dir = std::env::temp_dir().join(format!("anvil-list-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let entries: Vec<Entry> = (0..30)
+            .map(|i| {
+                let d = Declaration::new(format!("module{i:02}"));
+                // Every fifth is local: meta only.
+                if i % 5 == 4 {
+                    Entry::new(&d.local(), "no-rollback")
+                } else {
+                    Entry::new(&d.rollback_script("echo undone\n"), "app")
+                }
+            })
+            .collect();
+        let refs: Vec<&Entry> = entries.iter().collect();
+        on_host(&dir, "t1", &render_record(&refs, Path::new("h.toml")));
+        // Each tool the listing may start, behind a shim that counts it.
+        let shims = dir.join("shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        let log = dir.join("started");
+        let tools = ["base64", "sha256sum", "grep", "cat", "cut", "ls"];
+        for tool in tools {
+            let real = std::process::Command::new("bash")
+                .args(["-c", &format!("command -v {tool}")])
+                .output()
+                .unwrap();
+            let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+            assert!(real.starts_with('/'), "{tool}: {real}");
+            let shim = shims.join(tool);
+            std::fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\necho {tool} >> {}\nexec {} \"$@\"\n",
+                    shell_escape(&log.to_string_lossy()),
+                    shell_escape(&real)
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            shims.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let (ok, out) = listing(&dir, &render_list(), &[("PATH", &path)]);
+        assert!(completed(ok, &out), "{out}");
+        let listed = parse_list(&out);
+        assert_eq!(listed.len(), 30);
+        assert!(listed.iter().all(|e| e.hash.is_some() && e.class.is_some()));
+        let started = std::fs::read_to_string(&log).unwrap();
+        let count = |tool: &str| started.lines().filter(|l| *l == tool).count();
+        // One run each for all entries; the shell cannot read a script
+        // whole without a process, so each script still costs one cat.
+        assert_eq!(
+            tools.map(count),
+            [1, 1, 1, 24, 0, 1],
+            "base64, sha256sum, grep, cat, cut, ls:\n{started}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
