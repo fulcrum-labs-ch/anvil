@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// CLI-boundary result: every command handler funnels its errors here and
 /// `main` maps them to an exit code. `Box<dyn Error>` so `AnvilError`, io,
@@ -337,8 +337,7 @@ pub struct CheckArgs {
     /// Config file to read (TOML).
     #[arg(short, long, default_value = DEFAULT_CONFIG)]
     pub config: PathBuf,
-    /// No effect: the plan always shows each module's reasons. Kept so
-    /// scripts that pass it keep working.
+    /// Also show the time each module's probe took.
     #[arg(short, long)]
     pub verbose: bool,
     /// Output format: human, json, or ndjson (one object per line).
@@ -1604,6 +1603,12 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             args.parallel,
             args.timeout,
             Some(&in_config),
+            progress_mode(
+                args.output,
+                stderr_is_terminal(),
+                args.parallel,
+                hosts.len(),
+            ),
         );
         let installs = installs_of(&modules);
         let diffable = diffable(&modules);
@@ -2274,7 +2279,10 @@ fn plan_text(
         s.push_str(&left_text(l));
     }
     for row in rows {
-        s.push_str(&format!("  {:<14} {}\n", row.module, row.action));
+        let took = row
+            .took
+            .map_or(String::new(), |t| format!(" ({})", fmt_secs(t)));
+        s.push_str(&format!("  {:<14} {}{took}\n", row.module, row.action));
         for d in &row.details {
             s.push_str(&format!("      - {d}\n"));
         }
@@ -2301,6 +2309,7 @@ fn unprobed_row(id: &str) -> PlanRow {
         module: id.to_string(),
         action: "apply",
         details: vec!["not probed (--no-check)".into()],
+        took: None,
     }
 }
 
@@ -2414,6 +2423,12 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         args.parallel,
         args.timeout,
         Some(&InConfig::of(&plan, &args.config)),
+        progress_mode(
+            args.output,
+            stderr_is_terminal(),
+            args.parallel,
+            hosts.len(),
+        ),
     );
     nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
@@ -2439,13 +2454,19 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
     let plans: Vec<Vec<PlanRow>> = results
         .iter()
         .map(|h| {
-            plan_rows(
+            let mut rows = plan_rows(
                 &h.modules,
                 h.recorded.as_ref(),
                 &installs,
                 &diffable,
                 &diff_target(&args.config, &h.host),
-            )
+            );
+            if args.verbose {
+                for (row, took) in rows.iter_mut().zip(&h.times) {
+                    row.took = Some(*took);
+                }
+            }
+            rows
         })
         .collect();
 
@@ -2463,8 +2484,10 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
                     .modules
                     .iter()
                     .zip(rows)
-                    .map(|((id, o), row)| {
+                    .zip(&h.times)
+                    .map(|(((id, o), row), took)| {
                         let mut v = probe_json(id, o);
+                        v["probe_seconds"] = json!(secs_ms(*took));
                         if let Some(i) = installs.get(*id) {
                             v["installs"] = json!(i);
                         }
@@ -2488,6 +2511,8 @@ struct PlanRow {
     action: &'static str,
     /// Lines shown under the row: the probe's reasons, then hints.
     details: Vec<String>,
+    /// The time its probe took, when it is to be shown (`check -v`).
+    took: Option<Duration>,
 }
 
 /// The plan for the modules in the selection, from their probe outcomes.
@@ -2545,6 +2570,7 @@ fn plan_rows(
                 module: id.to_string(),
                 action,
                 details,
+                took: None,
             }
         })
         .collect()
@@ -2674,6 +2700,15 @@ impl ProbeOutcome {
         }
     }
 
+    /// The `status` word, as the JSON and the progress lines say it.
+    fn status(&self) -> &'static str {
+        match self {
+            ProbeOutcome::Aligned(_) => "aligned",
+            ProbeOutcome::Drifted(..) => "drifted",
+            ProbeOutcome::Failed(_) => "failed",
+        }
+    }
+
     fn notes(&self) -> &[String] {
         match self {
             ProbeOutcome::Aligned(notes) | ProbeOutcome::Drifted(_, notes) => notes,
@@ -2705,13 +2740,12 @@ fn kept_notes(notes: Vec<String>) -> Vec<String> {
 /// (apply/rollback match); `reasons` carries the drift detail, only when
 /// drifted; `notes` only when the probe printed any.
 fn probe_json(id: &str, o: &ProbeOutcome) -> serde_json::Value {
-    let mut v = match o {
-        ProbeOutcome::Aligned(_) => json!({ "module": id, "status": "aligned" }),
-        ProbeOutcome::Drifted(reasons, _) => {
-            json!({ "module": id, "status": "drifted", "reasons": reasons })
-        }
-        ProbeOutcome::Failed(e) => json!({ "module": id, "status": "failed", "error": e }),
-    };
+    let mut v = json!({ "module": id, "status": o.status() });
+    match o {
+        ProbeOutcome::Aligned(_) => {}
+        ProbeOutcome::Drifted(reasons, _) => v["reasons"] = json!(reasons),
+        ProbeOutcome::Failed(e) => v["error"] = json!(e),
+    }
     if !o.notes().is_empty() {
         v["notes"] = json!(o.notes());
     }
@@ -2725,6 +2759,70 @@ struct HostStatus {
     /// Ids recorded on the host, when the registry was read.
     recorded: Option<BTreeSet<String>>,
     modules: Vec<(&'static str, ProbeOutcome)>,
+    /// The time each module's probe took, in the order of `modules`.
+    times: Vec<Duration>,
+}
+
+/// Whether the probes report progress on stderr (#110), and how. `None`:
+/// not at all, because the format is for machines or stderr is no terminal.
+/// `Some(true)`: hosts run one at a time, so a module is named when its
+/// probe starts and marked on the same line when it ends. `Some(false)`:
+/// hosts run at once, so each module is one whole line when it ends.
+fn progress_mode(
+    format: OutputFormat,
+    stderr_tty: bool,
+    parallel: u32,
+    hosts: usize,
+) -> Option<bool> {
+    (format == OutputFormat::Human && stderr_tty).then_some(parallel == 1 || hosts <= 1)
+}
+
+fn stderr_is_terminal() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+/// One write per text: stderr is unbuffered, so it shows at once.
+fn to_stderr(s: &str) {
+    eprint!("{s}");
+}
+
+/// A probe's time as people read it: `56.9s`.
+fn fmt_secs(d: Duration) -> String {
+    format!("{:.1}s", d.as_secs_f64())
+}
+
+/// A probe's time for JSON: seconds, to the millisecond.
+fn secs_ms(d: Duration) -> f64 {
+    d.as_millis() as f64 / 1000.0
+}
+
+/// Probe one host's modules in order, one `run` each, timing every one.
+/// With `progress` (see [`progress_mode`]), `say` gets the text to show as
+/// it happens.
+fn probe_modules(
+    host: &str,
+    probes: &[(&'static str, String, bool)],
+    run: impl Fn(&str, bool) -> crate::error::Result<ssh::RemoteOutput>,
+    progress: Option<bool>,
+    say: &dyn Fn(&str),
+) -> (Vec<(&'static str, ProbeOutcome)>, Vec<Duration>) {
+    probes
+        .iter()
+        .map(|(id, script, local)| {
+            let start = format!("{host}: {id} ... ");
+            if progress == Some(true) {
+                say(&start);
+            }
+            let began = Instant::now();
+            let outcome = ProbeOutcome::from_run(run(script, *local));
+            let took = began.elapsed();
+            if let Some(live) = progress {
+                let done = format!("{} ({})\n", outcome.status(), fmt_secs(took));
+                say(&if live { done } else { start + &done });
+            }
+            ((*id, outcome), took)
+        })
+        .unzip()
 }
 
 /// Probe every module on every host (shared by check, status and
@@ -2738,6 +2836,7 @@ fn probe_fleet(
     parallel: u32,
     timeout: Option<u64>,
     plan: Option<&InConfig>,
+    progress: Option<bool>,
 ) -> Vec<HostStatus> {
     let probes: Vec<(&'static str, String, bool)> = mods
         .iter()
@@ -2748,6 +2847,13 @@ fn probe_fleet(
         .collect();
     fanout(hosts, parallel, |host| {
         let registry = plan.map(|c| read_registry(host, c, timeout.map(Duration::from_secs)));
+        let (modules, times) = probe_modules(
+            &host.address,
+            &probes,
+            |script, local| exec_script(host, script, local, timeout.map(Duration::from_secs)),
+            progress,
+            &to_stderr,
+        );
         HostStatus {
             host: host.address.clone(),
             recorded: registry
@@ -2755,13 +2861,8 @@ fn probe_fleet(
                 .and_then(|r| r.as_ref().ok())
                 .map(|(_, ids)| ids.clone()),
             left: registry.map(|r| r.map(|(left, _)| left)),
-            modules: probes
-                .iter()
-                .map(|(id, script, local)| {
-                    let run = exec_script(host, script, *local, timeout.map(Duration::from_secs));
-                    (*id, ProbeOutcome::from_run(run))
-                })
-                .collect(),
+            modules,
+            times,
         }
     })
 }
@@ -2781,6 +2882,12 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
         args.parallel,
         args.timeout,
         Some(&InConfig::of(&plan, &args.config)),
+        progress_mode(
+            args.output,
+            stderr_is_terminal(),
+            args.parallel,
+            hosts.len(),
+        ),
     );
     nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
@@ -4233,7 +4340,7 @@ fn cmd_report(args: ReportArgs) -> Result<i32> {
     let mut failures = 0;
     if args.check {
         let hosts = args.host_filter.select(&cfg.hosts())?;
-        let results = probe_fleet(&hosts, &selected(&plan, &[]), 1, args.timeout, None);
+        let results = probe_fleet(&hosts, &selected(&plan, &[]), 1, args.timeout, None, None);
         for (i, m) in plan.modules.iter().enumerate() {
             let outcomes = || results.iter().map(|h| &h.modules[i].1);
             let state = if outcomes().any(|o| matches!(o, ProbeOutcome::Failed(_))) {
@@ -5627,6 +5734,7 @@ mod tests {
                 module: "sshd".into(),
                 action: "change",
                 details: vec!["a".into(), "b".into()],
+                took: None,
             },
             super::unprobed_row("kernel"),
         ];
@@ -5653,6 +5761,135 @@ mod tests {
             super::diff_target(Path::new("my c.toml"), "h'1"),
             " -c 'my c.toml' --host 'h'\\''1'"
         );
+    }
+
+    #[test]
+    fn a_plan_row_shows_its_probe_time_when_it_has_one() {
+        let mut row = super::unprobed_row("filesystem");
+        row.details.clear();
+        row.took = Some(Duration::from_millis(56_940));
+        assert_eq!(
+            super::plan_text("h1", None, &[row]),
+            "== host h1 ==\n  filesystem     apply (56.9s)\n"
+        );
+        assert_eq!(super::fmt_secs(Duration::from_millis(1250)), "1.2s");
+        assert_eq!(super::fmt_secs(Duration::ZERO), "0.0s");
+        assert_eq!(super::secs_ms(Duration::from_micros(56_912_345)), 56.912);
+    }
+
+    #[test]
+    fn progress_is_for_people_at_a_terminal() {
+        use super::progress_mode as mode;
+        // One host at a time: a module is named while its probe runs.
+        assert_eq!(mode(OutputFormat::Human, true, 1, 3), Some(true));
+        assert_eq!(mode(OutputFormat::Human, true, 0, 1), Some(true));
+        assert_eq!(mode(OutputFormat::Human, true, 4, 0), Some(true));
+        // Hosts at once: whole lines only.
+        assert_eq!(mode(OutputFormat::Human, true, 0, 2), Some(false));
+        assert_eq!(mode(OutputFormat::Human, true, 2, 2), Some(false));
+        // No terminal, or a machine reads: nothing.
+        assert_eq!(mode(OutputFormat::Human, false, 1, 1), None);
+        assert_eq!(mode(OutputFormat::Json, true, 1, 1), None);
+        assert_eq!(mode(OutputFormat::Ndjson, true, 1, 1), None);
+    }
+
+    #[test]
+    fn probes_are_timed_and_reported_one_by_one() {
+        let probes = vec![
+            ("sshd", "echo ok".to_string(), false),
+            ("kernel", "echo drift".to_string(), false),
+            ("hetzner", "boom".to_string(), true),
+        ];
+        let calls = std::cell::RefCell::new(Vec::new());
+        let said = std::cell::RefCell::new(Vec::new());
+        let run = |script: &str, local: bool| {
+            // What was shown before this probe started.
+            calls
+                .borrow_mut()
+                .push((script.to_string(), local, said.borrow().len()));
+            std::thread::sleep(Duration::from_millis(5));
+            match script {
+                "boom" => Err(AnvilError::Ssh("no".into())),
+                s => Ok(ssh::RemoteOutput {
+                    exit_code: Some(0),
+                    stdout: if s == "echo ok" {
+                        "OK: a\n"
+                    } else {
+                        "DRIFTED: r\n"
+                    }
+                    .into(),
+                    stderr: String::new(),
+                }),
+            }
+        };
+        let say = |s: &str| said.borrow_mut().push(s.to_string());
+        // A time in the shape `N.Ns` becomes `T`: the value is the clock's.
+        let shape = |said: &[String]| -> Vec<String> {
+            said.iter()
+                .map(|s| match s.rsplit_once(" (") {
+                    Some((head, t)) => {
+                        let n = t.strip_suffix("s)\n").expect(s);
+                        assert!(n.len() >= 3 && n.parse::<f64>().is_ok(), "{s}");
+                        format!("{head} (T)\n")
+                    }
+                    None => s.clone(),
+                })
+                .collect()
+        };
+
+        // One host at a time: named at the start, marked at the end.
+        let (modules, times) = super::probe_modules("h1", &probes, run, Some(true), &say);
+        let got: Vec<_> = modules.iter().map(|(id, o)| (*id, o.status())).collect();
+        assert_eq!(
+            got,
+            [
+                ("sshd", "aligned"),
+                ("kernel", "drifted"),
+                ("hetzner", "failed")
+            ]
+        );
+        assert_eq!(times.len(), 3);
+        assert!(
+            times.iter().all(|t| *t >= Duration::from_millis(5)),
+            "{times:?}"
+        );
+        assert_eq!(
+            shape(&said.borrow()),
+            [
+                "h1: sshd ... ",
+                "aligned (T)\n",
+                "h1: kernel ... ",
+                "drifted (T)\n",
+                "h1: hetzner ... ",
+                "failed (T)\n"
+            ]
+        );
+        assert_eq!(
+            *calls.borrow(),
+            [
+                ("echo ok".to_string(), false, 1),
+                ("echo drift".to_string(), false, 3),
+                ("boom".to_string(), true, 5)
+            ]
+        );
+
+        // Hosts at once: one whole line per module, when it ends.
+        said.borrow_mut().clear();
+        super::probe_modules("h1", &probes, run, Some(false), &say);
+        assert_eq!(
+            shape(&said.borrow()),
+            [
+                "h1: sshd ... aligned (T)\n",
+                "h1: kernel ... drifted (T)\n",
+                "h1: hetzner ... failed (T)\n"
+            ]
+        );
+
+        // No progress: nothing is said, the times are still taken.
+        said.borrow_mut().clear();
+        let (_, times) = super::probe_modules("h1", &probes, run, None, &say);
+        assert!(said.borrow().is_empty());
+        assert_eq!(times.len(), 3);
     }
 
     #[test]

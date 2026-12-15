@@ -132,6 +132,14 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `check`, `status` and the plan an interactive `apply` shows first name
+  each module on stderr when its probe starts and mark it when it ends
+  (`10.0.0.9: filesystem ... drifted (56.9s)`), so a long scan no longer
+  looks frozen. Only when stderr is a terminal and the output is `human`:
+  pipes, `--output json` and `ndjson` get the same bytes as before.
+  `check -v` adds each probe's time to its row of the plan, and the JSON of
+  `check` carries it per module as `probe_seconds` (#110).
+
 - `check` shows a probe's `NOTE:` lines under the module's row, also when
   the module is `ok`, and in JSON as `notes` (`check` and `status`). A
   note says what a probe left out; it never changes a verdict or an exit
