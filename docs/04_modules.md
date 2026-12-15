@@ -146,6 +146,7 @@ These constraints are **hard edges** that no `order_override` or
   `scan_paths` names it; `["/"]` scans the whole root filesystem. With `check_home_dirs`,
   home directories of local users lose group-write and all "other" access
   (`0755` to `0750`); homes it cannot judge safely are skipped and counted.
+  Without it the open homes are only counted on a `NOTE:` line.
 - **packages** — apt install/purge with a dpkg lock timeout; each package's
   state verified afterwards.
 - **updates** — unattended-upgrades via `99-anvil*` drop-ins under

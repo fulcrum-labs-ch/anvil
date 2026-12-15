@@ -8,7 +8,8 @@
 //! it. World-writable directories gain the sticky bit; the world-writable bit
 //! is cleared from regular files (both scans skip and count what lies below
 //! a directory only its owner can enter, unless `scan_closed_dirs`); homes of
-//! local users are closed to group-write and "other" (`check_home_dirs`);
+//! local users are closed to group-write and "other" (`check_home_dirs`;
+//! without it the open ones are only counted on a `NOTE:` line);
 //! and (optionally) AIDE is installed and its baseline database initialized.
 //! The config-derived values that reach remote bash are `scan_paths` and
 //! `exclude_paths`, both through `shell_escape`.
@@ -423,15 +424,7 @@ fn home_fns() -> String {
 /// changes immediately before the `chmod`, replacing an earlier line for the
 /// same home; a converged home is never recorded.
 fn home_command() -> ManagedCommand {
-    let detect = r#"{
-@fns@__bad=0; __skip=
-while IFS=' ' read -r __u __m __i __h; do
-  if [ "$__u" = S ]; then __skip="$__skip$__m"; continue; fi
-  [ $(( 0$__m & 027 )) -eq 0 ] || __bad=1
-done < <(__anvil_fs_homes)
-__anvil_fs_home_note "$__skip"
-[ "$__bad" = 0 ]
-}"#;
+    let detect = home_detect(r#"[ "$__bad" = 0 ]"#);
     let converge = r#"@fns@mkdir -p @state_dir@
 while IFS=' ' read -r __u __m __i __h; do
   [ "$__u" != S ] || continue
@@ -455,8 +448,39 @@ done < <(__anvil_fs_homes)"#;
     };
     ManagedCommand::new(
         "no group-write or other access to home directories",
-        fill(detect),
+        detect,
         fill(converge),
+    )
+}
+
+/// The read-only half of the home check: count the covered homes that are
+/// open (`$__bad`), print the note for the skipped ones, then `verdict`.
+/// The one snippet behind [`home_command`] and [`home_report_command`].
+fn home_detect(verdict: &str) -> String {
+    r#"{
+@fns@__bad=0; __skip=
+while IFS=' ' read -r __u __m __i __h; do
+  if [ "$__u" = S ]; then __skip="$__skip$__m"; continue; fi
+  [ $(( 0$__m & 027 )) -eq 0 ] || __bad=$((__bad + 1))
+done < <(__anvil_fs_homes)
+__anvil_fs_home_note "$__skip"
+@verdict@
+}"#
+    .replace("@fns@", &home_fns())
+    .replace("@verdict@", verdict)
+}
+
+/// `check_home_dirs = false` (#110): homes lie outside the scans, so the
+/// open ones are counted on a `NOTE:` line. Never drift: the detect is
+/// always converged and nothing is changed or recorded.
+fn home_report_command() -> ManagedCommand {
+    ManagedCommand::new(
+        "count home directories open to group-write or other users",
+        home_detect(&format!(
+            r#"[ "$__bad" = 0 ] || printf '{MARK_NOTE} filesystem: %d home(s) open to group-write or to other users; check_home_dirs = true closes them
+' "$__bad""#
+        )),
+        ":",
     )
 }
 
@@ -536,9 +560,11 @@ impl Module for FilesystemModule {
             decl = decl.command_file("/etc/fstab");
             decl = decl.rollback_script(tmp_rollback());
         }
-        if self.cfg.check_home_dirs {
-            decl = decl.command(home_command());
-        }
+        decl = decl.command(if self.cfg.check_home_dirs {
+            home_command()
+        } else {
+            home_report_command()
+        });
         if self.cfg.check_sticky_bits {
             decl = decl.command(sticky_command(&self.cfg));
         }
@@ -2393,6 +2419,96 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    // --- open homes are reported when the check is off (#110) -----------------
+
+    #[test]
+    fn open_homes_are_counted_and_never_closed_when_the_check_is_off() {
+        let f = fix("report");
+        let t = &f.tree;
+        f.home("root", 0o700, 0);
+        f.home("home/alice", 0o755, 1000);
+        f.home("home/bob", 0o750, 1001);
+        f.home("home/carol", 0o770, 1002);
+        f.home("nfs/n1", 0o755, 1003);
+        f.put(
+            "passwd",
+            &format!(
+                "root:x:0:0:root:{t}/root:/bin/bash\n\
+                 alice:x:1000:1000::{t}/home/alice:/bin/bash\n\
+                 bob:x:1001:1001::{t}/home/bob:/bin/bash\n\
+                 carol:x:1002:1002::{t}/home/carol:/bin/bash\n\
+                 n1:x:1003:1003::{t}/nfs/n1:/bin/bash\n"
+            ),
+        );
+        f.put(
+            "mounts",
+            &format!("{ROOT_FS}srv:/export {t}/nfs/n1 nfs4 rw 0 0\n"),
+        );
+        let cmd = home_report_command();
+        let run = || {
+            let (ok, out, err) = f.bash(
+                "-c",
+                &format!("if {}; then echo ALIGNED; else echo DRIFT; fi", cmd.detect),
+            );
+            assert!(ok, "{out}{err}");
+            out.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        let skipped = "NOTE: filesystem: 1 home(s) not checked: 1 not on a local filesystem";
+        let open = "NOTE: filesystem: 2 home(s) open to group-write or to other users; check_home_dirs = true closes them";
+        // Information only: the count, and always converged.
+        assert_eq!(run(), [skipped, open, "ALIGNED"]);
+        let (ok, out, err) = f.bash("-c", &cmd.converge);
+        assert!(ok && out.is_empty(), "{out}{err}");
+        assert_eq!(f.mode("home/alice"), 0o755);
+        assert_eq!(f.mode("home/carol"), 0o770);
+        assert_eq!(f.state(), "", "no state file");
+        assert_eq!(run(), [skipped, open, "ALIGNED"]);
+        // No covered home open: no such line.
+        f.chmod_abs(&format!("{t}/home/alice"), 0o750);
+        f.chmod_abs(&format!("{t}/home/carol"), 0o700);
+        assert_eq!(run(), [skipped, "ALIGNED"]);
+        f.done();
+    }
+
+    #[test]
+    fn the_home_report_shares_the_detect_of_the_home_check_and_changes_nothing() {
+        let (check, report) = (home_command(), home_report_command());
+        // One snippet up to the verdict: the two cannot cover different
+        // homes, and neither looks up a home that is not local.
+        let shape = home_detect("VERDICT");
+        let (head, tail) = shape.split_once("VERDICT").expect("verdict slot");
+        assert!(head.contains(&home_fns()) && head.contains("< <(__anvil_fs_homes)"));
+        for c in [&check, &report] {
+            assert!(c.detect.starts_with(head) && c.detect.ends_with(tail));
+        }
+        assert_eq!(
+            check.detect,
+            shape.replace("VERDICT", r#"[ "$__bad" = 0 ]"#)
+        );
+        assert!(report
+            .detect
+            .contains(r#"[ "$__bad" = 0 ] || printf 'NOTE: filesystem: %d home(s) open"#));
+        assert_eq!(report.converge, ":");
+        assert_ne!(report.describe, check.describe);
+        // The default module reports; with the check on nothing is added.
+        let state = shell_escape(HOMES_STATE_FILE);
+        let d = module(|_| {}).declaration();
+        let at: Vec<&str> = d.commands.iter().map(|c| c.describe.as_str()).collect();
+        assert_eq!(at.len(), 4, "{at:?}");
+        assert_eq!(at[1], report.describe);
+        assert_eq!(d.commands[1].detect, report.detect);
+        for script in [d.render_probe(), d.render_apply()] {
+            assert!(!script.contains("chmod g-w,o-rwx") && !script.contains(&state));
+            assert!(script.contains("check_home_dirs = true closes them"));
+        }
+        let on = module(|c| c.check_home_dirs = true).declaration();
+        assert!(on.commands.iter().all(|c| c.describe != report.describe));
+        assert!(!on
+            .render_probe()
+            .contains("check_home_dirs = true closes them"));
+        assert_eq!(on.commands[1].detect, check.detect);
     }
 
     #[test]

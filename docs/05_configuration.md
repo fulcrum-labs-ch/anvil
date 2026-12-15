@@ -395,7 +395,7 @@ No fields. Installs Lynis; the `score` command runs the audit.
 | `scan_closed_dirs` | `false` (the two scans skip what lies below a closed directory; see below) |
 | `scan_paths` | `["/etc", "/usr", "/opt", "/var", "/srv", "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64"]` (where the two scans start; see below) |
 | `exclude_paths` | `[]` (paths the two scans leave out, with everything below) |
-| `check_home_dirs` | `false` (`true` in the `init --full` template; see below) |
+| `check_home_dirs` | `false` (open homes are only counted; `true` in the `init --full` template; see below) |
 | `aide_baseline` | `false` (install AIDE + initialize baseline) |
 
 The two scans (`check_sticky_bits`, `check_world_writable`) measure what
@@ -428,7 +428,13 @@ as anvil did before. `/tmp`, `/var/tmp`, the pseudo-filesystems and the
 container stores stay out with any value. `/root` is a start point, but it
 is a closed directory: what lies below it is skipped and counted.
 
-`check_home_dirs` removes the group-write bit and every bit for "other" from
+Homes are outside the scans, so the module looks at the home directories
+themselves. With `check_home_dirs = false` (the default) `check` prints how
+many homes of local users are open to group-write or to other users, on a
+`NOTE:` line. That is information: it is never drift, the exit code stays
+`0`, and `apply` changes no home.
+
+`check_home_dirs = true` removes the group-write bit and every bit for "other" from
 the home directories of local users: `0755` becomes `0750`, `0711` becomes
 `0710`, `0750` and `0700` stay. Only the home directory itself is changed,
 and no bit is ever added.

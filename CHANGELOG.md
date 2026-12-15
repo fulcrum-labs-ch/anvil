@@ -140,6 +140,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
     new fields: normalized absolute paths (no `.`, `..`, `//` or trailing
     `/`). A relative entry was passed to `find` as written and is an error
     now.
+- `[filesystem]`: with `check_home_dirs` off (the default), `check` prints
+  how many home directories of local users are open to group-write or to
+  other users, on a `NOTE:` line. Information only: no drift, no change of
+  the exit code, and `apply` changes no home. `check_home_dirs = true`
+  works as before (#110).
 
 - `[filesystem]`: the world-writable and sticky-bit scans no longer report
   or change what lies below a **closed** directory, one that neither its

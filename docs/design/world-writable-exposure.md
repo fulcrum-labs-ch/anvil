@@ -434,6 +434,11 @@ A covered home must have no group-write bit and no bit for "other":
 
 Only the home directory itself. Nothing below it is touched.
 
+With the check off (the default) the detect still runs, as a report (#110,
+"Scan scope"): the same selection, the same skip rules, the same test of
+the mode. It counts the open homes on a `NOTE:` line and is always
+converged. Nothing is changed and no state file is written.
+
 This is not a CIS claim. CIS benchmarks have a control on home directory
 modes; its Ubuntu text was not read, and the review recalls that it selects
 accounts by login shell, not by UID. A CIS scan can fail on homes while
