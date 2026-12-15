@@ -477,8 +477,9 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
   and drifted modules. `check` prints them under the module row, also when
   the action is `ok`. JSON gains `"notes": [...]`, only when not empty.
 - A note is text from a host or a plugin. It passes through `inert(…, 200)`
-  like a drift reason (`src/cli.rs`), and at most 20 notes per module are
-  kept; the rest become one line "and N more".
+  like a drift reason (`src/cli.rs`). The first 20 notes of a module are
+  kept, each cut to 200 characters, also in JSON; the rest become one line
+  "and N more".
 - AGENTS.md names four markers. Step 1 adds `NOTE:` there as a non-status
   marker.
 - `status` shares the probes. Its human output prints no reasons today and
@@ -670,7 +671,7 @@ For the operator. Each has a recommendation; none was assumed silently.
 
 Settled since the first version: the default of `check_home_dirs`
 (decided: `false` in the code), a strict mode (decided:
-`scan_closed_dirs`), and the fifth marker (the review found no parser that
+`scan_closed_dirs`), and the `NOTE:` marker (the review found no parser that
 breaks and one non-status marker in use already).
 
 1. **Is a jump of the skipped count drift?** It needs a stored baseline, and

@@ -1271,6 +1271,25 @@ mod tests {
             std::os::unix::fs::symlink(format!("{t}/{moved}2"), format!("{t}/{moved}"))
                 .expect("symlink");
         }
+        // The line of the swapped home names the link itself (its inode and
+        // mode), so that only rule 5 stands between it and a chmod that
+        // would follow the link.
+        let link = fs::symlink_metadata(format!("{t}/swapped")).expect("lstat");
+        {
+            use std::os::unix::fs::MetadataExt;
+            f.put(
+                "state/homes",
+                &f.state().replace(
+                    &format!("755 750 1011 {} {t}/swapped\n", f.inode("swapped2")),
+                    &format!(
+                        "700 {:o} 1011 {} {t}/swapped\n",
+                        link.mode() & 0o7777,
+                        link.ino()
+                    ),
+                ),
+            );
+        }
+        assert!(f.state().contains(&format!("700 7")), "{}", f.state());
         // And one whose chmod fails (an immutable home).
         f.fail_chmod("stuck");
 
