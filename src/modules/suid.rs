@@ -5,7 +5,8 @@
 //! (`chmod u-s,g-s`), and persist a state file so drift can be detected.
 //!
 //! Safety net: before any bit is stripped, each victim's current octal mode and
-//! path are recorded (`stat -c '%a %n'`) into the state file (mode 0600). After
+//! path are recorded (`stat -c '%a %n'`) into the state file (mode 0600), unless
+//! that line is already there (a strip that failed is not recorded again). After
 //! the sweep, if `/usr/bin/sudo` exists but has lost its setuid bit, every
 //! recorded mode is restored from the state file and the apply fails loudly —
 //! a sweep must never leave the operator locked out.
@@ -146,7 +147,8 @@ impl SuidModule {
              if [ -n \"$__unexpected\" ]; then\n\
              \x20 printf '%s\\n' \"$__unexpected\" | while IFS= read -r __b; do\n\
              \x20\x20 [ -n \"$__b\" ] || continue\n\
-             \x20\x20 stat -c '%a %n' -- \"$__b\" >> {state} 2>/dev/null || true\n\
+             \x20\x20 __r=\"$(stat -c '%a %n' -- \"$__b\" 2>/dev/null || true)\"\n\
+             \x20\x20 if [ -n \"$__r\" ] && ! grep -qxF -e \"$__r\" {state}; then printf '%s\\n' \"$__r\" >> {state}; fi\n\
              \x20\x20 chmod u-s,g-s -- \"$__b\" 2>/dev/null || true\n\
              \x20 done\n\
              fi\n\
@@ -744,6 +746,35 @@ mod tests {
         for p in abc.iter().chain(std::iter::once(&d)) {
             assert_eq!(mode_of(p), 0o4755, "rollback restored {p}");
         }
+
+        // A strip that fails (a file that cannot take the chmod) is recorded
+        // once, however often apply runs: the state file does not grow, and
+        // rollback counts each file once.
+        let state_file = format!("{state_dir}/suid.state");
+        let shim = format!("{bin}/chmod");
+        fs::write(
+            &shim,
+            "#!/bin/sh\ncase \"$1\" in u-s,g-s) exit 1 ;; esac\nexec /bin/chmod \"$@\"\n",
+        )
+        .expect("write chmod shim");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
+        for _ in 0..3 {
+            run(&converge);
+        }
+        let once = |state: &str| {
+            for p in abc.iter().chain(std::iter::once(&d)) {
+                assert_eq!(state.matches(&format!("4755 {p}\n")).count(), 1, "{state}");
+            }
+        };
+        once(&fs::read_to_string(&state_file).expect("state"));
+        assert_eq!(mode_of(&d), 0o4755, "the strip failed");
+        // The record still comes before a strip that works.
+        fs::remove_file(&shim).expect("drop chmod shim");
+        run(&converge);
+        assert_eq!(mode_of(&d), 0o755);
+        once(&fs::read_to_string(&state_file).expect("state"));
+        run(&rollback);
+        assert_eq!(mode_of(&d), 0o4755, "rollback restored d");
         let _ = fs::remove_dir_all(&dir);
     }
 
