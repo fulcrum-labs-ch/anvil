@@ -399,7 +399,8 @@ and no bit is ever added.
   `root` when its home is `/root`. System accounts are not covered.
 - A home is left alone, and counted in a `NOTE:` line of `check`, when its
   path is not a plain absolute path (`/`, relative, a `.` or `..` part, a
-  doubled or trailing slash), when two covered accounts share it, when it is
+  doubled or trailing slash, a space or tab at the end), when two covered
+  accounts share it, when it is
   not on a local read-write filesystem (`ext2`, `ext3`, `ext4`, `xfs`,
   `btrfs`, `zfs`, `f2fs`; an NFS or autofs home is not even looked up), when
   a directory above it is a symlink, not owned by root or writable by group

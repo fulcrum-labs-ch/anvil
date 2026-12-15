@@ -304,7 +304,7 @@ __anvil_fs_parents() {
 }
 __anvil_fs_homes() {
   local k u h s su sm si
-  awk -F: -v defs=@login_defs@ 'BEGIN { min = 1000; max = 60000; while ((getline l < defs) > 0) { split(l, a, " "); if (a[2] ~ /^[0-9]+$/) { if (a[1] == "UID_MIN") min = a[2] + 0; if (a[1] == "UID_MAX") max = a[2] + 0 } } } $3 ~ /^[0-9]+$/ && (($3 + 0 >= min && $3 + 0 <= max) || ($1 == "root" && $3 + 0 == 0 && $6 == "/root")) { if (!($6 in c)) order[++n] = $6; c[$6]++; uid[$6] = $3 + 0 } END { for (i = 1; i <= n; i++) { h = order[i]; if (h == "/" || h !~ /^\// || h ~ /\/\// || h ~ /\/$/ || h ~ /\/\.\.?(\/|$)/) print "S 1"; else if (c[h] > 1) print "S 2"; else print "C " uid[h] " " h } }' @passwd@ 2>/dev/null |
+  awk -F: -v defs=@login_defs@ 'BEGIN { min = 1000; max = 60000; while ((getline l < defs) > 0) { split(l, a, " "); if (a[2] ~ /^[0-9]+$/) { if (a[1] == "UID_MIN") min = a[2] + 0; if (a[1] == "UID_MAX") max = a[2] + 0 } } } $3 ~ /^[0-9]+$/ && (($3 + 0 >= min && $3 + 0 <= max) || ($1 == "root" && $3 + 0 == 0 && $6 == "/root")) { if (!($6 in c)) order[++n] = $6; c[$6]++; uid[$6] = $3 + 0 } END { for (i = 1; i <= n; i++) { h = order[i]; if (h == "/" || h !~ /^\// || h ~ /\/\// || h ~ /\/$/ || h ~ /[ \t]$/ || h ~ /\/\.\.?(\/|$)/) print "S 1"; else if (c[h] > 1) print "S 2"; else print "C " uid[h] " " h } }' @passwd@ 2>/dev/null |
   while IFS=' ' read -r k u h; do
     if [ "$k" = S ]; then printf 'S %s\n' "$u"; continue; fi
     __anvil_fs_local "$h" || { printf 'S 3\n'; continue; }
@@ -550,8 +550,9 @@ mod tests {
             .expect("drop-in removal");
         let reload = rb.find("systemctl daemon-reload").expect("daemon-reload");
         assert!(rm < reload, "remove, then reload:\n{rb}");
-        assert!(rb.contains("CHANGED:") && rb.contains("OK:"));
-        assert!(!tmp_rollback().contains("FAILED:"));
+        let tmp = tmp_rollback();
+        assert!(tmp.contains("CHANGED:") && tmp.contains("OK:"));
+        assert!(!tmp.contains("FAILED:"));
         let off = module(|c| c.tmp_noexec = false)
             .declaration()
             .render_rollback();
@@ -878,6 +879,20 @@ mod tests {
             self.bash("-c", &home_rollback())
         }
 
+        /// A `chmod` shim that fails for the home `rel` (an immutable home).
+        fn fail_chmod(&self, rel: &str) {
+            let shim = format!("{}/bin/chmod", self.dir);
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in *'{}/{rel}') exit 1 ;; esac\nexec /bin/chmod \"$@\"\n",
+                    self.tree
+                ),
+            )
+            .expect("write chmod shim");
+            self.chmod_abs(&shim, 0o755);
+        }
+
         fn done(self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
@@ -908,6 +923,7 @@ mod tests {
         // Skipped, by rule.
         f.home("home/dots", 0o755, 1011);
         f.home("home/slash", 0o755, 1012);
+        f.home("home/trail", 0o755, 1022);
         f.home("home/shared", 0o755, 1003);
         f.home("nfs/n1", 0o755, 1017);
         fs::create_dir_all(format!("{t}/auto")).expect("mkdir");
@@ -947,6 +963,7 @@ mod tests {
                  r3:x:1011:1011::{t}/home/../home/dots:/bin/bash\n\
                  r4:x:1012:1012::{t}/home/slash/:/bin/bash\n\
                  r5:x:1013:1013:::\n\
+                 r6:x:1022:1022::{t}/home/trail :/bin/bash\n\
                  own:x:1014:1014::{t}/own/h:/bin/bash\n\
                  gw:x:1015:1015::{t}/gw/h:/bin/bash\n\
                  pl:x:1016:1016::{t}/plink/h:/bin/bash\n\
@@ -969,7 +986,7 @@ mod tests {
                  /dev/sdc1 {t}/home ext4 rw,relatime 0 0\n"
             ),
         );
-        let note = "NOTE: filesystem: 17 home(s) not checked: 5 with an unusable path, \
+        let note = "NOTE: filesystem: 18 home(s) not checked: 6 with an unusable path, \
                     1 shared, 4 not on a local filesystem, 3 below an unsafe directory, \
                     2 missing or not a directory, 1 not owned by its account, 1 unreadable";
 
@@ -992,6 +1009,8 @@ mod tests {
             "nobody",
             "home/dots",
             "home/slash",
+            // Named with a trailing space in passwd: not this directory.
+            "home/trail",
             "home/shared",
             "nfs/n1",
             "ro/r1",
@@ -1110,12 +1129,8 @@ mod tests {
             ),
         );
         let cmd = home_command();
-        for script in [
-            format!("if {}; then :; fi", cmd.detect),
-            cmd.converge.clone(),
-            home_rollback(),
-        ] {
-            let (ok, out, trace) = f.bash("-xc", &script);
+        let witness = |script: &str| {
+            let (ok, out, trace) = f.bash("-xc", script);
             assert!(ok, "{out}{trace}");
             // The control: the local home is stat-ed, so the trace does show paths.
             assert!(trace.contains(&format!("' -- {t}/ok\n")), "{trace}");
@@ -1129,14 +1144,33 @@ mod tests {
                     );
                 }
             }
-        }
+            trace
+        };
+        witness(&format!("if {}; then :; fi", cmd.detect));
+        witness(&cmd.converge);
+        assert_eq!(f.mode("ok"), 0o750, "closed by converge");
         assert_eq!(f.mode("nfs/n1"), 0o755);
         assert_eq!(f.mode("ro/r1"), 0o755);
-        assert_eq!(
-            f.mode("ok"),
-            0o755,
-            "closed by converge, restored by rollback"
+
+        // Rollback: a line for the NFS home, as if it had been local when
+        // anvil closed it. Owner, inode and mode match, so only the
+        // mount-table test keeps the rollback off it.
+        f.chmod_abs(&format!("{t}/nfs/n1"), 0o750);
+        f.put(
+            "state/homes",
+            &format!(
+                "{}755 750 1000 {} {t}/nfs/n1\n",
+                f.state(),
+                f.inode("nfs/n1")
+            ),
         );
+        let trace = witness(&home_rollback());
+        assert!(
+            trace.contains(&format!("__anvil_fs_local {t}/nfs/n1\n")),
+            "the rollback did read the line: {trace}"
+        );
+        assert_eq!(f.mode("nfs/n1"), 0o750, "the rollback leaves it alone");
+        assert_eq!(f.mode("ok"), 0o755, "restored by rollback");
         // No mount table, or none that names `/`: nothing counts as local.
         f.chmod_abs(&format!("{t}/ok"), 0o755);
         f.put("mounts", "");
@@ -1204,10 +1238,15 @@ mod tests {
             f.home(n, 0o755, 1000 + i as u32);
             passwd.push_str(&format!("{n}:x:{}:1::{t}/{n}:/bin/sh\n", 1000 + i));
         }
+        f.home("par/h", 0o755, 1010);
+        f.home("swapped", 0o755, 1011);
+        passwd.push_str(&format!(
+            "p:x:1010:1::{t}/par/h:/bin/sh\ns:x:1011:1::{t}/swapped:/bin/sh\n"
+        ));
         f.put("passwd", &passwd);
         f.put("mounts", ROOT_FS);
         assert!(f.converge().0);
-        assert_eq!(f.state().lines().count(), 6);
+        assert_eq!(f.state().lines().count(), 8);
 
         // The owner closed it further; another inode; another owner; a home
         // that has left the local filesystems since.
@@ -1224,15 +1263,16 @@ mod tests {
             "mounts",
             &format!("{ROOT_FS}srv:/x {t}/moved nfs4 rw 0 0\n"),
         );
-        // And one whose chmod fails (an immutable home): a chmod shim.
-        fs::write(
-            format!("{}/bin/chmod", f.dir),
-            format!(
-                "#!/bin/sh\ncase \"$*\" in *'{t}/stuck') exit 1 ;; esac\nexec /bin/chmod \"$@\"\n"
-            ),
-        )
-        .expect("write chmod shim");
-        f.chmod_abs(&format!("{}/bin/chmod", f.dir), 0o755);
+        // A parent, and a home, swapped for a symlink since (rules 4 and 5).
+        // Each link leads to the same directory, so owner, inode and mode
+        // still match: only those two rules stop the chmod.
+        for moved in ["par", "swapped"] {
+            fs::rename(format!("{t}/{moved}"), format!("{t}/{moved}2")).expect("rename");
+            std::os::unix::fs::symlink(format!("{t}/{moved}2"), format!("{t}/{moved}"))
+                .expect("symlink");
+        }
+        // And one whose chmod fails (an immutable home).
+        f.fail_chmod("stuck");
 
         let (ok, out, _) = f.rollback();
         assert!(!ok, "a failed restore fails the rollback:\n{out}");
@@ -1243,7 +1283,14 @@ mod tests {
         assert!(!out.contains("CHANGED:") && !out.contains("OK:"), "{out}");
         assert_eq!(f.mode("back"), 0o755, "restored");
         assert_eq!(f.mode("tighter"), 0o700, "the owner's mode stays");
-        for n in ["recreated", "chowned", "stuck", "moved"] {
+        for n in [
+            "recreated",
+            "chowned",
+            "stuck",
+            "moved",
+            "par2/h",
+            "swapped2",
+        ] {
             assert_eq!(f.mode(n), 0o750, "{n} is left alone");
         }
         // Only the failed home stays recorded, so a later rollback retries it.
@@ -1279,6 +1326,44 @@ mod tests {
             "OK: filesystem restored no home mode, left 1 alone"
         );
         assert!(!std::path::Path::new(&format!("{}/state/homes", f.dir)).exists());
+        f.done();
+    }
+
+    #[test]
+    fn a_home_that_cannot_be_closed_fails_the_converge() {
+        let f = fix("immutable");
+        let t = &f.tree;
+        f.home("stuck", 0o755, 1000);
+        f.home("later", 0o755, 1001);
+        f.put(
+            "passwd",
+            &format!("a:x:1000:1::{t}/stuck:/bin/sh\nb:x:1001:1::{t}/later:/bin/sh\n"),
+        );
+        f.put("mounts", ROOT_FS);
+        f.fail_chmod("stuck");
+        let (ok, out, err) = f.converge();
+        assert!(!ok, "{out}{err}");
+        assert_eq!(
+            out.trim(),
+            format!("FAILED: filesystem could not close the home {t}/stuck")
+        );
+        // The step stops there: nothing after the failed home is changed.
+        assert_eq!(f.mode("stuck"), 0o755);
+        assert_eq!(f.mode("later"), 0o755);
+        // It was recorded before the chmod. Its mode is not the mode anvil
+        // meant to set, so a rollback leaves it alone and drops the line.
+        assert_eq!(
+            f.state(),
+            format!("755 750 1000 {} {t}/stuck\n", f.inode("stuck"))
+        );
+        fs::remove_file(format!("{}/bin/chmod", f.dir)).expect("rm chmod shim");
+        let (ok, out, _) = f.rollback();
+        assert!(ok, "{out}");
+        assert_eq!(
+            out.trim(),
+            "OK: filesystem restored no home mode, left 1 alone"
+        );
+        assert_eq!(f.mode("stuck"), 0o755);
         f.done();
     }
 

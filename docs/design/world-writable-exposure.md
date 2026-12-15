@@ -281,7 +281,7 @@ skipped is not touched by any later test:
 
 | # | Skipped when | Reason |
 |---|---|---|
-| 1 | The path is empty, `/`, not absolute, or has a `.`, `..` or empty part (a doubled or trailing slash) | Never chmod `/`. Test 3 matches the path text, so a path such as `/var/../mnt/nfs-home` would hide its mount: none of its prefixes equals the mount point. |
+| 1 | The path is empty, `/`, not absolute, has a `.`, `..` or empty part (a doubled or trailing slash), or ends in a space or tab | Never chmod `/`. Test 3 matches the path text, so a path such as `/var/../mnt/nfs-home` would hide its mount: none of its prefixes equals the mount point. The shell's `read` drops trailing blanks, so `/home/z ` would be tested and changed as `/home/z`, another directory. |
 | 2 | The path is the home of two covered accounts | Closing it would lock out the one that does not own it (`users.rs::distinct_key_files` knows this case). |
 | 3 | The path, or a directory above it, is not on a local read-write filesystem **(decided)** | See below. |
 | 4 | A directory above it is a symlink, is not owned by root, or is writable by group or other | The account could swap its home for a symlink between the test and the `chmod`. With `/home/<name>` under a root-owned `/home` this cannot happen. |
