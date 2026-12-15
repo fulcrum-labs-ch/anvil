@@ -133,7 +133,8 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 - `check` shows a probe's `NOTE:` lines under the module's row, also when
   the module is `ok`, and in JSON as `notes` (`check` and `status`). A
   note says what a probe left out; it never changes a verdict or an exit
-  code. The `filesystem` scans and its home check print them (#107).
+  code. The first 20 notes of a module are kept, each cut to 200
+  characters. The `filesystem` scans and its home check print them (#107).
 
 - `[filesystem] check_home_dirs`: home directories of local users (UID
   `UID_MIN` to `UID_MAX`, and `/root`) lose the group-write bit and every

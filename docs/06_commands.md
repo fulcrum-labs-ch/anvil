@@ -118,7 +118,8 @@ module installs, and for a changing module with managed files,
 `anvil diff --only <module>` with the same `-c` and `--host`.
 A note says what a probe left out, for example how many files a scan
 skipped. It is shown under an `ok` row too and never changes the exit code.
-At most 20 notes per module are kept.
+The first 20 notes of a module are kept, each cut to 200 characters. If
+there were more, one further line says how many (`and N more`).
 Modules that left the config are listed above the plan, as described below.
 
 ```json
@@ -130,7 +131,8 @@ Modules that left the config are listed above the plan, as described below.
 `status` vocabulary (stable, for machines): `aligned`, `drifted`, `failed`. A
 `drifted` entry carries `reasons`; a `failed` entry carries `error`. An
 `aligned` or `drifted` entry carries `notes` (a list of strings) when its
-probe printed any. `action`
+probe printed any: at most 20 notes of at most 200 characters, and after
+them the string `and N more` if the probe printed more. `action`
 is the plan's word for the same row (`add`, `change`, `ok`, `unknown`). This
 matches `apply`/`rollback` in always emitting `status` — the one field a
 consumer reads for the outcome.

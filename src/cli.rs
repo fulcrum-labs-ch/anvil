@@ -2530,7 +2530,7 @@ fn plan_rows(
                 outcome
                     .notes()
                     .iter()
-                    .map(|n| format!("note: {}", inert(n, 200))),
+                    .map(|n| format!("note: {}", inert(n, NOTE_CHARS))),
             );
             if let Some(i) = installs.get(*id) {
                 details.push(format!("installs {}", i.join(", ")));
@@ -2682,16 +2682,22 @@ impl ProbeOutcome {
     }
 }
 
-/// Notes kept per module: they are host (or plugin) text of any length.
+/// Notes kept per module, and the characters kept of each: they are host
+/// (or plugin) text of any number and length. One more line counts the rest.
 const NOTES_KEPT: usize = 20;
+const NOTE_CHARS: usize = 200;
 
-fn kept_notes(mut notes: Vec<String>) -> Vec<String> {
-    if notes.len() > NOTES_KEPT {
-        let more = notes.len() - NOTES_KEPT;
-        notes.truncate(NOTES_KEPT);
-        notes.push(format!("and {more} more"));
+fn kept_notes(notes: Vec<String>) -> Vec<String> {
+    let more = notes.len().saturating_sub(NOTES_KEPT);
+    let mut kept: Vec<String> = notes
+        .iter()
+        .take(NOTES_KEPT)
+        .map(|n| n.chars().take(NOTE_CHARS).collect())
+        .collect();
+    if more > 0 {
+        kept.push(format!("and {more} more"));
     }
-    notes
+    kept
 }
 
 /// One module's probe outcome as JSON (check and status). Unified schema:
@@ -5708,6 +5714,10 @@ mod tests {
         assert_eq!(super::kept_notes(notes(45))[20], "and 25 more");
         assert_eq!(super::kept_notes(notes(45)).len(), 21);
         assert!(super::kept_notes(Vec::new()).is_empty());
+        // Each kept note is cut too: JSON carries them as kept.
+        let long = super::kept_notes(vec!["é".repeat(500), "short".into()]);
+        assert_eq!(long[0], "é".repeat(200));
+        assert_eq!(long[1], "short");
     }
 
     #[test]
@@ -5730,6 +5740,13 @@ mod tests {
         assert_eq!(
             super::probe_json("m", &run("NOTE: n\nDRIFTED: r\n")),
             json!({ "module": "m", "status": "drifted", "reasons": ["r"], "notes": ["n"] })
+        );
+        let long = format!("NOTE: {}\n", "x".repeat(5000));
+        assert_eq!(
+            super::probe_json("m", &run(&long))["notes"][0]
+                .as_str()
+                .map(str::len),
+            Some(200)
         );
         let many: String = (0..30).map(|i| format!("NOTE: n{i}\n")).collect();
         assert_eq!(
