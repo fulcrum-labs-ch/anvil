@@ -1642,14 +1642,13 @@ mod tests {
         // the home check's (local read-write filesystem, asked first), then
         // no symlink in its path (each component asked before anything
         // follows it), then a directory.
-        let home = home_fns();
-        let local = home
-            .strip_prefix("__anvil_fs_local() {\n  ")
-            .and_then(|s| s.split_once("\n}\n"))
-            .expect("the home check's test")
-            .0;
+        const LOCAL: &str = r##"__h="$1" awk 'function dec(s,  o, i) { o = ""; while ((i = match(s, /\\[0-7][0-7][0-7]/)) > 0) { o = o substr(s, 1, i - 1) sprintf("%c", substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)); s = substr(s, i + 4) } return o s } { m = dec($2); t[m] = $3; o[m] = "," $4 "," } END { n = split(ENVIRON["__h"], c, "/"); p = ""; f = 0; for (i = 1; i <= n; i++) { if (i > 1) p = p "/" c[i]; m = (i == 1) ? "/" : p; if (m in t) { f = 1; if (t[m] !~ /^(ext2|ext3|ext4|xfs|btrfs|zfs|f2fs)$/ || o[m] ~ /,ro,/) exit 1 } } exit !f }' '/proc/self/mounts' 2>/dev/null"##;
+        assert!(
+            home_fns().starts_with(&format!("__anvil_fs_local() {{\n  {LOCAL}\n}}\n")),
+            "one mount-table test for the homes and the start points"
+        );
         let start = format!(
-            r#"( __anvil_scan_start() {{ {local} || return 2; __t=; __q=${{1#/}}; while [ -n "$__q" ]; do __t="$__t/${{__q%%/*}}"; [ ! -L "$__t" ] || return 1; [ "$__q" != "${{__q#*/}}" ] || break; __q=${{__q#*/}}; done; [ -d "$1" ] || return 1; }}; set --; for __p in '/'; do __anvil_scan_start "$__p" || continue; set -- "$@" "$__p"; done; [ $# -gt 0 ] || exit 0; __anvil_x=''; __anvil_d=$(stat -c %d -- "$@" 2>/dev/null) || true; export __anvil_d __anvil_x; find "$@" -xdev "#
+            r#"( __anvil_scan_start() {{ {LOCAL} || return 2; __t=; __q=${{1#/}}; while [ -n "$__q" ]; do __t="$__t/${{__q%%/*}}"; [ ! -L "$__t" ] || return 1; [ "$__q" != "${{__q#*/}}" ] || break; __q=${{__q#*/}}; done; [ -d "$1" ] || return 1; }}; set --; for __p in '/'; do __anvil_scan_start "$__p" || continue; set -- "$@" "$__p"; done; [ $# -gt 0 ] || exit 0; __anvil_x=''; __anvil_d=$(stat -c %d -- "$@" 2>/dev/null) || true; export __anvil_d __anvil_x; find "$@" -xdev "#
         );
         assert_eq!(Scope::of(&root).walk("REST"), format!("{start}REST )"));
         let was = |old: &str| {
