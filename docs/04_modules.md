@@ -129,7 +129,8 @@ These constraints are **hard edges** that no `order_override` or
   `/var/lib/anvil/cron-perms.orig` and restored on rollback.
 - **suid** — scans the system directories (`scan_paths`; not `/home`,
   `/mnt` or data trees unless named, `["/"]` for the whole root
-  filesystem) for setuid/setgid binaries, strips bits not on the stock
+  filesystem; a start point that is not on a local read-write filesystem
+  is left out and counted) for setuid/setgid binaries, strips bits not on the stock
   allowlist + `extra_whitelist`; records prior modes in
   `/var/lib/anvil/suid.state` so drift and rollback stay exact.
 - **filesystem** — `/tmp` `noexec,nosuid,nodev` via

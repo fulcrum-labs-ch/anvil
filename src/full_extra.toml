@@ -26,7 +26,7 @@ blacklist_usb_storage = true
 
 [suid]
 scan_paths = ["/etc", "/usr", "/opt", "/var", "/srv", "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64"]   # system directories; ["/"] scans the whole root filesystem, homes and data trees too
-exclude_paths = []                         # paths left out of the scan, with everything below
+exclude_paths = []                         # paths left out of the scan, with everything below; a container store moved off its default path belongs here
 
 # cron/at: only root may schedule jobs; /etc/crontab and /etc/cron.* root-only.
 [cron]
@@ -67,7 +67,7 @@ compress = true
 tmp_noexec = true
 scan_closed_dirs = false                   # the scans skip (and count) what lies below a directory only its owner can enter; set true, and name the path in scan_paths, if a path below a home is mounted into a container
 scan_paths = ["/etc", "/usr", "/opt", "/var", "/srv", "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64"]   # where the two scans start; ["/"] scans the whole root filesystem, homes and data trees too
-exclude_paths = []                         # paths left out of the two scans, with everything below
+exclude_paths = []                         # paths left out of the two scans, with everything below; a container store moved off its default path belongs here
 check_home_dirs = true                     # homes of local users lose g+w and all "other" access (0755 -> 0750); false leaves them alone
 
 [docker]

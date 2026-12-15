@@ -68,6 +68,9 @@ rather than putting it on the command line.
   and your arrays *replace* the profile's. Built-ins: `minimal`,
   `cis-level1`, `web-server`, `ci-runner` (hardened SSH, a default-deny
   inbound firewall with only SSH open, full updates, no auto-reboot).
+  `cis-level1` scans the system directories only (see `[suid]`); with
+  `scan_paths = ["/"]` in `[suid]` and `[filesystem]` next to the profile
+  it scans the whole root filesystem.
   Custom profiles are discovered
   from `~/.config/anvil/profiles/<name>.toml` (must be owned by you, not
   group/world-writable; built-in names cannot be shadowed).
@@ -287,29 +290,52 @@ a symlink is left alone.
 
 The scan starts at the system directories: where root and services read,
 run or trust files. **Not scanned by default:** `/home`, `/mnt`, `/media`,
-`/data` and any other directory at the top level. A set-id file there is
-not reported and not stripped unless `scan_paths` names a directory above
-it. `scan_paths = ["/"]` scans the whole root filesystem, as anvil did
-before; on a host with large homes or data trees that costs about 5 s per
-million files on every `check`.
+`/data`, `/tmp` and any other directory at the top level. A set-id file
+there is not reported and not stripped unless `scan_paths` names a
+directory above it. `scan_paths = ["/"]` scans the whole root filesystem,
+as anvil did before; on a host with large homes or data trees that costs
+about 5 s per million files on every `check`.
 
-- A start point that does not exist or is a symlink is skipped. `/bin`,
-  `/sbin`, `/lib` and `/lib64` are symlinks into `/usr` on Ubuntu, so
-  `/usr` covers them.
-- Each start point is scanned on its own filesystem (`find -xdev`). A
-  start point that is a mount point (a separate `/var` or `/boot`) is
-  scanned; a filesystem mounted below a start point is not, unless
+- `/tmp`: before, `suid` scanned a `/tmp` that lies on the root
+  filesystem (also behind the bind mount `[filesystem] tmp_noexec` makes).
+  Add `"/tmp"` to `scan_paths` to keep that. `/var/tmp` is below `/var`
+  and still scanned.
+- The built-in profile `cis-level1` enables `[suid]` and `[filesystem]`
+  with this default scope. For the whole disk with the profile, add
+  `scan_paths = ["/"]` to both sections of your config; your list replaces
+  the default.
+- **A start point that is a mount point is walked and changed.** Each
+  start point is scanned on its own filesystem (`find -xdev`). If `/srv`,
+  `/opt`, `/var` or `/boot` is a mount point on a local filesystem, anvil
+  walks it and fixes what it finds there; `find / -xdev` never entered it.
+  Run `check` before the first `apply` and read what it lists. A
+  filesystem mounted below a start point is not entered, unless
   `scan_paths` names it too. With `["/"]` a separate `/var` is not
   entered: write `["/", "/var"]`.
-- `/proc`, `/sys`, `/dev`, `/run`, `/snap` and the container stores are
-  left out below every start point. A start point *inside* one of them is
-  scanned, so do not name a path inside a container store: a `chmod` there
-  damages images.
-- A start point on a filesystem that cannot take a `chmod` (NFS,
-  read-only, vfat) is scanned too, and what is found there stays drift.
-  Leave such a path out of `scan_paths` or add it to `exclude_paths`.
+- A start point that is not on a local read-write filesystem is left out,
+  and nothing is changed there: its filesystem, or that of a directory
+  above it, is not `ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `zfs` or `f2fs`, or is mounted read-only (NFS, a read-only
+  volume, vfat, tmpfs). `check` prints how many start points this left
+  out on a `NOTE:` line. The rule holds for `/` too: on a host whose root
+  filesystem is of another type (overlay in a container) no start point is
+  scanned, and the note is the only sign.
+- A start point that does not exist, is not a directory, or has a symlink
+  anywhere in its path is left out. `/bin`, `/sbin`, `/lib` and `/lib64`
+  are symlinks into `/usr` on Ubuntu, so `/usr` covers them. For a start
+  point you named yourself `check` counts it on a `NOTE:` line; name the
+  real path.
+- `/proc`, `/sys`, `/dev`, `/run`, `/snap` and the container stores
+  (`/var/lib/docker`, `/var/lib/containerd`, `/var/lib/containers`,
+  `/var/lib/sysbox`, `/var/lib/lxc`, and the rootless stores below
+  `/home/*/.local/share`) are left out below every start point. A start
+  point at or inside one of them is refused when the config is loaded.
+  **These are the default store paths only.** A container store moved
+  elsewhere (Docker `data-root`, a k3s or incus store on its own volume)
+  is not known to anvil: put it in `exclude_paths`, or `apply` strips
+  set-id bits and world-writable bits inside image layers.
 - `exclude_paths` leaves out each path and everything below it, also a
-  start point that lies below an excluded path.
+  start point that lies below an excluded path. `/` is not allowed there;
+  `scan_paths = []` scans nothing.
 - Entries of both lists must be normalized absolute paths: no `.`, `..`,
   `//` or trailing `/`.
 - A host swept with an older anvil: bits stripped from a file outside the
@@ -427,13 +453,18 @@ the count on a `NOTE:` line, also for an aligned module.
   directory, or one that holds `CAP_DAC_READ_SEARCH`.
 
 `scan_paths` and `exclude_paths` mean what they mean in `[suid]`, with the
-same default and the same rules (missing or symlinked start points, one
-filesystem per start point, normalized absolute paths). **Not scanned by
-default:** `/home`, `/mnt`, `/media`, `/data` and any other directory at the
-top level. A world-writable file, or a world-writable directory without the
-sticky bit, is not reported and not changed there unless `scan_paths` names
-a directory above it. `scan_paths = ["/"]` scans the whole root filesystem,
-as anvil did before. `/tmp`, `/var/tmp`, the pseudo-filesystems and the
+same default and the same rules: a start point that is a mount point is
+walked and changed, one that is not on a local read-write filesystem,
+missing or behind a symlink is left out and counted, a moved container
+store must be excluded, and the `cis-level1` profile keeps this scope.
+**Not scanned by default:** `/home`, `/mnt`, `/media`, `/data` and any
+other directory at the top level. A world-writable file, or a
+world-writable directory without the sticky bit, is not reported and not
+changed there unless `scan_paths` names a directory above it. The same
+holds for `/`, for the top-level directories themselves (a `0777` `/data`
+without the sticky bit) and for files directly in `/`: only what lies at
+or below a start point is judged. `scan_paths = ["/"]` scans the whole
+root filesystem, as anvil did before. `/tmp`, `/var/tmp`, the pseudo-filesystems and the
 container stores stay out with any value. `/root` is a start point, but it
 is a closed directory: what lies below it is skipped and counted.
 

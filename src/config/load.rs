@@ -1246,6 +1246,26 @@ mod tests {
             assert!(cis.is_enabled(id), "cis-level1 enables {id}");
         }
         assert_eq!(cis.auditd.as_ref().unwrap().rule_set, "cis-level1");
+        // The profile keeps the default scan scope (#110, decided), and
+        // scan_paths next to it gives the whole disk: the docs say both.
+        let system = crate::config::schema::SYSTEM_SCAN_PATHS;
+        assert!(!CIS_LEVEL1.contains("scan_paths"));
+        assert_eq!(cis.suid.as_ref().unwrap().scan_paths, system);
+        assert_eq!(cis.filesystem.as_ref().unwrap().scan_paths, system);
+        let whole = load(write(
+            &dir,
+            "intent-cis-whole.toml",
+            "profile = \"cis-level1\"\n[host]\naddress = \"h\"\nuser = \"u\"\n\
+             [suid]\nscan_paths = [\"/\"]\n[filesystem]\nscan_paths = [\"/\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(whole.suid.as_ref().unwrap().scan_paths, ["/"]);
+        let fs = whole.filesystem.as_ref().unwrap();
+        assert_eq!(fs.scan_paths, ["/"]);
+        assert!(
+            fs.check_world_writable && fs.tmp_noexec,
+            "the rest of the profile stays"
+        );
         assert!(cis.updates.as_ref().unwrap().security_only);
 
         let web = load_profile("web-server");

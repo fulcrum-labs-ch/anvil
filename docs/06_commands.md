@@ -293,7 +293,7 @@ code `1`.
 `aligned` for `filesystem` means: the enabled checks found nothing within
 their scope. The two scans cover the system directories of `scan_paths`
 (not `/home`, `/mnt` or data trees unless named), each on its own
-filesystem (`find -xdev`),
+filesystem (`find -xdev`) and only on a local read-write one,
 and leave out `/tmp`, `/var/tmp`, `/proc`, `/sys`, `/dev`, `/run`, `/snap`
 and the container stores. They also skip what lies below a directory only
 its owner can enter. An audit that lists files by mode alone

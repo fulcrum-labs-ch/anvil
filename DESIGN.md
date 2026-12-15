@@ -228,7 +228,9 @@ Each section deserializes to a spec; every spec also accepts an `order_override`
   PQ-aware KEX/cipher/MAC policy).
 - R31. `[suid]` — `extra_whitelist`([string] abs paths), `scan_paths`([string];
   default: the system directories, `["/"]` for the whole root filesystem),
-  `exclude_paths`([string]). `[filesystem]` has the same two fields.
+  `exclude_paths`([string]). `[filesystem]` has the same two fields. A
+  start point off a local read-write filesystem, missing or behind a
+  symlink is left out; `check` counts those on `NOTE:` lines.
 - R32. `[dns]` — `dns_servers`([string]), `fallback_servers`([string]),
   `dnssec_strict`(bool), `dns_over_tls`(bool).
 - R33. `[process]` — `disable_core_dumps`(bool), `disable_sysrq`(bool),
