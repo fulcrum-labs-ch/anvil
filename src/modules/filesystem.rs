@@ -6,12 +6,14 @@
 //! mount over itself), a tmpfs `/tmp` stays tmpfs (remount in place); the
 //! module never enables the stock tmpfs `tmp.mount` on a host that didn't have
 //! it. World-writable directories gain the sticky bit; the world-writable bit
-//! is cleared from regular files; and (optionally) AIDE is installed and its
-//! baseline database initialized. No config-derived values reach remote bash;
-//! the one embedded literal (the drop-in content) is shell-escaped anyway.
+//! is cleared from regular files (both scans skip and count what lies below
+//! a directory only its owner can enter, unless `scan_closed_dirs`); homes of
+//! local users are closed to group-write and "other" (`check_home_dirs`);
+//! and (optionally) AIDE is installed and its baseline database initialized.
+//! No config-derived values reach remote bash; the one embedded literal (the drop-in content) is shell-escaped anyway.
 
 use crate::config::schema::FilesystemSection;
-use crate::engine::{Declaration, ManagedCommand, MARK_CHANGED, MARK_FAILED, MARK_OK};
+use crate::engine::{Declaration, ManagedCommand, MARK_CHANGED, MARK_FAILED, MARK_NOTE, MARK_OK};
 use crate::escape::shell_escape;
 
 use super::{apt_install, Module};
@@ -149,36 +151,100 @@ fn tmp_command() -> ManagedCommand {
     )
 }
 
+/// A directory is closed when neither its group nor "other" can enter it:
+/// only its owner and root reach what lies below by path. With an ACL the
+/// group bits are the mask, so no named entry gets in either.
+const CLOSED: &str = "-type d ! -perm -0010 ! -perm -0001 -prune";
+
+const STICKY_TEST: &str = "-type d -perm -0002 ! -perm -1000";
+const WW_TEST: &str = "-type f -perm -0002";
+/// Below a closed directory a world-writable file with more than one link
+/// stays drift: its other name may lie in /tmp or /var/tmp, which no scan
+/// enters. `$__b` is the nested find's `{}` (see [`scan_inner`]).
+const WW_BELOW_DETECT: &str =
+    r#"\( -links +1 -exec printf 'D%.0s' "$__b" + -o -exec printf 'S%.0s' "$__b" + \)"#;
+const WW_BELOW_CONVERGE: &str = r#"-links +1 -exec chmod o-w "$__b" +"#;
+const STICKY_BELOW_DETECT: &str = r#"-exec printf 'S%.0s' "$__b" +"#;
+
+/// The `sh -c` word the outer find hands its closed directories to: one
+/// nested find per directory, only below it, with the same prune and test.
+/// A closed mount point of another filesystem (`-xdev` still visits it) is
+/// left out by its device number. GNU find allows one `{}` in all arguments
+/// of an `-exec … {} +`, so this word builds its own braces in `$__b`.
+fn scan_inner(test: &str, below: &str) -> String {
+    format!(
+        "__b='{{''}}'; __r=$(stat -c %d /); for __d; do [ \"$(stat -c %d -- \"$__d\")\" = \"$__r\" ] || continue; find \"$__d\" -xdev {PRUNE} {test} {below}; done"
+    )
+}
+
+/// The one walk of a scan: `outer` acts on a reachable match, `below` on a
+/// match under a closed directory (`None`: such a directory is only pruned).
+/// Detect and converge differ in these two actions and nothing else.
+fn scan_find(test: &str, outer: &str, below: Option<&str>) -> String {
+    let nested = below.map_or(String::new(), |b| {
+        format!(
+            " -exec sh -c {} sh {{}} +",
+            shell_escape(&scan_inner(test, b))
+        )
+    });
+    format!("find / -xdev {PRUNE} \\( {CLOSED}{nested} \\) -o {test} {outer}")
+}
+
+/// A permission scan of the root filesystem. With `full`
+/// (`scan_closed_dirs = true`) it is the plain walk: every match is drift.
+/// Otherwise detect prints one byte per match, `D` for drift and `S` for a
+/// match skipped below a closed directory; any `D` is drift, and the number
+/// of `S` goes on a `NOTE:` line, so nothing is left out silently.
+fn scan_command(
+    describe: &str,
+    test: &str,
+    fix: &str,
+    what: &str,
+    below: (&str, Option<&str>),
+    full: bool,
+) -> ManagedCommand {
+    let fix = format!("-exec {fix} {{}} +");
+    if full {
+        return ManagedCommand::new(
+            describe,
+            format!("[ -z \"$(find / -xdev {PRUNE} {test} -print 2>/dev/null)\" ]"),
+            format!("find / -xdev {PRUNE} {test} {fix} 2>/dev/null || true"),
+        );
+    }
+    let detect = scan_find(test, "-exec printf 'D%.0s' {} +", Some(below.0));
+    ManagedCommand::new(
+        describe,
+        format!(
+            "{{ __o=$({detect} 2>/dev/null) || true; __s=${{__o//D/}}; [ -z \"$__s\" ] || printf '{MARK_NOTE} filesystem: %d {what} below closed directories; not checked\\n' \"${{#__s}}\"; [ \"$__o\" = \"$__s\" ]; }}"
+        ),
+        format!("{} 2>/dev/null || true", scan_find(test, &fix, below.1)),
+    )
+}
+
 /// World-writable directories without the sticky bit are a hijack risk; add the
 /// sticky bit to any we find on the root filesystem.
-fn sticky_command() -> ManagedCommand {
-    let detect = format!(
-        "[ -z \"$(find / -xdev {prune} -type d -perm -0002 ! -perm -1000 -print 2>/dev/null)\" ]",
-        prune = PRUNE,
-    );
-    let converge = format!(
-        "find / -xdev {prune} -type d -perm -0002 ! -perm -1000 -exec chmod a+t {{}} + 2>/dev/null || true",
-        prune = PRUNE,
-    );
-    ManagedCommand::new(
+fn sticky_command(full: bool) -> ManagedCommand {
+    scan_command(
         "add sticky bit to world-writable directories",
-        detect,
-        converge,
+        STICKY_TEST,
+        "chmod a+t",
+        "world-writable directory(ies) without the sticky bit",
+        (STICKY_BELOW_DETECT, None),
+        full,
     )
 }
 
 /// World-writable regular files should not be writable by everyone; clear the
 /// other-write bit (CIS remediation).
-fn world_writable_command() -> ManagedCommand {
-    let detect = format!(
-        "[ -z \"$(find / -xdev {prune} -type f -perm -0002 -print 2>/dev/null)\" ]",
-        prune = PRUNE,
-    );
-    let converge = format!(
-        "find / -xdev {prune} -type f -perm -0002 -exec chmod o-w {{}} + 2>/dev/null || true",
-        prune = PRUNE,
-    );
-    ManagedCommand::new("clear the world-writable bit on files", detect, converge)
+fn world_writable_command(full: bool) -> ManagedCommand {
+    scan_command(
+        "clear the world-writable bit on files",
+        WW_TEST,
+        "chmod o-w",
+        "world-writable file(s)",
+        (WW_BELOW_DETECT, Some(WW_BELOW_CONVERGE)),
+        full,
+    )
 }
 
 /// Rollback for the `tmp.mount` drop-in the converge command writes outside
@@ -206,6 +272,161 @@ fn tmp_rollback() -> String {
         changed = MARK_CHANGED,
         ok = MARK_OK,
     )
+}
+
+/// Where the home check records the modes it changed, for rollback: one
+/// `<mode before> <mode after> <uid> <inode> <path>` line per home.
+pub const HOMES_STATE_FILE: &str = "/var/lib/anvil/filesystem-homes.state";
+const HOMES_STATE_DIR: &str = "/var/lib/anvil";
+const PASSWD: &str = "/etc/passwd";
+const LOGIN_DEFS: &str = "/etc/login.defs";
+const MOUNTS: &str = "/proc/self/mounts";
+
+/// The one selection of homes, shared by detect, converge and rollback so they
+/// cannot cover different homes. `__anvil_fs_homes` prints, per home of a local
+/// account (UID_MIN..UID_MAX of login.defs, and root at /root), either
+/// `<uid> <mode> <inode> <path>` or `S <rule>` for one it leaves out. The rules
+/// run in order and a skipped home is not touched by a later one; rule 3
+/// (not on a local read-write filesystem) reads the mount table as text only,
+/// so an autofs or NFS home is never looked up.
+const HOME_FNS: &str = r#"__anvil_fs_local() {
+  __h="$1" awk 'function dec(s,  o, i) { o = ""; while ((i = match(s, /\\[0-7][0-7][0-7]/)) > 0) { o = o substr(s, 1, i - 1) sprintf("%c", substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)); s = substr(s, i + 4) } return o s } { m = dec($2); t[m] = $3; o[m] = "," $4 "," } END { n = split(ENVIRON["__h"], c, "/"); p = ""; f = 0; for (i = 1; i <= n; i++) { if (i > 1) p = p "/" c[i]; m = (i == 1) ? "/" : p; if (m in t) { f = 1; if (t[m] !~ /^(ext2|ext3|ext4|xfs|btrfs|zfs|f2fs)$/ || o[m] ~ /,ro,/) exit 1 } } exit !f }' @mounts@ 2>/dev/null
+}
+__anvil_fs_parents() {
+  local d=/ rest=${1#/} s
+  while :; do
+    [ ! -L "$d" ] || return 1
+    s=$(stat -c '%u %a' -- "$d" 2>/dev/null) || return 1
+    case "${s##* }" in ''|*[!0-7]*) return 1 ;; esac
+    [ "${s%% *}" = 0 ] && [ $(( 0${s##* } & 022 )) -eq 0 ] || return 1
+    case "$rest" in */*) d=${d%/}/${rest%%/*}; rest=${rest#*/} ;; *) return 0 ;; esac
+  done
+}
+__anvil_fs_homes() {
+  local k u h s su sm si
+  awk -F: -v defs=@login_defs@ 'BEGIN { min = 1000; max = 60000; while ((getline l < defs) > 0) { split(l, a, " "); if (a[2] ~ /^[0-9]+$/) { if (a[1] == "UID_MIN") min = a[2] + 0; if (a[1] == "UID_MAX") max = a[2] + 0 } } } $3 ~ /^[0-9]+$/ && (($3 + 0 >= min && $3 + 0 <= max) || ($1 == "root" && $3 + 0 == 0 && $6 == "/root")) { if (!($6 in c)) order[++n] = $6; c[$6]++; uid[$6] = $3 + 0 } END { for (i = 1; i <= n; i++) { h = order[i]; if (h == "/" || h !~ /^\// || h ~ /\/\// || h ~ /\/$/ || h ~ /[ \t]$/ || h ~ /\/\.\.?(\/|$)/) print "S 1"; else if (c[h] > 1) print "S 2"; else print "C " uid[h] " " h } }' @passwd@ 2>/dev/null |
+  while IFS=' ' read -r k u h; do
+    if [ "$k" = S ]; then printf 'S %s\n' "$u"; continue; fi
+    __anvil_fs_local "$h" || { printf 'S 3\n'; continue; }
+    __anvil_fs_parents "$h" || { printf 'S 4\n'; continue; }
+    [ ! -L "$h" ] && [ -d "$h" ] || { printf 'S 5\n'; continue; }
+    s=$(stat -c '%u %a %i' -- "$h" 2>/dev/null) || s=
+    IFS=' ' read -r su sm si <<< "$s"
+    case "$sm" in ''|*[!0-7]*) printf 'S 7\n'; continue ;; esac
+    case "$su:$si" in :*|*:|*[!0-9:]*) printf 'S 7\n'; continue ;; esac
+    [ "$su" = "$u" ] || { printf 'S 6\n'; continue; }
+    printf '%s %s %s %s\n' "$su" "$sm" "$si" "$h"
+  done
+}
+__anvil_fs_home_note() {
+  local s=$1 r c l t=
+  [ -n "$s" ] || return 0
+  for r in 1 2 3 4 5 6 7; do
+    c=${s//[!$r]/}
+    [ -n "$c" ] || continue
+    case $r in 1) l='with an unusable path' ;; 2) l=shared ;; 3) l='not on a local filesystem' ;; 4) l='below an unsafe directory' ;; 5) l='missing or not a directory' ;; 6) l='not owned by its account' ;; *) l=unreadable ;; esac
+    t="$t${t:+, }${#c} $l"
+  done
+  printf '@note@ filesystem: %d home(s) not checked: %s\n' "${#s}" "$t"
+}
+"#;
+
+fn home_fns() -> String {
+    HOME_FNS
+        .replace("@mounts@", &shell_escape(MOUNTS))
+        .replace("@login_defs@", &shell_escape(LOGIN_DEFS))
+        .replace("@passwd@", &shell_escape(PASSWD))
+        .replace("@note@", MARK_NOTE)
+}
+
+/// Homes of local accounts carry no group-write bit and no bit for "other"
+/// (`mode & 027 == 0`). Converge only removes bits, and records each mode it
+/// changes immediately before the `chmod`, replacing an earlier line for the
+/// same home; a converged home is never recorded.
+fn home_command() -> ManagedCommand {
+    let detect = r#"{
+@fns@__bad=0; __skip=
+while IFS=' ' read -r __u __m __i __h; do
+  if [ "$__u" = S ]; then __skip="$__skip$__m"; continue; fi
+  [ $(( 0$__m & 027 )) -eq 0 ] || __bad=1
+done < <(__anvil_fs_homes)
+__anvil_fs_home_note "$__skip"
+[ "$__bad" = 0 ]
+}"#;
+    let converge = r#"@fns@mkdir -p @state_dir@
+while IFS=' ' read -r __u __m __i __h; do
+  [ "$__u" != S ] || continue
+  [ $(( 0$__m & 027 )) -ne 0 ] || continue
+  : > @state@.new
+  chmod 0600 @state@.new
+  if [ -f @state@ ]; then
+    while IFS=' ' read -r __sb __sa __su __si __sp; do
+      [ "$__sp" = "$__h" ] || printf '%s %s %s %s %s\n' "$__sb" "$__sa" "$__su" "$__si" "$__sp"
+    done < @state@ >> @state@.new
+  fi
+  printf '%s %o %s %s %s\n' "$__m" "$(( 0$__m & 07750 ))" "$__u" "$__i" "$__h" >> @state@.new
+  mv -f @state@.new @state@
+  chmod g-w,o-rwx "$__h" || { printf '@failed@ filesystem could not close the home %s\n' "$__h"; exit 1; }
+done < <(__anvil_fs_homes)"#;
+    let fill = |s: &str| {
+        s.replace("@fns@", &home_fns())
+            .replace("@state_dir@", &shell_escape(HOMES_STATE_DIR))
+            .replace("@state@", &shell_escape(HOMES_STATE_FILE))
+            .replace("@failed@", MARK_FAILED)
+    };
+    ManagedCommand::new(
+        "no group-write or other access to home directories",
+        fill(detect),
+        fill(converge),
+    )
+}
+
+/// Rollback for the home modes: restore `<mode before>` only where the home
+/// is still what anvil left (rules 3 to 5 pass again; same owner, inode and
+/// `<mode after>`); anything else is left alone and forgotten. A restore
+/// that fails stays recorded and fails the rollback, so a later run can
+/// retry it. No state file: a no-op.
+fn home_rollback() -> String {
+    r#"
+# rollback (module-authored): filesystem home modes
+if [ -f @state@ ]; then
+@fns@  __n=0; __left=0; __fail=0
+  : > @state@.new
+  chmod 0600 @state@.new
+  while IFS=' ' read -r __b __a __u __i __h; do
+    case "$__b:$__a" in :*|*:|*[!0-7:]*) continue ;; esac
+    case "$__h" in /*) ;; *) continue ;; esac
+    if __anvil_fs_local "$__h" && __anvil_fs_parents "$__h" && [ ! -L "$__h" ] && [ -d "$__h" ] && [ "$(stat -c '%u %i %a' -- "$__h" 2>/dev/null)" = "$__u $__i $__a" ]; then
+      if chmod "$__b" "$__h" 2>/dev/null; then
+        __n=$((__n + 1))
+      else
+        __fail=$((__fail + 1))
+        printf '%s %s %s %s %s\n' "$__b" "$__a" "$__u" "$__i" "$__h" >> @state@.new
+      fi
+    else
+      __left=$((__left + 1))
+    fi
+  done < @state@
+  if [ "$__fail" -gt 0 ]; then
+    mv -f @state@.new @state@
+    printf '@failed@ filesystem could not restore %d home mode(s); they stay recorded in %s\n' "$__fail" @state@
+    exit 1
+  fi
+  rm -f @state@ @state@.new
+  if [ "$__n" -gt 0 ]; then
+    printf '@changed@ filesystem restored %d home mode(s), left %d alone\n' "$__n" "$__left"
+  else
+    printf '@ok@ filesystem restored no home mode, left %d alone\n' "$__left"
+  fi
+else
+  printf '@ok@ filesystem has no recorded home modes\n'
+fi
+"#
+    .replace("@fns@", &home_fns())
+    .replace("@state@", &shell_escape(HOMES_STATE_FILE))
+    .replace("@failed@", MARK_FAILED)
+    .replace("@changed@", MARK_CHANGED)
+    .replace("@ok@", MARK_OK)
 }
 
 fn aide_command() -> ManagedCommand {
@@ -236,16 +457,21 @@ impl Module for FilesystemModule {
             decl = decl.command_file("/etc/fstab");
             decl = decl.rollback_script(tmp_rollback());
         }
+        if self.cfg.check_home_dirs {
+            decl = decl.command(home_command());
+        }
         if self.cfg.check_sticky_bits {
-            decl = decl.command(sticky_command());
+            decl = decl.command(sticky_command(self.cfg.scan_closed_dirs));
         }
         if self.cfg.check_world_writable {
-            decl = decl.command(world_writable_command());
+            decl = decl.command(world_writable_command(self.cfg.scan_closed_dirs));
         }
         if self.cfg.aide_baseline {
             decl = decl.command(aide_command());
         }
-        decl
+        // Always: a host closed with `check_home_dirs` and then switched off
+        // must still get its home modes back on rollback.
+        decl.rollback_script(home_rollback())
     }
 }
 
@@ -324,8 +550,9 @@ mod tests {
             .expect("drop-in removal");
         let reload = rb.find("systemctl daemon-reload").expect("daemon-reload");
         assert!(rm < reload, "remove, then reload:\n{rb}");
-        assert!(rb.contains("CHANGED:") && rb.contains("OK:"));
-        assert!(!rb.contains("FAILED:"));
+        let tmp = tmp_rollback();
+        assert!(tmp.contains("CHANGED:") && tmp.contains("OK:"));
+        assert!(!tmp.contains("FAILED:"));
         let off = module(|c| c.tmp_noexec = false)
             .declaration()
             .render_rollback();
@@ -496,6 +723,1048 @@ mod tests {
         assert!(last.contains("FAILED: AIDE not installed") && last.contains("exit 1"));
     }
 
+    // --- home check (#107) ---------------------------------------------------
+
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+
+    /// A scratch tree the generated home check runs against: the three files
+    /// it reads and its state file are redirected by string replace, and a
+    /// `stat` shim on PATH answers GNU `stat -c` (also on a BSD userland).
+    /// The shim reports root as the owner of everything unless `own` says
+    /// otherwise, and a root-owned `0755` for the real directories above the
+    /// tree: the check trusts only root-owned parents, and a test is not root.
+    struct Fix {
+        dir: String,
+        tree: String,
+    }
+
+    fn fix(name: &str) -> Fix {
+        let base = fs::canonicalize(std::env::temp_dir()).expect("canonical tmp");
+        let dir = format!("{}/anvil-fs-{name}-{}", base.display(), std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        let tree = format!("{dir}/t");
+        fs::create_dir_all(&tree).expect("mkdir tree");
+        fs::create_dir_all(format!("{dir}/bin")).expect("mkdir bin");
+        for f in ["owners", "mute", "otherdev", "passwd", "mounts"] {
+            fs::write(format!("{dir}/{f}"), "").expect("touch");
+        }
+        let shim = format!(
+            "#!/bin/sh\n\
+             fmt=$2; shift 2; [ \"$1\" = -- ] && shift; p=$1\n\
+             grep -qxF -- \"$p\" '{dir}/mute' && exit 0\n\
+             case \"$fmt:$p\" in %d:*|*:'{tree}'|*:'{tree}'/*) ;; *) printf '%s\\n' \"$fmt\" | sed 's/%u/0/; s/%a/755/; s/%i/1/'; exit 0 ;; esac\n\
+             r=$(/usr/bin/stat -c '%u %a %i %d' -- \"$p\" 2>/dev/null) || r=$(/usr/bin/stat -f '%u %Mp%Lp %i %d' -- \"$p\" 2>/dev/null) || exit 1\n\
+             set -- $r; u=$1; a=$(printf '%o' \"0$2\"); i=$3; d=$4\n\
+             if grep -qxF -- \"$p\" '{dir}/otherdev'; then d=4242; fi\n\
+             case \"$p\" in\n\
+             '{tree}'|'{tree}'/*) u=$(awk -v p=\"$p\" 'substr($0, index($0, \" \") + 1) == p {{ u = $1 }} END {{ print u + 0 }}' '{dir}/owners') ;;\n\
+             *) u=0; a=755 ;;\n\
+             esac\n\
+             printf '%s\\n' \"$fmt\" | sed \"s/%u/$u/; s/%a/$a/; s/%i/$i/; s/%d/$d/\"\n"
+        );
+        fs::write(format!("{dir}/bin/stat"), shim).expect("write stat shim");
+        let f = Fix { dir, tree };
+        f.chmod_abs(&format!("{}/bin/stat", f.dir), 0o755);
+        f.chmod_abs(&f.tree, 0o755);
+        f
+    }
+
+    impl Fix {
+        fn chmod_abs(&self, path: &str, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+
+        /// Create `rel` below the tree with `mode`, owned (for the shim) by `uid`.
+        fn home(&self, rel: &str, mode: u32, uid: u32) -> String {
+            let p = format!("{}/{rel}", self.tree);
+            fs::create_dir_all(&p).expect("mkdir");
+            self.chmod_abs(&p, mode);
+            assert_eq!(self.mode(rel), mode, "fixture mode of {rel}");
+            self.own(rel, uid);
+            p
+        }
+
+        fn own(&self, rel: &str, uid: u32) {
+            let old = fs::read_to_string(format!("{}/owners", self.dir)).expect("owners");
+            fs::write(
+                format!("{}/owners", self.dir),
+                format!("{old}{uid} {}/{rel}\n", self.tree),
+            )
+            .expect("write owners");
+        }
+
+        fn mode(&self, rel: &str) -> u32 {
+            fs::metadata(format!("{}/{rel}", self.tree))
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+
+        fn inode(&self, rel: &str) -> u64 {
+            fs::metadata(format!("{}/{rel}", self.tree))
+                .expect("stat")
+                .ino()
+        }
+
+        fn put(&self, file: &str, content: &str) {
+            fs::write(format!("{}/{file}", self.dir), content).expect("write fixture");
+        }
+
+        fn state(&self) -> String {
+            fs::read_to_string(format!("{}/state/homes", self.dir)).unwrap_or_default()
+        }
+
+        fn redirect(&self, script: &str) -> String {
+            let to = |f: &str| shell_escape(&format!("{}/{f}", self.dir));
+            script
+                .replace(&shell_escape(PASSWD), &to("passwd"))
+                .replace(&shell_escape(LOGIN_DEFS), &to("login.defs"))
+                .replace(&shell_escape(MOUNTS), &to("mounts"))
+                .replace(&shell_escape(HOMES_STATE_FILE), &to("state/homes"))
+                .replace(&shell_escape(HOMES_STATE_DIR), &to("state"))
+                .replace("\"/root\"", &format!("\"{}/root\"", self.tree))
+        }
+
+        /// Run under the engine's shell options; returns (exit ok, stdout, stderr).
+        fn bash(&self, flags: &str, script: &str) -> (bool, String, String) {
+            let out = Command::new("bash")
+                .args([
+                    flags,
+                    &format!("set -euo pipefail\n{}", self.redirect(script)),
+                ])
+                .env(
+                    "PATH",
+                    format!(
+                        "{}/bin:{}",
+                        self.dir,
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .expect("run bash");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        }
+
+        /// The home detect: (converged, its NOTE line or "").
+        fn detect(&self) -> (bool, String) {
+            let (ok, out, err) = self.bash(
+                "-c",
+                &format!(
+                    "if {}; then echo ALIGNED; else echo DRIFT; fi",
+                    home_command().detect
+                ),
+            );
+            assert!(ok, "detect ran:\n{out}{err}");
+            let note = out
+                .lines()
+                .find(|l| l.starts_with("NOTE:"))
+                .unwrap_or("")
+                .to_string();
+            assert!(out.contains("ALIGNED") != out.contains("DRIFT"), "{out}");
+            (out.contains("ALIGNED"), note)
+        }
+
+        fn converge(&self) -> (bool, String, String) {
+            self.bash("-c", &home_command().converge)
+        }
+
+        fn rollback(&self) -> (bool, String, String) {
+            self.bash("-c", &home_rollback())
+        }
+
+        /// A `chmod` shim that fails for the home `rel` (an immutable home).
+        fn fail_chmod(&self, rel: &str) {
+            let shim = format!("{}/bin/chmod", self.dir);
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in *'{}/{rel}') exit 1 ;; esac\nexec /bin/chmod \"$@\"\n",
+                    self.tree
+                ),
+            )
+            .expect("write chmod shim");
+            self.chmod_abs(&shim, 0o755);
+        }
+
+        fn done(self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const ROOT_FS: &str = "/dev/root / ext4 rw,relatime 0 0\n";
+
+    #[test]
+    fn home_check_closes_covered_homes_and_counts_the_rest() {
+        let f = fix("homes");
+        let t = &f.tree;
+        // Covered and changed.
+        f.home("root", 0o755, 0);
+        f.home("home/alice", 0o755, 1000);
+        f.home("home/carol", 0o775, 1002);
+        // setgid survives; the group must be ours for the bit to stick.
+        let gid = fs::metadata(format!("{t}/home/carol")).expect("stat").gid();
+        std::os::unix::fs::chown(format!("{t}/home/carol"), None, Some(gid)).ok();
+        f.chmod_abs(&format!("{t}/home/carol"), 0o2775);
+        f.home("home/sp ace", 0o711, 60000);
+        // Covered, already closed.
+        f.home("home/bob", 0o700, 1001);
+        // Not covered: a second uid 0, a system account, above UID_MAX, nobody.
+        f.home("toor", 0o755, 0);
+        f.home("sys", 0o755, 999);
+        f.home("home/over", 0o755, 60001);
+        f.home("nobody", 0o755, 65534);
+        // Skipped, by rule.
+        f.home("home/dots", 0o755, 1011);
+        f.home("home/slash", 0o755, 1012);
+        f.home("home/trail", 0o755, 1022);
+        f.home("home/shared", 0o755, 1003);
+        f.home("nfs/n1", 0o755, 1017);
+        fs::create_dir_all(format!("{t}/auto")).expect("mkdir");
+        f.home("ro/r1", 0o755, 1019);
+        f.home("mnt sp/u", 0o755, 1020);
+        f.home("own/h", 0o755, 1014);
+        f.own("own", 1014);
+        f.home("gw/h", 0o755, 1015);
+        f.chmod_abs(&format!("{t}/gw"), 0o775);
+        f.home("real/h", 0o755, 1016);
+        std::os::unix::fs::symlink(format!("{t}/real"), format!("{t}/plink")).expect("symlink");
+        std::os::unix::fs::symlink(format!("{t}/home/bob"), format!("{t}/home/link"))
+            .expect("symlink");
+        f.home("home/foreign", 0o755, 4242);
+        f.home("home/mute", 0o755, 1021);
+        f.put("mute", &format!("{t}/home/mute\n"));
+        f.put(
+            "passwd",
+            &format!(
+                "root:x:0:0:root:{t}/root:/bin/bash\n\
+                 toor:x:0:0::{t}/toor:/bin/bash\n\
+                 daemon:x:999:999::{t}/sys:/usr/sbin/nologin\n\
+                 nobody:x:65534:65534::{t}/nobody:/usr/sbin/nologin\n\
+                 +::::::\n\
+                 alice:x:1000:1000:Alice:{t}/home/alice:/bin/bash\n\
+                 bob:x:1001:1001::{t}/home/bob:/bin/bash\n\
+                 carol:x:1002:1002::{t}/home/carol:/bin/bash\n\
+                 agent:x:60000:60000::{t}/home/sp ace:/usr/sbin/nologin\n\
+                 over:x:60001:60001::{t}/home/over:/bin/bash\n\
+                 dan:x:1003:1003::{t}/home/shared:/bin/bash\n\
+                 erin:x:1004:1004::{t}/home/shared:/bin/bash\n\
+                 link:x:1005:1005::{t}/home/link:/bin/bash\n\
+                 gone:x:1006:1006::{t}/home/gone:/bin/bash\n\
+                 frank:x:1008:1008::{t}/home/foreign:/bin/bash\n\
+                 r1:x:1009:1009::/:/bin/bash\n\
+                 r2:x:1010:1010::relative/home:/bin/bash\n\
+                 r3:x:1011:1011::{t}/home/../home/dots:/bin/bash\n\
+                 r4:x:1012:1012::{t}/home/slash/:/bin/bash\n\
+                 r5:x:1013:1013:::\n\
+                 r6:x:1022:1022::{t}/home/trail :/bin/bash\n\
+                 own:x:1014:1014::{t}/own/h:/bin/bash\n\
+                 gw:x:1015:1015::{t}/gw/h:/bin/bash\n\
+                 pl:x:1016:1016::{t}/plink/h:/bin/bash\n\
+                 n1:x:1017:1017::{t}/nfs/n1:/bin/bash\n\
+                 a1:x:1018:1018::{t}/auto/a1:/bin/bash\n\
+                 ro:x:1019:1019::{t}/ro/r1:/bin/bash\n\
+                 sp:x:1020:1020::{t}/mnt sp/u:/bin/bash\n\
+                 mute:x:1021:1021::{t}/home/mute:/bin/bash\n"
+            ),
+        );
+        // The last line for a mount point wins: {t}/home is rw by now.
+        f.put(
+            "mounts",
+            &format!(
+                "{ROOT_FS}srv:/export {t}/nfs/n1 nfs4 rw 0 0\n\
+                 /etc/auto.home {t}/auto autofs rw 0 0\n\
+                 /dev/sdb1 {t}/ro ext4 ro,relatime 0 0\n\
+                 srv:/sp {t}/mnt\\040sp nfs4 rw 0 0\n\
+                 /dev/sdc1 {t}/home ext3 ro 0 0\n\
+                 /dev/sdc1 {t}/home ext4 rw,relatime 0 0\n"
+            ),
+        );
+        let note = "NOTE: filesystem: 18 home(s) not checked: 6 with an unusable path, \
+                    1 shared, 4 not on a local filesystem, 3 below an unsafe directory, \
+                    2 missing or not a directory, 1 not owned by its account, 1 unreadable";
+
+        assert_eq!(f.detect(), (false, note.to_string()));
+        let (ok, out, err) = f.converge();
+        assert!(ok, "{out}{err}");
+        for (rel, want) in [
+            ("root", 0o750),
+            ("home/alice", 0o750),
+            ("home/carol", 0o2750),
+            ("home/sp ace", 0o710),
+            ("home/bob", 0o700),
+        ] {
+            assert_eq!(f.mode(rel), want, "{rel}");
+        }
+        for rel in [
+            "toor",
+            "sys",
+            "home/over",
+            "nobody",
+            "home/dots",
+            "home/slash",
+            // Named with a trailing space in passwd: not this directory.
+            "home/trail",
+            "home/shared",
+            "nfs/n1",
+            "ro/r1",
+            "mnt sp/u",
+            "own/h",
+            "gw/h",
+            "real/h",
+            "home/foreign",
+            "home/mute",
+        ] {
+            assert_eq!(f.mode(rel), 0o755, "{rel} is left alone");
+        }
+        let line = |b: &str, a: &str, uid: u32, rel: &str| {
+            format!("{b} {a} {uid} {} {t}/{rel}\n", f.inode(rel))
+        };
+        let recorded = format!(
+            "{}{}{}{}",
+            line("755", "750", 0, "root"),
+            line("755", "750", 1000, "home/alice"),
+            line("2775", "2750", 1002, "home/carol"),
+            line("711", "710", 60000, "home/sp ace"),
+        );
+        assert_eq!(
+            f.state(),
+            recorded,
+            "one line per chmod, written by converge only"
+        );
+        assert_eq!(
+            fs::metadata(format!("{}/state/homes", f.dir))
+                .expect("state")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(f.detect(), (true, note.to_string()), "converge then detect");
+
+        // Converged: a second run changes and records nothing.
+        assert!(f.converge().0);
+        assert_eq!(f.state(), recorded, "no chmod, no write");
+
+        // Opened again by hand: the next chmod replaces that home's line.
+        f.chmod_abs(&format!("{t}/home/alice"), 0o777);
+        assert!(!f.detect().0);
+        assert!(f.converge().0);
+        assert_eq!(f.mode("home/alice"), 0o750);
+        assert_eq!(
+            f.state(),
+            format!(
+                "{}{}{}{}",
+                line("755", "750", 0, "root"),
+                line("2775", "2750", 1002, "home/carol"),
+                line("711", "710", 60000, "home/sp ace"),
+                line("777", "750", 1000, "home/alice"),
+            )
+        );
+        f.done();
+    }
+
+    #[test]
+    fn home_check_reads_the_uid_range_from_login_defs() {
+        let f = fix("defs");
+        let t = &f.tree;
+        for uid in [1999, 2000, 2001, 2002] {
+            f.home(&format!("u{uid}"), 0o755, uid);
+        }
+        f.put(
+            "passwd",
+            &format!(
+                "a:x:1999:1::{t}/u1999:/bin/sh\nb:x:2000:1::{t}/u2000:/bin/sh\n\
+                 c:x:2001:1::{t}/u2001:/bin/sh\nd:x:2002:1::{t}/u2002:/bin/sh\n"
+            ),
+        );
+        f.put("mounts", ROOT_FS);
+        f.put(
+            "login.defs",
+            "# UID_MIN 5\n  UID_MIN\t\t 2000\nUID_MAX 2001\nSYS_UID_MAX 2500\nUID_MIN_X 1\n",
+        );
+        assert_eq!(f.detect(), (false, String::new()));
+        assert!(f.converge().0);
+        let modes: Vec<u32> = [1999, 2000, 2001, 2002]
+            .iter()
+            .map(|u| f.mode(&format!("u{u}")))
+            .collect();
+        assert_eq!(modes, [0o755, 0o750, 0o750, 0o755]);
+        assert_eq!(
+            f.detect(),
+            (true, String::new()),
+            "no NOTE when nothing is skipped"
+        );
+        f.done();
+    }
+
+    #[test]
+    fn a_home_that_is_not_local_is_never_touched() {
+        // autofs mounts on a lookup and NFS can hang: after the mount-table
+        // test (text only) no command may name such a home. `[` is a
+        // builtin, so the trace is the witness, not a PATH shim.
+        let f = fix("nonlocal");
+        let t = &f.tree;
+        f.home("nfs/n1", 0o755, 1000);
+        f.home("ro/r1", 0o755, 1002);
+        f.home("ok", 0o755, 1003);
+        f.put(
+            "passwd",
+            &format!(
+                "n:x:1000:1::{t}/nfs/n1:/bin/sh\na:x:1001:1::{t}/auto/a1:/bin/sh\n\
+                 r:x:1002:1::{t}/ro/r1:/bin/sh\nk:x:1003:1::{t}/ok:/bin/sh\n"
+            ),
+        );
+        f.put(
+            "mounts",
+            &format!(
+                "{ROOT_FS}srv:/x {t}/nfs/n1 nfs4 rw 0 0\nmap {t}/auto autofs rw 0 0\n\
+                 /dev/sdb1 {t}/ro ext4 ro 0 0\n"
+            ),
+        );
+        let cmd = home_command();
+        let witness = |script: &str| {
+            let (ok, out, trace) = f.bash("-xc", script);
+            assert!(ok, "{out}{trace}");
+            // The control: the local home is stat-ed, so the trace does show paths.
+            assert!(trace.contains(&format!("' -- {t}/ok\n")), "{trace}");
+            for home in ["nfs/n1", "auto/a1", "ro/r1"] {
+                let path = format!("{t}/{home}");
+                for l in trace.lines().filter(|l| l.contains(&path)) {
+                    let cmd = l.trim_start_matches('+').trim_start();
+                    assert!(
+                        cmd.starts_with("__anvil_fs_local ") || cmd.starts_with("__h="),
+                        "{home} is named after the mount-table test: {l}"
+                    );
+                }
+            }
+            trace
+        };
+        witness(&format!("if {}; then :; fi", cmd.detect));
+        witness(&cmd.converge);
+        assert_eq!(f.mode("ok"), 0o750, "closed by converge");
+        assert_eq!(f.mode("nfs/n1"), 0o755);
+        assert_eq!(f.mode("ro/r1"), 0o755);
+
+        // Rollback: a line for the NFS home, as if it had been local when
+        // anvil closed it. Owner, inode and mode match, so only the
+        // mount-table test keeps the rollback off it.
+        f.chmod_abs(&format!("{t}/nfs/n1"), 0o750);
+        f.put(
+            "state/homes",
+            &format!(
+                "{}755 750 1000 {} {t}/nfs/n1\n",
+                f.state(),
+                f.inode("nfs/n1")
+            ),
+        );
+        let trace = witness(&home_rollback());
+        assert!(
+            trace.contains(&format!("__anvil_fs_local {t}/nfs/n1\n")),
+            "the rollback did read the line: {trace}"
+        );
+        assert_eq!(f.mode("nfs/n1"), 0o750, "the rollback leaves it alone");
+        assert_eq!(f.mode("ok"), 0o755, "restored by rollback");
+        // No mount table, or none that names `/`: nothing counts as local.
+        f.chmod_abs(&format!("{t}/ok"), 0o755);
+        f.put("mounts", "");
+        let skipped = "NOTE: filesystem: 4 home(s) not checked: 4 not on a local filesystem";
+        assert_eq!(f.detect(), (true, skipped.to_string()));
+        fs::remove_file(format!("{}/mounts", f.dir)).expect("rm mounts");
+        assert_eq!(f.detect(), (true, skipped.to_string()));
+        f.done();
+    }
+
+    #[test]
+    fn a_home_whose_mode_cannot_be_read_is_skipped_not_converged() {
+        let f = fix("mute");
+        let t = &f.tree;
+        f.home("m", 0o755, 1000);
+        f.put("passwd", &format!("m:x:1000:1::{t}/m:/bin/sh\n"));
+        f.put("mounts", ROOT_FS);
+        assert!(!f.detect().0, "the control: readable, it is drift");
+        f.put("mute", &format!("{t}/m\n"));
+        assert_eq!(
+            f.detect(),
+            (
+                true,
+                "NOTE: filesystem: 1 home(s) not checked: 1 unreadable".to_string()
+            )
+        );
+        assert!(f.converge().0);
+        assert_eq!(f.mode("m"), 0o755);
+        assert_eq!(f.state(), "");
+        f.done();
+    }
+
+    #[test]
+    fn home_check_leaves_rootless_sandbox_slot_homes_alone() {
+        // `rootless_sandbox` keeps a slot user's home at root:755 and its
+        // detect demands exactly that; closing it would make the two modules
+        // fight. Such a home is not owned by its account, so it is skipped.
+        let f = fix("slot");
+        let t = &f.tree;
+        f.home("slot1", 0o755, 0);
+        f.put(
+            "passwd",
+            &format!("anvil-slot-1:x:1000:1000::{t}/slot1:/bin/sh\n"),
+        );
+        f.put("mounts", ROOT_FS);
+        assert_eq!(
+            f.detect(),
+            (
+                true,
+                "NOTE: filesystem: 1 home(s) not checked: 1 not owned by its account".to_string()
+            )
+        );
+        assert!(f.converge().0);
+        assert_eq!(f.mode("slot1"), 0o755);
+        f.done();
+    }
+
+    #[test]
+    fn home_rollback_restores_only_what_anvil_set_and_keeps_what_it_could_not() {
+        let f = fix("rb");
+        let t = &f.tree;
+        let names = ["back", "tighter", "recreated", "chowned", "stuck", "moved"];
+        let mut passwd = String::new();
+        for (i, n) in names.iter().enumerate() {
+            f.home(n, 0o755, 1000 + i as u32);
+            passwd.push_str(&format!("{n}:x:{}:1::{t}/{n}:/bin/sh\n", 1000 + i));
+        }
+        f.home("par/h", 0o755, 1010);
+        f.home("swapped", 0o755, 1011);
+        passwd.push_str(&format!(
+            "p:x:1010:1::{t}/par/h:/bin/sh\ns:x:1011:1::{t}/swapped:/bin/sh\n"
+        ));
+        f.put("passwd", &passwd);
+        f.put("mounts", ROOT_FS);
+        assert!(f.converge().0);
+        assert_eq!(f.state().lines().count(), 8);
+
+        // The owner closed it further; another inode; another owner; a home
+        // that has left the local filesystems since.
+        f.chmod_abs(&format!("{t}/tighter"), 0o700);
+        f.put(
+            "state/homes",
+            &f.state().replace(
+                &format!(" {} {t}/recreated\n", f.inode("recreated")),
+                &format!(" 1 {t}/recreated\n"),
+            ),
+        );
+        f.own("chowned", 4242);
+        f.put(
+            "mounts",
+            &format!("{ROOT_FS}srv:/x {t}/moved nfs4 rw 0 0\n"),
+        );
+        // A parent, and a home, swapped for a symlink since (rules 4 and 5).
+        // Each link leads to the same directory, so owner, inode and mode
+        // still match: only those two rules stop the chmod.
+        for moved in ["par", "swapped"] {
+            fs::rename(format!("{t}/{moved}"), format!("{t}/{moved}2")).expect("rename");
+            std::os::unix::fs::symlink(format!("{t}/{moved}2"), format!("{t}/{moved}"))
+                .expect("symlink");
+        }
+        // The line of the swapped home names the link itself (its inode and
+        // mode), so that only rule 5 stands between it and a chmod that
+        // would follow the link.
+        let link = fs::symlink_metadata(format!("{t}/swapped")).expect("lstat");
+        {
+            use std::os::unix::fs::MetadataExt;
+            f.put(
+                "state/homes",
+                &f.state().replace(
+                    &format!("755 750 1011 {} {t}/swapped\n", f.inode("swapped2")),
+                    &format!(
+                        "700 {:o} 1011 {} {t}/swapped\n",
+                        link.mode() & 0o7777,
+                        link.ino()
+                    ),
+                ),
+            );
+        }
+        assert!(f.state().contains("700 7"), "{}", f.state());
+        // And one whose chmod fails (an immutable home).
+        f.fail_chmod("stuck");
+
+        let (ok, out, _) = f.rollback();
+        assert!(!ok, "a failed restore fails the rollback:\n{out}");
+        assert!(
+            out.contains("FAILED: filesystem could not restore 1 home mode(s)"),
+            "{out}"
+        );
+        assert!(!out.contains("CHANGED:") && !out.contains("OK:"), "{out}");
+        assert_eq!(f.mode("back"), 0o755, "restored");
+        assert_eq!(f.mode("tighter"), 0o700, "the owner's mode stays");
+        for n in [
+            "recreated",
+            "chowned",
+            "stuck",
+            "moved",
+            "par2/h",
+            "swapped2",
+        ] {
+            assert_eq!(f.mode(n), 0o750, "{n} is left alone");
+        }
+        // Only the failed home stays recorded, so a later rollback retries it.
+        assert_eq!(
+            f.state(),
+            format!("755 750 1004 {} {t}/stuck\n", f.inode("stuck"))
+        );
+
+        fs::remove_file(format!("{}/bin/chmod", f.dir)).expect("rm chmod shim");
+        let (ok, out, _) = f.rollback();
+        assert!(ok, "{out}");
+        assert_eq!(
+            out.trim(),
+            "CHANGED: filesystem restored 1 home mode(s), left 0 alone"
+        );
+        assert_eq!(f.mode("stuck"), 0o755);
+        assert!(!std::path::Path::new(&format!("{}/state/homes", f.dir)).exists());
+        assert!(!std::path::Path::new(&format!("{}/state/homes.new", f.dir)).exists());
+
+        let (ok, out, _) = f.rollback();
+        assert!(ok);
+        assert_eq!(out.trim(), "OK: filesystem has no recorded home modes");
+
+        // Nothing restorable: OK with the count, state file gone.
+        f.put(
+            "state/homes",
+            &format!("755 750 1001 1 {t}/tighter\nnot a line\n"),
+        );
+        let (ok, out, _) = f.rollback();
+        assert!(ok);
+        assert_eq!(
+            out.trim(),
+            "OK: filesystem restored no home mode, left 1 alone"
+        );
+        assert!(!std::path::Path::new(&format!("{}/state/homes", f.dir)).exists());
+        f.done();
+    }
+
+    #[test]
+    fn a_home_that_cannot_be_closed_fails_the_converge() {
+        let f = fix("immutable");
+        let t = &f.tree;
+        f.home("stuck", 0o755, 1000);
+        f.home("later", 0o755, 1001);
+        f.put(
+            "passwd",
+            &format!("a:x:1000:1::{t}/stuck:/bin/sh\nb:x:1001:1::{t}/later:/bin/sh\n"),
+        );
+        f.put("mounts", ROOT_FS);
+        f.fail_chmod("stuck");
+        let (ok, out, err) = f.converge();
+        assert!(!ok, "{out}{err}");
+        assert_eq!(
+            out.trim(),
+            format!("FAILED: filesystem could not close the home {t}/stuck")
+        );
+        // The step stops there: nothing after the failed home is changed.
+        assert_eq!(f.mode("stuck"), 0o755);
+        assert_eq!(f.mode("later"), 0o755);
+        // It was recorded before the chmod. Its mode is not the mode anvil
+        // meant to set, so a rollback leaves it alone and drops the line.
+        assert_eq!(
+            f.state(),
+            format!("755 750 1000 {} {t}/stuck\n", f.inode("stuck"))
+        );
+        fs::remove_file(format!("{}/bin/chmod", f.dir)).expect("rm chmod shim");
+        let (ok, out, _) = f.rollback();
+        assert!(ok, "{out}");
+        assert_eq!(
+            out.trim(),
+            "OK: filesystem restored no home mode, left 1 alone"
+        );
+        assert_eq!(f.mode("stuck"), 0o755);
+        f.done();
+    }
+
+    #[test]
+    fn home_check_is_opt_in_and_its_rollback_always_renders() {
+        let describe = home_command().describe;
+        let has = |m: &FilesystemModule| {
+            m.declaration()
+                .commands
+                .iter()
+                .any(|c| c.describe == describe)
+        };
+        // The default is off: an existing config changes no home on upgrade.
+        assert!(!has(&module(|_| {})));
+        let on = module(|c| c.check_home_dirs = true);
+        assert!(has(&on));
+        // /tmp, homes, sticky, world-writable.
+        let order: Vec<String> = on
+            .declaration()
+            .commands
+            .iter()
+            .map(|c| c.describe.clone())
+            .collect();
+        assert_eq!(order[1], describe, "{order:?}");
+        assert_eq!(order.len(), 4);
+        // A host closed with the check on and then switched off must still
+        // get its homes back: the fragment renders either way, after /tmp's.
+        for m in [module(|_| {}), on, module(|c| c.tmp_noexec = false)] {
+            let rb = m.declaration().render_rollback();
+            assert!(rb.contains(&home_rollback()), "{rb}");
+            assert!(rb.trim_end().ends_with(home_rollback().trim_end()));
+        }
+        // FAILED: is in the home fragment only, on its failed-restore branch.
+        let rb = home_rollback();
+        assert_eq!(rb.matches("FAILED:").count(), 1);
+        let failed = rb.find("FAILED:").expect("failed branch");
+        let keep = rb.find("mv -f").expect("the failed lines are kept");
+        let drop = rb.find("rm -f").expect("the state file is removed");
+        assert!(keep < failed && failed < drop, "{rb}");
+        assert!(rb[failed..drop].contains("exit 1"));
+    }
+
+    #[test]
+    fn home_detect_and_converge_share_one_selection_and_the_probe_is_read_only() {
+        let cmd = home_command();
+        let fns = home_fns();
+        assert!(fns.contains("__anvil_fs_homes()"));
+        for s in [&cmd.detect, &cmd.converge, &home_rollback()] {
+            assert!(s.contains(&fns), "the one selection snippet");
+        }
+        for s in [&cmd.detect, &cmd.converge] {
+            assert_eq!(s.matches("< <(__anvil_fs_homes)").count(), 1);
+        }
+        let state = shell_escape(HOMES_STATE_FILE);
+        assert!(!cmd.detect.contains("chmod") && !cmd.detect.contains(&state));
+        let probe = module(|c| c.check_home_dirs = true)
+            .declaration()
+            .render_probe();
+        assert!(probe.contains("__anvil_fs_homes"));
+        assert!(!probe.contains("chmod g-w,o-rwx") && !probe.contains(&state));
+        // Converge records before it changes, and only removes bits.
+        let record = cmd.converge.find("mv -f").expect("record");
+        let chmod = cmd.converge.find("chmod g-w,o-rwx ").expect("chmod");
+        assert!(record < chmod);
+        // The local list is the design's.
+        assert!(fns.contains("/^(ext2|ext3|ext4|xfs|btrfs|zfs|f2fs)$/"));
+    }
+
+    #[test]
+    fn only_the_full_template_turns_the_home_check_on() {
+        let full = include_str!("../full_extra.toml");
+        let section = full
+            .split("\n[filesystem]\n")
+            .nth(1)
+            .expect("[filesystem] in the init --full template")
+            .split("\n[")
+            .next()
+            .expect("section body");
+        assert!(section.contains("\ncheck_home_dirs = true"), "{section}");
+        let cfg: FilesystemSection = toml::from_str(section).expect("template section parses");
+        assert!(cfg.check_home_dirs);
+        let bare: FilesystemSection = toml::from_str("").expect("empty section");
+        assert!(!bare.check_home_dirs);
+    }
+
+    // --- closed directories (#107) ------------------------------------------
+
+    /// Today's scan strings, kept verbatim: `scan_closed_dirs = true` must
+    /// give exactly these.
+    const OLD_STICKY_DETECT: &str = r#"[ -z "$(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type d -perm -0002 ! -perm -1000 -print 2>/dev/null)" ]"#;
+    const OLD_STICKY_CONVERGE: &str = r#"find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type d -perm -0002 ! -perm -1000 -exec chmod a+t {} + 2>/dev/null || true"#;
+    const OLD_WW_DETECT: &str = r#"[ -z "$(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type f -perm -0002 -print 2>/dev/null)" ]"#;
+    const OLD_WW_CONVERGE: &str = r#"find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers -o -path /var/lib/sysbox -o -path /var/lib/lxc -o -path '/home/*/.local/share/docker' -o -path '/home/*/.local/share/containers' \) -prune -o -type f -perm -0002 -exec chmod o-w {} + 2>/dev/null || true"#;
+
+    #[test]
+    fn scan_closed_dirs_true_keeps_the_full_scans() {
+        let (s, w) = (sticky_command(true), world_writable_command(true));
+        assert_eq!(s.detect, OLD_STICKY_DETECT);
+        assert_eq!(s.converge, OLD_STICKY_CONVERGE);
+        assert_eq!(w.detect, OLD_WW_DETECT);
+        assert_eq!(w.converge, OLD_WW_CONVERGE);
+        // The field reaches both commands, and the default is the new scan.
+        let probe = |m: FilesystemModule| m.declaration().render_probe();
+        let full = probe(module(|c| c.scan_closed_dirs = true));
+        assert!(full.contains(OLD_STICKY_DETECT) && full.contains(OLD_WW_DETECT));
+        assert!(!full.contains("NOTE:") && !full.contains(CLOSED));
+        let new = probe(module(|_| {}));
+        assert!(!new.contains(OLD_STICKY_DETECT) && !new.contains(OLD_WW_DETECT));
+        assert_eq!(new.matches("NOTE:").count(), 2, "one count per scan");
+        let bare: FilesystemSection = toml::from_str("").expect("empty section");
+        assert!(!bare.scan_closed_dirs);
+        let full = include_str!("../full_extra.toml");
+        assert!(
+            full.contains("\nscan_closed_dirs = false"),
+            "the template names it"
+        );
+    }
+
+    #[test]
+    fn closed_means_neither_group_nor_other_can_enter() {
+        assert_eq!(CLOSED, "-type d ! -perm -0010 ! -perm -0001 -prune");
+        // The nested find is one word for the outer find. GNU find refuses
+        // a second "{}" anywhere in the arguments of an -exec … {} +, so the
+        // word builds its braces itself; and it must parse.
+        for inner in [
+            scan_inner(WW_TEST, "-links +1 -exec chmod o-w \"$__b\" +"),
+            scan_inner(STICKY_TEST, "-exec printf 'S%.0s' \"$__b\" +"),
+        ] {
+            assert!(!inner.contains("{}"), "{inner}");
+            assert!(!inner.contains('\n'));
+            assert!(
+                inner.contains(PRUNE),
+                "the prune holds below a closed directory"
+            );
+            let out = Command::new("sh")
+                .args(["-n", "-c", &inner])
+                .output()
+                .expect("run sh -n");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        for c in [sticky_command(false), world_writable_command(false)] {
+            for s in [&c.detect, &c.converge] {
+                // Every placeholder is an outer one, alone before its "+".
+                assert_eq!(s.matches("{}").count(), s.matches(" {} +").count(), "{s}");
+                assert!(s.contains(" {} +") && !s.contains('\n'), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_detect_and_converge_differ_only_in_their_actions() {
+        // Replace each action by a marker: what is left must be one string.
+        // An action below a closed directory sits inside the quoted word.
+        let quoted = |s: &str| {
+            let q = shell_escape(s);
+            q[1..q.len() - 1].to_string()
+        };
+        let shape = scan_find(WW_TEST, "ACTION", Some("ACTION"));
+        assert_eq!(shape.matches("ACTION").count(), 2);
+        let w = world_writable_command(false);
+        let detect = w
+            .detect
+            .replace(&quoted(WW_BELOW_DETECT), "ACTION")
+            .replace("-exec printf 'D%.0s' {} +", "ACTION");
+        assert!(detect.contains(&shape), "{detect}");
+        let converge = w
+            .converge
+            .replace(&quoted(WW_BELOW_CONVERGE), "ACTION")
+            .replace("-exec chmod o-w {} +", "ACTION");
+        assert_eq!(converge, format!("{shape} 2>/dev/null || true"));
+        // Sticky: the converge only prunes a closed directory, so the two
+        // share the walk up to the closed test and the test after it.
+        let head = format!("find / -xdev {PRUNE} \\( {CLOSED}");
+        let tail = format!(" \\) -o {STICKY_TEST} ");
+        let s = sticky_command(false);
+        assert!(s.detect.contains(&head) && s.detect.contains(&tail));
+        assert!(s
+            .converge
+            .starts_with(&format!("{head}{tail}-exec chmod a+t {{}} +")));
+        assert!(w.detect.contains(&head) && w.converge.starts_with(&head));
+    }
+
+    impl Fix {
+        fn file(&self, rel: &str) {
+            let p = format!("{}/{rel}", self.tree);
+            fs::write(&p, "x").expect("write");
+            self.chmod_abs(&p, 0o666);
+        }
+
+        fn dir(&self, rel: &str, mode: u32) {
+            let p = format!("{}/{rel}", self.tree);
+            fs::create_dir_all(&p).expect("mkdir");
+            self.chmod_abs(&p, mode);
+        }
+
+        /// A scan string pointed at the tree: `/` is the tree, `/var/tmp` and
+        /// `/tmp` of the prune are `pruned` and `closed/skipme`.
+        fn scan(&self, script: &str) -> String {
+            let t = &self.tree;
+            let s = script
+                .replace("find / -xdev", &format!("find {t} -xdev"))
+                .replace("stat -c %d /)", &format!("stat -c %d {t})"))
+                .replace("-path /var/tmp ", &format!("-path {t}/pruned "))
+                .replace("-path /tmp ", &format!("-path {t}/closed/skipme "));
+            assert_eq!(s.matches(&format!("find {t} -xdev")).count(), 1, "{s}");
+            assert!(!s.contains("stat -c %d /)"), "{s}");
+            s
+        }
+
+        /// A scan detect on the tree: (converged, drift count, NOTE line or "").
+        fn scan_detect(&self, cmd: &ManagedCommand) -> (bool, String) {
+            let (ok, out, err) = self.bash(
+                "-c",
+                &format!(
+                    "if {}; then echo ALIGNED; else echo DRIFT; fi",
+                    self.scan(&cmd.detect)
+                ),
+            );
+            assert!(ok, "{out}{err}");
+            let note = out
+                .lines()
+                .find(|l| l.starts_with("NOTE:"))
+                .unwrap_or("")
+                .to_string();
+            assert!(out.contains("ALIGNED") != out.contains("DRIFT"), "{out}");
+            (out.contains("ALIGNED"), note)
+        }
+
+        fn scan_converge(&self, cmd: &ManagedCommand) {
+            let (ok, out, err) = self.bash("-c", &self.scan(&cmd.converge));
+            assert!(ok, "{out}{err}");
+        }
+    }
+
+    /// The fixture table of the design. Every directory stays readable by its
+    /// owner: the test is not root, and find's errors are discarded.
+    fn scan_tree(name: &str) -> Fix {
+        let f = fix(name);
+        for (d, mode) in [
+            ("open/sub", 0o755),
+            ("gclosed", 0o750),
+            ("g710", 0o710),
+            ("x711", 0o711),
+            ("closed/deep/er", 0o755),
+            ("closed/skipme", 0o755),
+            ("pruned", 0o755),
+            ("mnt", 0o700),
+        ] {
+            f.dir(d, mode);
+        }
+        for file in [
+            "open/ww",
+            "open/sub/ww",
+            "gclosed/ww",
+            "g710/ww",
+            "x711/ww",
+            "closed/ww",
+            "closed/deep/er/ww",
+            "closed/new\nline",
+            "closed/linked",
+            "closed/skipme/ww",
+            "mnt/ww",
+        ] {
+            f.file(file);
+        }
+        fs::hard_link(
+            format!("{}/closed/linked", f.tree),
+            format!("{}/pruned/linked2", f.tree),
+        )
+        .expect("hard link");
+        // World-writable directories without the sticky bit.
+        for (d, mode) in [
+            ("open/wwdir", 0o777),
+            ("wx772", 0o772),
+            ("closed/wwdir", 0o777),
+            ("w702", 0o702),
+            ("closed/skipme/wwdir", 0o777),
+            ("mnt/wwdir", 0o777),
+        ] {
+            f.dir(d, mode);
+        }
+        // A closed mount point of another filesystem (/boot/efi): the shim
+        // gives it another device number, and nothing below it is scanned.
+        f.put("otherdev", &format!("{}/mnt\n", f.tree));
+        // Last: closing it earlier would not hinder its owner, but keep the
+        // order of the design's table.
+        f.dir("closed", 0o700);
+        f
+    }
+
+    const WW_NOTE: &str =
+        "NOTE: filesystem: 3 world-writable file(s) below closed directories; not checked";
+
+    #[test]
+    fn world_writable_scan_skips_and_counts_what_lies_below_closed_directories() {
+        let f = scan_tree("ww");
+        let cmd = world_writable_command(false);
+        // Raw output: one byte per match. Six reachable or linked, three skipped
+        // (a name with a newline counts once); the prune path and the other
+        // filesystem appear in neither.
+        let find = scan_find(WW_TEST, "-exec printf 'D%.0s' {} +", Some(WW_BELOW_DETECT));
+        let (ok, raw, err) = f.bash("-c", &f.scan(&find));
+        assert!(ok, "{err}");
+        assert_eq!(raw.matches('D').count(), 6, "{raw}");
+        assert_eq!(raw.matches('S').count(), 3, "{raw}");
+        assert_eq!(raw.len(), 9, "{raw}");
+
+        assert_eq!(f.scan_detect(&cmd), (false, WW_NOTE.to_string()));
+        f.scan_converge(&cmd);
+        for fixed in [
+            "open/ww",
+            "open/sub/ww",
+            "gclosed/ww",
+            "g710/ww",
+            "x711/ww",
+            // More than one link: fixed, and so is its name in the prune path.
+            "closed/linked",
+            "pruned/linked2",
+        ] {
+            assert_eq!(f.mode(fixed), 0o664, "{fixed}");
+        }
+        for kept in [
+            "closed/ww",
+            "closed/deep/er/ww",
+            "closed/new\nline",
+            "closed/skipme/ww",
+            "mnt/ww",
+        ] {
+            assert_eq!(f.mode(kept), 0o666, "{kept}");
+        }
+        // Converge then detect: aligned, and the skipped files still counted.
+        assert_eq!(f.scan_detect(&cmd), (true, WW_NOTE.to_string()));
+
+        // A closed directory opened later: its files are drift from then on,
+        // and with nothing skipped there is no NOTE.
+        f.dir("closed", 0o750);
+        assert_eq!(f.scan_detect(&cmd), (false, String::new()));
+        f.scan_converge(&cmd);
+        assert_eq!(f.mode("closed/deep/er/ww"), 0o664);
+        assert_eq!(f.mode("closed/skipme/ww"), 0o666, "the prune path stays");
+        assert_eq!(f.scan_detect(&cmd), (true, String::new()));
+        f.done();
+    }
+
+    #[test]
+    fn sticky_scan_skips_and_counts_what_lies_below_closed_directories() {
+        let f = scan_tree("sticky");
+        let cmd = sticky_command(false);
+        let note =
+            "NOTE: filesystem: 2 world-writable directory(ies) without the sticky bit below closed directories; not checked";
+        assert_eq!(f.scan_detect(&cmd), (false, note.to_string()));
+        f.scan_converge(&cmd);
+        assert_eq!(f.mode("open/wwdir"), 0o1777);
+        assert_eq!(f.mode("wx772"), 0o1772, "group can enter: not closed");
+        for kept in ["closed/wwdir", "closed/skipme/wwdir", "mnt/wwdir"] {
+            assert_eq!(f.mode(kept), 0o777, "{kept}");
+        }
+        assert_eq!(f.mode("w702"), 0o702, "closed itself: counted, not changed");
+        assert_eq!(f.scan_detect(&cmd), (true, note.to_string()));
+        f.done();
+    }
+
+    #[test]
+    fn full_scans_still_fix_what_lies_below_closed_directories() {
+        let f = scan_tree("full");
+        let (w, s) = (world_writable_command(true), sticky_command(true));
+        assert_eq!(f.scan_detect(&w), (false, String::new()));
+        assert_eq!(f.scan_detect(&s), (false, String::new()));
+        f.scan_converge(&w);
+        f.scan_converge(&s);
+        assert_eq!(f.mode("closed/deep/er/ww"), 0o664);
+        assert_eq!(f.mode("closed/wwdir"), 0o1777);
+        assert_eq!(f.mode("w702"), 0o1702);
+        assert_eq!(f.scan_detect(&w), (true, String::new()));
+        assert_eq!(f.scan_detect(&s), (true, String::new()));
+        f.done();
+    }
+
     #[test]
     fn rendered_scripts_parse_under_bash_n() {
         use std::io::Write as _;
@@ -512,7 +1781,11 @@ mod tests {
             eprintln!("skipping: bash not available");
             return;
         }
-        let decl = module(|c| c.aide_baseline = true).declaration();
+        let decl = module(|c| {
+            c.aide_baseline = true;
+            c.check_home_dirs = true;
+        })
+        .declaration();
         for (kind, script) in [
             ("probe", decl.render_probe()),
             ("apply", decl.render_apply()),

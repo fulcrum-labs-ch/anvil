@@ -17,3 +17,6 @@ restrict_ssh = false         # same plain allow as step1: no allow→limit switc
 auto_reboot = false
 
 [lynis]
+
+[filesystem]
+check_home_dirs = true       # #107: the test home below is closed to 0750

@@ -58,8 +58,9 @@ the environment.
 | Fixture | Content |
 |---|---|
 | `step1.toml` | Tutorial step 1 (`examples/fresh-vps.toml`): `[users]` `ops` (sudo, your key), `[sshd] port = 22`, `[firewall] restrict_ssh = false`, `[updates] auto_reboot = false` |
-| `cis.toml` | Tutorial step 2 (`examples/fresh-vps-cis.toml`): `profile = "cis-level1"`, the same `ops`, `restrict_ssh = false`, `auto_reboot = false`, `[lynis]` |
+| `cis.toml` | Tutorial step 2 (`examples/fresh-vps-cis.toml`): `profile = "cis-level1"`, the same `ops`, `restrict_ssh = false`, `auto_reboot = false`, `[lynis]`, and `[filesystem] check_home_dirs = true` (#107; the profile leaves it off) |
 | `port.toml` | `cis.toml` plus `[sshd] port = 2222`. A full copy, because `profile` only works in the top-level file |
+| `fullscan.toml` | `cis.toml` plus `[filesystem] scan_closed_dirs = true` (#107). Only checked in step 7, never applied |
 | `step1-no-sshd.toml` | `step1.toml` with its `[sshd]` section deleted (#39 section removal) |
 | `containers.toml` | `--containers` only: `[docker]` (default `iptables_off = true`) and one compose project, `accept`: `nginx:alpine` on `127.0.0.1:18080` and `0.0.0.0:18081`, with a named volume `data` |
 | `containers-gone.toml` | `--containers` only: `containers.toml` with the `accept` project's section deleted (#39 section removal) |
@@ -185,8 +186,21 @@ lifeline is open.
 ### 4. CIS Level 1, score, status, report
 
 ```bash
+# before the apply, as root: the world-writable fixtures (#107)
+for u in anvil-accept-home anvil-accept-home2; do      # one login per useradd call
+  useradd -m -s /usr/sbin/nologin "$u"                 #   (skipped if the account exists)
+  chmod 0755 "$(getent passwd "$u" | cut -d: -f6)"     #   useradd makes a home 0750
+done
+chmod 0755 "$(getent passwd ops | cut -d: -f6)"        # the apply has to close this one too
+#   0666 files: ~home/open, ~home/closed/skipped (closed is 0700), ~home/closed/linked
+#   with a second name /var/tmp/anvil-accept-linked, and /opt/anvil-accept-ww
+#   tmpfs (mode 0700) on /mnt/anvil-accept-dev with one 0666 file under two names
 anvil apply -c $WORK/cis.toml --output json
 anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to change
+# after it, as root: both test homes 750; open, /opt and both linked names 664;
+#   closed/skipped and the tmpfs file still 666; state line "755 750 <uid> <inode> <home>",
+#   state file 0600; the home of ops (0755 before) has no g+w and no "other" bit; a fresh login as ops works
+anvil check -c $WORK/cis.toml --only filesystem --output json   # exit 0, a note "… world-writable file(s) below closed directories; not checked"; its time is printed
 anvil score -c $WORK/cis.toml --output json      # prints the Lynis index
 anvil status -c $WORK/cis.toml   # deprecated; warns on stderr
 anvil report -c $WORK/cis.toml --check
@@ -207,6 +221,14 @@ anvil report -c $WORK/cis.toml --check
 - **suid:** writes `/var/lib/anvil/suid.state`.
 - **filesystem:** `/tmp` is remounted `noexec` and kept that way by a
   `tmp.mount` drop-in or an fstab line; sticky-bit and world-writable checks.
+  With the fixture's `check_home_dirs`, the homes of `ops` and of the two
+  test accounts lose group-write and all "other" access, recorded in
+  `/var/lib/anvil/filesystem-homes.state`. This is the first run of the
+  scans on GNU `find`: the fixture files show what is fixed (reachable, or
+  more than one link), what is skipped and counted (below a `0700`
+  directory) and what is not scanned (a closed mount point of another
+  filesystem). `/home`, `/opt` and `/var/tmp` must be one filesystem, or the
+  hard link of the fixture fails the step.
 - **auditd:** installs `auditd` and writes `rules.d/99-anvil.rules`.
 - **fail2ban:** installs `fail2ban` and writes `jail.d/99-anvil.conf`.
 - **lynis:** installs `lynis`. `score` runs a full Lynis audit, which takes
@@ -270,8 +292,30 @@ anvil apply -c $WORK/cis.toml   # kernel changed
 anvil check -c $WORK/cis.toml   # exit 0
 ```
 
+Then the world-writable cases (#107), each with `check --only filesystem`:
+
+```bash
+chmod 0755 ~home/closed; chmod o+x ~home         # check: exit 3, both reasons named
+anvil apply -c $WORK/cis.toml                    # filesystem changed: closed/skipped 664, home 750, state line now "751 750 …"
+install -d -m 0700 /opt/anvil-accept-closed      # with a 0666 file f
+anvil check -c $WORK/cis.toml                    # exit 0: skipped
+anvil check -c $WORK/fullscan.toml               # exit 3, and no note about closed directories
+setfacl -m u:nobody:--x /opt/anvil-accept-closed # (installs acl if missing) check: exit 3, the ACL opens it
+setfacl -b …; chmod 0700 …
+install -d -m 0755 /opt/anvil-accept-closed/src  # f moved into it
+mount --bind /opt/anvil-accept-closed/src /mnt/anvil-accept-bind   # check: exit 3, reachable at the open path
+umount /mnt/anvil-accept-bind; rm -rf /opt/anvil-accept-closed     # check: exit 0
+```
+
+The bind mount uses an open directory below the closed one. A bind mount of
+the closed directory itself shows its `0700` at the mount point too, so the
+file would stay skipped, correctly.
+
 **Host:** a comment line added to the kernel sysctl drop-in. A comment has no
-runtime effect. `apply` writes the file back. **Reverted?** Yes. The
+runtime effect. `apply` writes the file back. The world-writable cases leave
+`~anvil-accept-home/closed` at `0755` and may leave the `acl` package
+installed; everything under `/opt/anvil-accept-closed` and the bind mount is
+removed. **Reverted?** Yes. The
 first-write `.anvil.bak` is not touched, because a backup is only taken
 before anvil's first change. **Lockout risk:** none.
 
@@ -443,9 +487,12 @@ ssh $SSH -p 2222 ops@<host> true; ... ss -Htln 'sport = :2222'  # c) gate: fresh
 # host.toml -> ops@2222
 anvil apply / check / diff -c $WORK/port.toml                 # d) converged on 2222
 ssh -p 2222 ops@<host> 'sudo -n ufw delete allow 22/tcp'      # e) gate: close the old port
+chmod 0700 ~anvil-accept-home2                                # closed further by hand: rollback must leave it
 anvil rollback -c $WORK/port.toml --only <every module but users>   # f)
 ssh $SSH -p 22 ops@<host> true; ... ss -Htln 'sport = :22'    # g) gate: back on 22
 # host.toml -> ops@22
+# as root: ~anvil-accept-home is 751 again (the mode before anvil's last chmod, step 7),
+#   ~anvil-accept-home2 is still 700, /var/lib/anvil/filesystem-homes.state is gone
 anvil check -c $WORK/cis.toml                                 # h) exit 3: drift after rollback
 ```
 
@@ -498,10 +545,15 @@ anvil check -c $WORK/cis.toml                                 # h) exit 3: drift
 anvil apply -c $WORK/cis.toml                    # CIS on 22 again
 anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to change
 ssh ops@<host> sudo -n ufw delete allow 2222/tcp
+# as root: userdel -r for anvil-accept-home, then for anvil-accept-home2 (one login per call);
+#   rm /opt/anvil-accept-ww /var/tmp/anvil-accept-linked;
+#   umount and rmdir /mnt/anvil-accept-dev
 ssh -S $WORK/lifeline.sock -O exit <host>        # at exit, when all gates passed
 ```
 
-**Host:** the same state as after step 4. The rule added in step 9a is removed.
+**Host:** the same state as after step 4. The rule added in step 9a is removed,
+and so are the test accounts and files of #107. The home of `ops` stays
+closed (`0750` or stricter).
 
 ## `--coding-agents` (alone, on a box in use)
 
@@ -682,7 +734,7 @@ console is the fallback.
 
 | Area | State | From |
 |---|---|---|
-| Users | `ops`: sudo NOPASSWD, your key, `/bin/bash`. No other account added; `anvil-accept-pam` is gone | step 3 (never rolled back) |
+| Users | `ops`: sudo NOPASSWD, your key, `/bin/bash`, home without group-write or "other" access. No other account added; `anvil-accept-pam`, `anvil-accept-home` and `anvil-accept-home2` are gone | step 3 (never rolled back), step 10 |
 | SSH | Port 22, CIS sshd drop-ins (`05-anvil.conf`, `05-anvil-crypto.conf`): no root login, no passwords, `MaxAuthTries 3` | step 10 |
 | Your access | `ssh -i <key> ops@<host>` on 22. The given user, if root, cannot log in over SSH | step 3 / 10 |
 | Firewall | ufw active, deny-in/allow-out, `22/tcp` ALLOW (re-added by the rollback, v4 and v6). No 2222 rule | steps 3, 9f, 10 |

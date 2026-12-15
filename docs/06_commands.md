@@ -113,9 +113,13 @@ module (#52). Exit `3` on drift (including an app that
 | `ok` | aligned; apply changes nothing there (it may still refresh the module's registry record) |
 | `unknown` | the probe failed. If an earlier module is `add` or `change`, the row names it, since that change may fix it. A forecast, not a promise: apply probes the module again only if no earlier failure or safety gate skips it |
 
-Under each row: the probe's reasons, the packages the module installs, and
-for a changing module with managed files, `anvil diff --only <module>` with
-the same `-c` and `--host`.
+Under each row: the probe's reasons, its notes (`note: …`), the packages the
+module installs, and for a changing module with managed files,
+`anvil diff --only <module>` with the same `-c` and `--host`.
+A note says what a probe left out, for example how many files a scan
+skipped. It is shown under an `ok` row too and never changes the exit code.
+The first 20 notes of a module are kept, each cut to 200 characters. If
+there were more, one further line says how many (`and N more`).
 Modules that left the config are listed above the plan, as described below.
 
 ```json
@@ -125,7 +129,10 @@ Modules that left the config are listed above the plan, as described below.
 ```
 
 `status` vocabulary (stable, for machines): `aligned`, `drifted`, `failed`. A
-`drifted` entry carries `reasons`; a `failed` entry carries `error`. `action`
+`drifted` entry carries `reasons`; a `failed` entry carries `error`. An
+`aligned` or `drifted` entry carries `notes` (a list of strings) when its
+probe printed any: at most 20 notes of at most 200 characters, and after
+them the string `and N more` if the probe printed more. `action`
 is the plan's word for the same row (`add`, `change`, `ok`, `unknown`). This
 matches `apply`/`rollback` in always emitting `status` — the one field a
 consumer reads for the outcome.
@@ -253,6 +260,15 @@ markdown). It measures anvil module coverage, not every benchmark control or
 CIS certification. `--check` probes each enabled module and overlays a live
 drift verdict (`aligned` / `drifted` / `failed`); probe failures make the exit
 code `1`.
+
+`aligned` for `filesystem` means: the enabled checks found nothing within
+their scope. The two scans cover the root filesystem only (`find -xdev`)
+and leave out `/tmp`, `/var/tmp`, `/proc`, `/sys`, `/dev`, `/run`, `/snap`
+and the container stores. They also skip what lies below a directory only
+its owner can enter. An audit that lists files by mode alone
+(`find -perm -0002`) can therefore still report files. `check` prints how
+many were skipped below closed directories; `[filesystem]
+scan_closed_dirs = true` scans those too, with the same scope otherwise.
 
 ```json
 { "available": 36, "enabled": 3, "checked": true, "categories": [

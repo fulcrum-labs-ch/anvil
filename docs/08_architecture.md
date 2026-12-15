@@ -85,7 +85,8 @@ From that one value the engine renders the probe, apply and rollback scripts
 and computes `diff`. Probe and apply share the same comparison, so they cannot
 disagree. Output comes back as `OK:` / `DRIFTED:` / `CHANGED:` / `FAILED:`
 lines, parsed once into `Verdict` and `ApplyStatus`, then printed as a table,
-JSON or NDJSON.
+JSON or NDJSON. A probe may also print `NOTE:` lines. They are no status:
+they say what the probe left out, and `check` shows them.
 
 ## A managed file's life
 

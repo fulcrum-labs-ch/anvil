@@ -367,7 +367,55 @@ No fields. Installs Lynis; the `score` command runs the audit.
 | `tmp_noexec` | `true` (`/tmp` `noexec,nosuid,nodev` via a `tmp.mount` drop-in) |
 | `check_sticky_bits` | `true` |
 | `check_world_writable` | `true` |
+| `scan_closed_dirs` | `false` (the two scans skip what lies below a closed directory; see below) |
+| `check_home_dirs` | `false` (`true` in the `init --full` template; see below) |
 | `aide_baseline` | `false` (install AIDE + initialize baseline) |
+
+The two scans (`check_sticky_bits`, `check_world_writable`) measure what
+other users can reach, not file modes alone. A directory is **closed** when
+neither its group nor "other" may enter it (no `g+x` and no `o+x`: `0700`,
+not `0750` or `0711`). Only its owner and root reach what lies below, so the
+scans do not report or change it. They count it instead, and `check` prints
+the count on a `NOTE:` line, also for an aligned module.
+
+- A world-writable file with more than one link is reported and fixed below
+  a closed directory too: its other name may lie somewhere open.
+- A file below a `0750` or `0755` directory is reported and fixed as before.
+- `scan_closed_dirs = true` also scans below closed directories, as anvil
+  did before, and prints no count. The scope stays the same: the root
+  filesystem only, without `/tmp`, `/var/tmp` and the container stores. Set it on a host that mounts a path below a closed directory
+  into a container (`-v ~/proj:/work`): the container enters at the mount
+  point, so every UID in it can write a `0666` file there. Set it too when
+  an audit judges the host by file modes only.
+- Not covered by the skip: a process that is already inside a closed
+  directory, or one that holds `CAP_DAC_READ_SEARCH`.
+
+`check_home_dirs` removes the group-write bit and every bit for "other" from
+the home directories of local users: `0755` becomes `0750`, `0711` becomes
+`0710`, `0750` and `0700` stay. Only the home directory itself is changed,
+and no bit is ever added.
+
+- Covered: accounts in `/etc/passwd` with a UID from `UID_MIN` to `UID_MAX`
+  (`/etc/login.defs`; 1000 and 60000 if unset), whatever their shell, and
+  `root` when its home is `/root`. System accounts are not covered.
+- A home is left alone, and counted in a `NOTE:` line of `check`, when its
+  path is not a plain absolute path (`/`, relative, a `.` or `..` part, a
+  doubled or trailing slash, a space or tab at the end), when two covered
+  accounts share it, when it is
+  not on a local read-write filesystem (`ext2`, `ext3`, `ext4`, `xfs`,
+  `btrfs`, `zfs`, `f2fs`; an NFS or autofs home is not even looked up), when
+  a directory above it is a symlink, not owned by root or writable by group
+  or other, when it is missing or not a directory, when its account does not
+  own it, or when its mode cannot be read.
+- It breaks a reader that reaches the home through "other": a web server or
+  another account's service reading files in it, or a tool tree shared from
+  a home. Leave the check off for such a host, move the data out of the
+  home, or add the reader to the home's group.
+- `rollback` gives a home its earlier mode back only if its owner, inode and
+  mode are still what anvil left, also after `check_home_dirs` was set back
+  to `false`. The modes are recorded in
+  `/var/lib/anvil/filesystem-homes.state`. A restore that fails is reported
+  as failed and stays recorded for the next `rollback`.
 
 ### `[docker]`
 

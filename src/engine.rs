@@ -670,6 +670,18 @@ pub const MARK_FAILED: &str = "FAILED:";
 /// reload steps that may still fail. Rollback fencing reads it to tell
 /// "listener moved, service reload failed" from "never moved".
 pub const MARK_LISTENER_MOVED: &str = "LISTENER-MOVED:";
+/// Information marker (not a status): a probe says what it left out, e.g.
+/// how many files a scan skipped. It never changes a verdict.
+pub const MARK_NOTE: &str = "NOTE:";
+
+/// The text of every `NOTE:` line, in order.
+pub fn parse_notes(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(MARK_NOTE))
+        .map(|n| n.trim().to_string())
+        .collect()
+}
 
 /// Interpret probe output. Any `DRIFTED:` line means drift; its text is a
 /// reason.
@@ -2356,6 +2368,25 @@ mod tests {
         // A FAILED line in *probe* output is not drift; probes report failure
         // through their exit code.
         assert_eq!(parse_probe("FAILED: boom\n"), Verdict::Aligned);
+    }
+
+    #[test]
+    fn notes_are_collected_and_are_not_a_status() {
+        assert_eq!(MARK_NOTE, "NOTE:");
+        assert_eq!(
+            parse_notes("OK: a\n  NOTE: filesystem: 3 skipped \nnoise\nNOTE:second\n"),
+            vec!["filesystem: 3 skipped".to_string(), "second".to_string()]
+        );
+        assert!(parse_notes("OK: a\nDRIFTED: b\nnote: c\n").is_empty());
+        // A note is no verdict: aligned stays aligned, and drift keeps only
+        // its own reasons.
+        assert_eq!(parse_probe("NOTE: x\nOK: a\n"), Verdict::Aligned);
+        match parse_probe("NOTE: x\nDRIFTED: y\n") {
+            Verdict::Drifted(r) => assert_eq!(r, vec!["y".to_string()]),
+            _ => panic!("expected drift"),
+        }
+        assert_eq!(parse_apply("NOTE: x\nOK: a\n"), ApplyStatus::Ok);
+        assert_eq!(parse_apply("NOTE: x\nCHANGED: a\n"), ApplyStatus::Changed);
     }
 
     #[test]

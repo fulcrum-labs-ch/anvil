@@ -1,6 +1,7 @@
 # Design: world-writable scans measure real exposure (#107)
 
-Status: **proposed, not implemented**. Problem: part 2 of #105. Tracking
+Status: **implemented, not yet run on a host** (the acceptance steps are
+written; the run is the operator's). Problem: part 2 of #105. Tracking
 issue: #107. Nothing here was run against a host. Each claim names the
 file, man page or source it rests on; what could not be checked is listed
 under "Not verified".
@@ -85,7 +86,8 @@ below it. Each directory is read once.
 ```text
 find / -xdev PRUNE \( CLOSED -exec sh -c INNER sh {} + \) -o TEST OUTER
 
-INNER = __r=$(stat -c %d /)
+INNER = __b='{''}'
+        __r=$(stat -c %d /)
         for __d; do
           [ "$(stat -c %d -- "$__d")" = "$__r" ] || continue
           find "$__d" -xdev PRUNE TEST BELOW
@@ -94,9 +96,9 @@ INNER = __r=$(stat -c %d /)
 
 | Rule | `TEST` | `OUTER` (reachable) | `BELOW` (under a closed directory) |
 |---|---|---|---|
-| world-writable, detect | `-type f -perm -0002` | `-exec printf 'D%.0s' {} +` | `\( -links +1 -exec printf 'D%.0s' {} + -o -exec printf 'S%.0s' {} + \)` |
-| world-writable, converge | same | `-exec chmod o-w {} +` | `-links +1 -exec chmod o-w {} +` |
-| sticky, detect | `-type d -perm -0002 ! -perm -1000` | `-exec printf 'D%.0s' {} +` | `-exec printf 'S%.0s' {} +` |
+| world-writable, detect | `-type f -perm -0002` | `-exec printf 'D%.0s' {} +` | `\( -links +1 -exec printf 'D%.0s' "$__b" + -o -exec printf 'S%.0s' "$__b" + \)` |
+| world-writable, converge | same | `-exec chmod o-w {} +` | `-links +1 -exec chmod o-w "$__b" +` |
+| sticky, detect | `-type d -perm -0002 ! -perm -1000` | `-exec printf 'D%.0s' {} +` | `-exec printf 'S%.0s' "$__b" +` |
 | sticky, converge | same | `-exec chmod a+t {} +` | no nested `find`; the closed directory is only pruned |
 
 - Detect captures the output. It is a string of `D` (drift) and `S`
@@ -116,6 +118,15 @@ INNER = __r=$(stat -c %d /)
   unscanned, as today.
 - `INNER` is one word passed through `escape::shell_escape`; `PRUNE`
   contains single quotes.
+- **No `{}` inside `INNER`.** GNU `find` accepts one `{}` among all the
+  arguments of an `-exec … {} +` and looks for it inside each argument, so
+  a nested `{} +` written into the word makes the outer `find` stop before
+  it scans anything ("Only one instance of {} is supported"). Quoting the
+  word does not help. BSD `find` takes it, which is why the scratch run
+  below did not show it. The word therefore builds the two characters
+  itself (`__b='{''}'`) and the nested actions use `"$__b"`. A unit test
+  pins that the word holds no `{}`; the fixture tests on the Linux CI are
+  the first run on GNU `find`.
 - Primaries used: `-perm`, `-links`, `-prune`, `-exec … {} +`, `-xdev`. All
   POSIX. `stat -c` is GNU.
 
@@ -270,7 +281,7 @@ skipped is not touched by any later test:
 
 | # | Skipped when | Reason |
 |---|---|---|
-| 1 | The path is empty, `/`, or not absolute | Never chmod `/`. |
+| 1 | The path is empty, `/`, not absolute, has a `.`, `..` or empty part (a doubled or trailing slash), or ends in a space or tab | Never chmod `/`. Test 3 matches the path text, so a path such as `/var/../mnt/nfs-home` would hide its mount: none of its prefixes equals the mount point. The shell's `read` drops trailing blanks, so `/home/z ` would be tested and changed as `/home/z`, another directory. |
 | 2 | The path is the home of two covered accounts | Closing it would lock out the one that does not own it (`users.rs::distinct_key_files` knows this case). |
 | 3 | The path, or a directory above it, is not on a local read-write filesystem **(decided)** | See below. |
 | 4 | A directory above it is a symlink, is not owned by root, or is writable by group or other | The account could swap its home for a symlink between the test and the `chmod`. With `/home/<name>` under a root-owned `/home` this cannot happen. |
@@ -283,7 +294,9 @@ each prefix of the path, from `/` down to the home, it takes the last line
 of `/proc/self/mounts` whose mount point is that prefix (octal escapes
 decoded). The home is skipped when that line has a type outside the local
 list (`ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `zfs`, `f2fs`) or the option
-`ro`. Only then does test 4 `lstat` that prefix, and it stops at a symlink.
+`ro`, or when no prefix has a line at all (no mount table). Test 3 is done
+for every prefix before test 4 `lstat`s the first one, and test 4 stops at
+a symlink.
 
 - An indirect autofs map (`/home` is type `autofs`) is skipped at `/home`. No
   name below it is looked up, so nothing is mounted.
@@ -395,9 +408,15 @@ per home:
   "before".
 - **Rollback** restores `<mode before>` only when all of these hold: the
   path passes skip rules 3 to 5 again; its owner is `<uid>`; its inode is
-  `<inode>`; and its **current mode is `<mode after>`**. Then the state file
-  is removed. It prints `CHANGED:` or `OK:` with the number of homes left
-  alone, never `FAILED:`. A second run finds no file and prints `OK:`.
+  `<inode>`; and its **current mode is `<mode after>`**. A home that fails
+  one of these is left alone and its line is dropped. It prints `CHANGED:`
+  or `OK:` with the number of homes left alone, and the state file is
+  removed. A second run finds no file and prints `OK:`.
+- **A restore that fails** (the `chmod` itself, on an immutable home) is
+  not dropped: the state file is rewritten with only those lines, the
+  fragment prints `FAILED:` and exits 1, and a later rollback retries
+  them. It is the last fragment of the module's rollback, so the `/tmp`
+  part has run by then.
 - **The fragment renders whenever `[filesystem]` is enabled**, whatever
   `check_home_dirs` says. Without the file it is a no-op. Turning the check
   off and rolling back still restores.
@@ -458,15 +477,18 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
   and drifted modules. `check` prints them under the module row, also when
   the action is `ok`. JSON gains `"notes": [...]`, only when not empty.
 - A note is text from a host or a plugin. It passes through `inert(…, 200)`
-  like a drift reason (`src/cli.rs`), and at most 20 notes per module are
-  kept; the rest become one line "and N more".
+  like a drift reason (`src/cli.rs`). The first 20 notes of a module are
+  kept, each cut to 200 characters, also in JSON; the rest become one line
+  "and N more".
 - AGENTS.md names four markers. Step 1 adds `NOTE:` there as a non-status
   marker.
 - `status` shares the probes. Its human output prints no reasons today and
   prints no notes; its JSON gains the same `notes` key.
 - `report --check` stays one verdict per module. `report.rs` lists
   `filesystem` under a CIS category, so the docs must say what "aligned"
-  means here (step 3).
+  means here (step 3): nothing found within the scope of the enabled
+  checks, which `PRUNE` and `-xdev` limit with either value of
+  `scan_closed_dirs`.
 - No baseline. A jump shows when two `check` outputs are compared. Open
   question 1.
 
@@ -478,16 +500,16 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
 | **A process already inside** a closed directory | Path resolution checks search permission on each directory it walks (path_resolution(7)). A process that does not walk the closed directory is not stopped by it: an inherited working directory (`cd ~/proj; sudo -u svc tool`), a unit with `User=` and a working directory in a home, a passed directory descriptor, a process that was inside before the directory was closed. For it the file mode decides: `0644` stops it, `0666` does not. | **New gap** for the skipped files. Closing a directory evicts nobody. Not detected. |
 | **`CAP_DAC_READ_SEARCH`** without `CAP_DAC_OVERRIDE` | Such a process (some backup and log agents) passes every directory; then the file mode decides (capabilities(7): "Bypass file read permission checks and directory read and execute permission checks"). | **New gap** for the skipped files. No anvil unit grants this capability (`rg CAP_DAC src/modules` is empty). |
 | **Bind mount into a container** (`-v ~/proj:/work`) | The container enters at the mount point and never walks the home. Every UID in it can write a `0666` file. Today the host scan finds the file and `chmod o-w` fixes the inode, also for the container. After this change a file below a closed directory stays `0666`. | **New gap**, on the hosts anvil builds for agents and runners. Such a host sets `scan_closed_dirs = true`. Not run. |
-| Hard link in `/tmp` or `/var/tmp` | The home name is skipped, the other name is in `PRUNE`. | Covered: more than one link is always drift. `fs.protected_hardlinks` does not help here and is not relied on. |
+| Hard link in `/tmp` or `/var/tmp` | The home name is skipped, the other name is in `PRUNE`. | Covered: more than one link below a closed directory is always drift. `fs.protected_hardlinks` does not help here and is not relied on. |
 | **ACL mask**, home check | A home with mode `0750` and an ACL can let named users in with `r-x`; the home check passes. | Accepted, not detected. Part 1 is not affected: such a directory is not closed, so it is scanned. |
 | ACL, scans | A named entry cannot open a closed directory: the mask has no `x`. | Covered by the definition. Not run on Linux. |
 | Group members | A `0750` directory lets its group in. | Covered: it is not closed, so files below it are scanned. |
-| Bind mount of a closed tree on the same filesystem at an open path | Same device, so `find` descends at the open path and finds the file. | Expected to be covered. Not run. |
+| Bind mount on the same filesystem at an open path | A bind mount shows the mode of its source directory, not of the old mount point. A closed directory mounted elsewhere is still `0700` there: still closed, still skipped, and still not reachable. A directory that is open itself but lies below a closed one becomes reachable at the mount point: same device, so `find` descends there and finds the file. | Expected to be covered. Not run. |
 | A directory opened later | From then on the files are exposed. The next `check` reports them. Nothing notices in between. | Run `check` on a schedule. |
 | Races between detect and converge | Converge runs its own `find`; a tree opened or closed in between is handled as it is at that moment. | Converge is idempotent and only removes bits. |
 | Path swap during `-exec chmod` | A user who owns a scanned directory can swap an entry for a symlink between `find`'s test and `chmod`. | Exists today. Closed trees are still walked, now only for files with more than one link, so the window is narrower there and unchanged elsewhere. |
 | Home swapped for a symlink | Needs a writable directory above the home. | Covered by skip rule 4, in apply and in rollback. The race itself was not run. |
-| Audits that read file modes only | A CIS-style `find -perm -0002` still lists files below closed directories. anvil says aligned, the audit says finding. The `NOTE:` count is close to the audit's number, not equal: `PRUNE` paths and other filesystems differ. | `scan_closed_dirs = true` scans as today. `docs/04_modules.md` and the `report` docs say that the rule measures reachability. |
+| Audits that read file modes only | A CIS-style `find -perm -0002` still lists files below closed directories. anvil says aligned, the audit says finding. The `NOTE:` count is close to the audit's number, not equal: `PRUNE` paths and other filesystems differ. | `scan_closed_dirs = true` scans as today, with today's scope (`PRUNE`, `-xdev`). `docs/04_modules.md` and the `report` docs say that the rule measures reachability. |
 | Files on another filesystem | `find / -xdev` never scanned them. | Exists today. Open question 3. |
 
 ## Alternatives
@@ -541,7 +563,7 @@ Two traps the review and the scratch run showed:
 | Homes: the `root:755` home of a `rootless_sandbox` slot user | not covered; the test names that module |
 | Homes: detect and converge expand the same selection snippet | the two cannot cover different homes |
 | Homes: the state line | written before the `chmod`; replaced by a later `chmod`; not written without one |
-| Homes: rollback | restored when the mode is still the mode set; left alone after the owner changed it, with another inode, with another owner; state file gone; second run `OK:` |
+| Homes: rollback | restored when the mode is still the mode set; left alone after the owner changed it, with another inode, with another owner; state file gone; second run `OK:`; a failed `chmod` prints `FAILED:` and keeps only its line |
 | `check_home_dirs = false` | no home command; the rollback fragment is still there |
 | An empty `[filesystem]` section | no home command (the default is `false`) |
 | The `init --full` template; the built-in profiles | the template names `check_home_dirs = true` and `scan_closed_dirs = false`; no profile names `check_home_dirs` |
@@ -559,19 +581,19 @@ Only a real host can show (steps to add to `scripts/acceptance.sh` and
 
 | Stage | Step |
 |---|---|
-| before step 4 | Create `anvil-accept-home` (`useradd -m`), set its home `0755`. Put `0666` files: one in the home, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one in `/opt`. The config has `check_home_dirs = true`. |
+| before step 4 | Create `anvil-accept-home` and `anvil-accept-home2` (one `useradd -m` call each) and set each home to `0755` (`useradd` makes it `0750`). Put `0666` files: one in the home, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one in `/opt`. The config has `check_home_dirs = true`. |
 | 4, after apply | Home is `750`. The home file, the `/opt` file and both names of the linked file lost `o+w`. The file in the `0700` directory is still `0666`. The state file holds `755 750 <uid> <inode> <home>`. `check` is aligned and prints a `NOTE:` with a count of at least 1. GNU `find` and `printf` semantics are confirmed here. |
-| 4 | `/boot/efi` or another closed mount point: no file below it is counted or changed (device guard). |
-| 4 | The login account's home has no `g+w` or `o+rwx` and the next SSH command still works (StrictModes). |
+| 4 | A closed mount point of another filesystem (a tmpfs with mode `0700` on `/mnt/anvil-accept-dev`, standing in for `/boot/efi`): a `0666` file with two names below it is not changed and `check` is aligned (device guard). Two names, because a file with one link would be left alone with or without the guard. |
+| 4 | The login account's home, set to `0755` with the fixtures (`useradd` makes it `0750`, and then the check could not fail), has no `g+w` or `o+rwx` after the apply and the next SSH command still works (StrictModes). |
 | 4 | Print the time of `check --only filesystem` (not asserted). |
 | 5, after reboot | Still aligned. |
-| 7, drift | `chmod 755` on the `0700` directory: `check` reports the world-writable reason; apply fixes the file. `chmod o+rx` on the test home: `check` reports the home; apply closes it; the state line is replaced. |
+| 7, drift | `chmod 755` on the `0700` directory: `check` reports the world-writable reason; apply fixes the file. `chmod o+x` on the test home (`0751`): `check` reports the home; apply closes it; the state line is replaced by `751 750 …`, which a `755` could not show. |
 | 7 | Set `scan_closed_dirs = true` and put a new `0666` file in a `0700` directory: `check` reports it and prints no `NOTE:`. Set it back. |
 | 7 | `setfacl -m u:nobody:--x` on a `0700` directory with a `0666` file: the directory is no longer closed and the file is reported. |
-| 7 | `mount --bind` a `0700` directory with a `0666` file to `/mnt/anvil-accept-bind` (`0755`): `check` reports the file; unmount. |
+| 7 | `mount --bind` an open (`0755`) directory that lies below a `0700` directory, with a `0666` file, to `/mnt/anvil-accept-bind`: `check` reports the file; unmount. The source must be open: a `0700` source is `0700` at the mount point too and the file would stay skipped. |
 | `--podman` | Unchanged steps must still pass: rootless containers start with closed homes. |
-| 9, rollback | Test home back to `0755`; state file gone. A second test home that was set to `700` by hand after the apply is left at `700`. |
-| 10, clean up | `userdel -r` the test accounts; remove the `/opt` and `/var/tmp` files. |
+| 9, rollback | Test home back to `0751`, the mode before anvil's last `chmod` (step 7); state file gone. A second test home that was set to `700` by hand after the apply is left at `700`. |
+| 10, clean up | `userdel -r` each test account, one call per login; remove the `/opt` and `/var/tmp` files and the tmpfs. |
 
 ## Implementation plan
 
@@ -651,7 +673,7 @@ For the operator. Each has a recommendation; none was assumed silently.
 
 Settled since the first version: the default of `check_home_dirs`
 (decided: `false` in the code), a strict mode (decided:
-`scan_closed_dirs`), and the fifth marker (the review found no parser that
+`scan_closed_dirs`), and the `NOTE:` marker (the review found no parser that
 breaks and one non-status marker in use already).
 
 1. **Is a jump of the skipped count drift?** It needs a stored baseline, and

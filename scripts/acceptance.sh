@@ -1331,7 +1331,7 @@ prep() {
 }
 gate "connect, open lifeline session, wait for cloud-init" prep
 
-validate_all() { local f; for f in step1 step1-no-sshd cis port containers containers-gone beszel podman podman-services podman-forge podman-v2; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
+validate_all() { local f; for f in step1 step1-no-sshd cis fullscan port containers containers-gone beszel podman podman-services podman-forge podman-v2; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
 step "validate fixtures (local)" validate_all
 gate "doctor ($LOGIN@22)" ff doctor -c "$WORK/step1.toml" --timeout 60
 
@@ -1363,9 +1363,72 @@ sshd_rolled_back() {
 step "section removal: rollback --only sshd runs its stored script" sshd_rolled_back
 step "section removal: re-apply step 1 (sshd back)" apply_ok step1.toml step1-back
 
+# 2a. World-writable exposure (#107): a test home and 0666 files that the
+# CIS apply must fix, skip and count, or leave alone. /home, /opt and
+# /var/tmp must be one filesystem (a hard link crosses them).
+WW_SETUP=$(cat <<'EOF'
+for u in anvil-accept-home anvil-accept-home2; do
+  id "$u" >/dev/null 2>&1 || useradd -m -s /usr/sbin/nologin "$u"
+  chmod 0755 "$(getent passwd "$u" | cut -d: -f6)"
+done
+# useradd made the home of ops 0750 (HOME_MODE): open it, so that the apply
+# has to close it and the login after it says something about StrictModes.
+chmod 0755 "$(getent passwd ops | cut -d: -f6)"
+h=$(getent passwd anvil-accept-home | cut -d: -f6)
+install -d -m 0700 -o anvil-accept-home "$h/closed"
+for f in "$h/open" "$h/closed/skipped" "$h/closed/linked" /opt/anvil-accept-ww; do : > "$f"; chmod 0666 "$f"; done
+ln -f "$h/closed/linked" /var/tmp/anvil-accept-linked
+# A closed mount point of another filesystem (like /boot/efi): nothing below
+# it is scanned, not even a file with two links.
+install -d /mnt/anvil-accept-dev
+mountpoint -q /mnt/anvil-accept-dev || mount -t tmpfs -o mode=0700 tmpfs /mnt/anvil-accept-dev
+: > /mnt/anvil-accept-dev/a; chmod 0666 /mnt/anvil-accept-dev/a
+ln -f /mnt/anvil-accept-dev/a /mnt/anvil-accept-dev/b
+echo "  ww: fixtures in $h, /opt, /var/tmp and /mnt/anvil-accept-dev"
+EOF
+)
+step "world-writable fixtures: test homes and the home of ops at 0755, 0666 files open, closed, linked" rsudo "$OPS" 22 "$WW_SETUP"
+
 # 2. CIS Level 1, idempotency, score, report.
 step "CIS apply" apply_ok cis.toml cis
 step "CIS idempotent: re-apply ok, check 0, diff empty" converged cis.toml cis
+
+# 2b. What the apply did with the fixtures of 2a (first run on GNU find).
+WW_IS='rc=0; is() { if [ "$(stat -c %a "$2")" = "$1" ]; then echo "  ok: $2 is $1"; else echo "  FAIL: $2 is $(stat -c %a "$2"), expected $1"; rc=1; fi; }
+h=$(getent passwd anvil-accept-home | cut -d: -f6); h2=$(getent passwd anvil-accept-home2 | cut -d: -f6); st=/var/lib/anvil/filesystem-homes.state'
+WW_APPLIED=$(cat <<'EOF'
+is 750 "$h"; is 750 "$h2"
+is 664 "$h/open"; is 664 /opt/anvil-accept-ww
+is 664 "$h/closed/linked"; is 664 /var/tmp/anvil-accept-linked
+is 666 "$h/closed/skipped"; is 666 /mnt/anvil-accept-dev/a
+is 600 "$st"
+want="755 750 $(stat -c '%u %i' "$h") $h"
+grep -qxF "$want" "$st" || { echo "  FAIL: no state line '$want'"; rc=1; }
+o=$(getent passwd ops | cut -d: -f6)
+[ $(( 0$(stat -c %a "$o") & 027 )) -eq 0 ] || { echo "  FAIL: $o is $(stat -c %a "$o")"; rc=1; }
+exit $rc
+EOF
+)
+# fs_check <fixture> <tag> <exit>: check --only filesystem, JSON in $WORK/<tag>.json
+fs_check() {
+  local rc=0
+  ff check -c "$WORK/$1" --only filesystem --output json --timeout "$TIMEOUT" > "$WORK/$2.json" || rc=$?
+  want_rc "$3" "$rc"
+}
+# fs_has <tag> <reasons|notes> <text>: the filesystem row carries it
+fs_has() {
+  [[ $DRY == 1 ]] && return 0
+  jq -e --arg k "$2" --arg t "$3" '.[0].modules[] | select(.module == "filesystem") | (.[$k] // [])[] | select(contains($t))' "$WORK/$1.json" >/dev/null
+}
+ww_applied() {
+  rsudo "$OPS" 22 "$WW_IS"$'\n'"$WW_APPLIED" || return 1
+  rssh "$OPS" 22 true || { note "no login after the home check (StrictModes)"; return 1; }
+  local t=$SECONDS
+  fs_check cis.toml ww-check 0 || return 1
+  note "check --only filesystem took $((SECONDS - t))s (not asserted)"
+  fs_has ww-check notes "world-writable file(s) below closed directories; not checked" || { note "no NOTE with the skipped count"; return 1; }
+}
+step "world-writable: homes 0750, open and linked files fixed, closed ones skipped and counted" ww_applied
 score() {
   ff score -c "$WORK/cis.toml" --output json --timeout "$TIMEOUT" > "$WORK/score.json"
   [[ $DRY == 1 ]] || jq -r '.[0] | "  lynis hardening index: \(.index // "n/a")"' "$WORK/score.json"
@@ -1444,6 +1507,47 @@ drift() {
   want_rc 0 "$rc"
 }
 step "drift: hand edit -> check 3, diff shows it, apply fixes, check 0" drift
+
+# 5b. World-writable drift (#107): a closed directory opened, a home opened,
+# the full scan, an ACL, and a bind mount of an open directory below a closed one.
+WW_DRIFT_FIXED=$(cat <<'EOF'
+is 664 "$h/closed/skipped"; is 750 "$h"
+grep -qxF "751 750 $(stat -c '%u %i' "$h") $h" "$st" || { echo "  FAIL: the state line of $h was not replaced"; rc=1; }
+[ "$(grep -c " $h\$" "$st")" = 1 ] || { echo "  FAIL: more than one state line for $h"; rc=1; }
+exit $rc
+EOF
+)
+ww_drift() {
+  local c=/opt/anvil-accept-closed
+  rsudo "$OPS" 22 "$WW_IS"$'\nchmod 0755 "$h/closed"; chmod o+x "$h"' || return 1
+  fs_check cis.toml ww-drift 3 || return 1
+  { fs_has ww-drift reasons "world-writable bit on files" && fs_has ww-drift reasons "home directories"; } \
+    || { note "check does not name both reasons"; return 1; }
+  apply_ok cis.toml ww-drift-apply && assert_status "$WORK/ww-drift-apply.json" filesystem changed || return 1
+  rsudo "$OPS" 22 "$WW_IS"$'\n'"$WW_DRIFT_FIXED" || return 1
+
+  # scan_closed_dirs = true reports what the default skips, and prints no count.
+  rsudo "$OPS" 22 "install -d -m 0700 $c; : > $c/f; chmod 0666 $c/f" || return 1
+  fs_check cis.toml ww-closed 0 || return 1
+  { fs_check fullscan.toml ww-full 3 && fs_has ww-full reasons "world-writable bit on files"; } || { note "the full scan does not report $c/f"; return 1; }
+  ! { [[ $DRY == 0 ]] && fs_has ww-full notes "below closed directories"; } || { note "the full scan printed a skipped count"; return 1; }
+
+  # A named ACL entry with x: the group bits are the mask, so not closed.
+  rsudo "$OPS" 22 "command -v setfacl >/dev/null || apt-get install -y -qq -o DPkg::Lock::Timeout=300 acl </dev/null >/dev/null; setfacl -m u:nobody:--x $c" || return 1
+  { fs_check cis.toml ww-acl 3 && fs_has ww-acl reasons "world-writable bit on files"; } || { note "a directory opened by an ACL is still skipped"; return 1; }
+  rsudo "$OPS" 22 "setfacl -b $c; chmod 0700 $c" || return 1
+
+  # An open directory below the closed one, bind-mounted at an open path:
+  # the file is reachable there, so it is drift. (A bind mount of the closed
+  # directory itself would carry its 0700 and stay skipped.)
+  rsudo "$OPS" 22 "install -d -m 0755 $c/src /mnt/anvil-accept-bind; mv $c/f $c/src/f; mount --bind $c/src /mnt/anvil-accept-bind" || return 1
+  local rc=0
+  { fs_check cis.toml ww-bind 3 && fs_has ww-bind reasons "world-writable bit on files"; } || { note "the bind-mounted file is not reported"; rc=1; }
+  rsudo "$OPS" 22 "umount /mnt/anvil-accept-bind; rmdir /mnt/anvil-accept-bind; rm -rf $c" || return 1
+  [[ $rc == 0 ]] || return 1
+  fs_check cis.toml ww-end 0
+}
+step "world-writable drift: opened directory and home, full scan, ACL, bind mount" ww_drift
 
 # 6. Opt-in module stages: apply, converged, own checks, rollback --only.
 if [[ $CONTAINERS == 1 ]]; then
@@ -1823,13 +1927,24 @@ step "port move: idempotent on $NEW_PORT" converged port.toml port
 # below must re-open 22 itself. Safe: login on 2222 is proven above.
 gate "close old port: ufw delete allow 22/tcp" \
   rssh "$OPS" "$NEW_PORT" "sudo -n ufw delete allow 22/tcp && ! sudo -n ufw status | grep -E '^22(/tcp)?[[:space:]]' >/dev/null"
+# The home check's rollback (#107): a home is restored only while it is as
+# anvil left it. home2 is closed further by hand before the rollback.
+WW_ROLLED_BACK=$(cat <<'EOF'
+is 751 "$h"; is 700 "$h2"
+[ ! -e "$st" ] || { echo "  FAIL: $st is still there"; rc=1; }
+exit $rc
+EOF
+)
 rollback_cycle() {
   local only; only=$(modules_but_users "$WORK/port-move.json")
+  rsudo "$OPS" "$NEW_PORT" 'chmod 0700 "$(getent passwd anvil-accept-home2 | cut -d: -f6)"' || return 1
   rollback_only port.toml rollback "$only"
 }
 step "rollback everything but users (as $OPS@$NEW_PORT)" rollback_cycle
 gate "after rollback: fresh login $OPS@22, sshd listens on 22" reach 22
 host "$OPS" 22
+step "after rollback: test home back at 0751, the hand-closed one still 0700, no state file" \
+  rsudo "$OPS" 22 "$WW_IS"$'\n'"$WW_ROLLED_BACK"
 after_rollback() {
   local rc=0
   ff check -c "$WORK/cis.toml" --output json --timeout "$TIMEOUT" > "$WORK/rollback-check.json" || rc=$?
@@ -1839,4 +1954,13 @@ step "after rollback: check reports drift (exit 3)" after_rollback
 step "re-apply CIS on 22" apply_ok cis.toml final
 step "final: re-apply ok, check 0, diff empty" converged cis.toml final
 step "remove the hand-added ufw rule for $NEW_PORT" rssh "$OPS" 22 sudo -n ufw delete allow "$NEW_PORT/tcp"
+WW_CLEANUP=$(cat <<'EOF'
+for u in anvil-accept-home anvil-accept-home2; do userdel -r "$u" >/dev/null 2>&1 || true; done
+rm -f /opt/anvil-accept-ww /var/tmp/anvil-accept-linked
+if mountpoint -q /mnt/anvil-accept-dev; then umount /mnt/anvil-accept-dev; fi
+rmdir /mnt/anvil-accept-dev 2>/dev/null || true
+! id anvil-accept-home >/dev/null 2>&1 && ! id anvil-accept-home2 >/dev/null 2>&1
+EOF
+)
+step "remove the world-writable fixtures and test homes" rsudo "$OPS" 22 "$WW_CLEANUP"
 CLEAN_EXIT=1

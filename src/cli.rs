@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::config::{load, Config, HostSpec};
 use crate::diff::{self, FileChange, RemoteFile, RemoteStat};
 use crate::engine::{
-    parse_apply, parse_probe, ApplyStatus, Verdict, MARK_FAILED, MARK_LISTENER_MOVED,
+    parse_apply, parse_notes, parse_probe, ApplyStatus, Verdict, MARK_FAILED, MARK_LISTENER_MOVED,
 };
 use crate::error::AnvilError;
 use crate::local;
@@ -2421,9 +2421,9 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
     let mut failures = 0usize;
     for (_, outcome) in results.iter().flat_map(|h| &h.modules) {
         match outcome {
-            ProbeOutcome::Drifted(_) => drifted += 1,
+            ProbeOutcome::Drifted(..) => drifted += 1,
             ProbeOutcome::Failed(_) => failures += 1,
-            ProbeOutcome::Aligned => {}
+            ProbeOutcome::Aligned(_) => {}
         }
     }
     // Of the modules that left the config, only an app is drift: the next
@@ -2464,18 +2464,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
                     .iter()
                     .zip(rows)
                     .map(|((id, o), row)| {
-                        let mut v = match o {
-                            // Unified schema: `status` is always present so a
-                            // consumer needs one accessor (apply/rollback match);
-                            // `reasons` carries the drift detail, only when drifted.
-                            ProbeOutcome::Aligned => json!({ "module": id, "status": "aligned" }),
-                            ProbeOutcome::Drifted(reasons) => {
-                                json!({ "module": id, "status": "drifted", "reasons": reasons })
-                            }
-                            ProbeOutcome::Failed(e) => {
-                                json!({ "module": id, "status": "failed", "error": e })
-                            }
-                        };
+                        let mut v = probe_json(id, o);
                         if let Some(i) = installs.get(*id) {
                             v["installs"] = json!(i);
                         }
@@ -2519,8 +2508,8 @@ fn plan_rows(
         .iter()
         .map(|(id, outcome)| {
             let (action, mut details) = match outcome {
-                ProbeOutcome::Aligned => ("ok", Vec::new()),
-                ProbeOutcome::Drifted(reasons) => {
+                ProbeOutcome::Aligned(_) => ("ok", Vec::new()),
+                ProbeOutcome::Drifted(reasons, _) => {
                     let added = recorded.is_some_and(|r| !r.contains(*id));
                     let reasons = reasons.iter().map(|r| inert(r, 200)).collect();
                     (if added { "add" } else { "change" }, reasons)
@@ -2536,6 +2525,13 @@ fn plan_rows(
                     )
                 }
             };
+            // What the probe left out: host text, shown also under `ok`.
+            details.extend(
+                outcome
+                    .notes()
+                    .iter()
+                    .map(|n| format!("note: {}", inert(n, NOTE_CHARS))),
+            );
             if let Some(i) = installs.get(*id) {
                 details.push(format!("installs {}", i.join(", ")));
             }
@@ -2655,24 +2651,71 @@ fn print_machine(format: OutputFormat, docs: &[serde_json::Value]) -> Result<()>
 
 // --- status ------------------------------------------------------------
 
-/// Outcome of one module's read-only probe on a host.
+/// Outcome of one module's read-only probe on a host. An aligned or drifted
+/// one carries the probe's `NOTE:` lines (last field).
 enum ProbeOutcome {
-    Aligned,
-    Drifted(Vec<String>),
+    Aligned(Vec<String>),
+    Drifted(Vec<String>, Vec<String>),
     Failed(String),
 }
 
 impl ProbeOutcome {
     fn from_run(result: crate::error::Result<ssh::RemoteOutput>) -> ProbeOutcome {
         match result {
-            Ok(out) if out.success() => match parse_probe(&out.stdout) {
-                Verdict::Aligned => ProbeOutcome::Aligned,
-                Verdict::Drifted(reasons) => ProbeOutcome::Drifted(reasons),
-            },
+            Ok(out) if out.success() => {
+                let notes = kept_notes(parse_notes(&out.stdout));
+                match parse_probe(&out.stdout) {
+                    Verdict::Aligned => ProbeOutcome::Aligned(notes),
+                    Verdict::Drifted(reasons) => ProbeOutcome::Drifted(reasons, notes),
+                }
+            }
             Ok(out) => ProbeOutcome::Failed(remote_error(&out)),
             Err(e) => ProbeOutcome::Failed(e.to_string()),
         }
     }
+
+    fn notes(&self) -> &[String] {
+        match self {
+            ProbeOutcome::Aligned(notes) | ProbeOutcome::Drifted(_, notes) => notes,
+            ProbeOutcome::Failed(_) => &[],
+        }
+    }
+}
+
+/// Notes kept per module, and the characters kept of each: they are host
+/// (or plugin) text of any number and length. One more line counts the rest.
+const NOTES_KEPT: usize = 20;
+const NOTE_CHARS: usize = 200;
+
+fn kept_notes(notes: Vec<String>) -> Vec<String> {
+    let more = notes.len().saturating_sub(NOTES_KEPT);
+    let mut kept: Vec<String> = notes
+        .iter()
+        .take(NOTES_KEPT)
+        .map(|n| n.chars().take(NOTE_CHARS).collect())
+        .collect();
+    if more > 0 {
+        kept.push(format!("and {more} more"));
+    }
+    kept
+}
+
+/// One module's probe outcome as JSON (check and status). Unified schema:
+/// `status` is always present so a consumer needs one accessor
+/// (apply/rollback match); `reasons` carries the drift detail, only when
+/// drifted; `notes` only when the probe printed any.
+fn probe_json(id: &str, o: &ProbeOutcome) -> serde_json::Value {
+    let mut v = match o {
+        ProbeOutcome::Aligned(_) => json!({ "module": id, "status": "aligned" }),
+        ProbeOutcome::Drifted(reasons, _) => {
+            json!({ "module": id, "status": "drifted", "reasons": reasons })
+        }
+        ProbeOutcome::Failed(e) => json!({ "module": id, "status": "failed", "error": e }),
+    };
+    if !o.notes().is_empty() {
+        v["notes"] = json!(o.notes());
+    }
+    v
 }
 
 struct HostStatus {
@@ -2761,8 +2804,8 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
             }
             for (id, outcome) in &h.modules {
                 match outcome {
-                    ProbeOutcome::Aligned => println!("  {id:<14} aligned"),
-                    ProbeOutcome::Drifted(_) => println!("  {id:<14} drifted"),
+                    ProbeOutcome::Aligned(_) => println!("  {id:<14} aligned"),
+                    ProbeOutcome::Drifted(..) => println!("  {id:<14} drifted"),
                     ProbeOutcome::Failed(e) => println!("  {id:<14} failed: {e}"),
                 }
             }
@@ -2774,21 +2817,8 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
         let docs: Vec<serde_json::Value> = results
             .iter()
             .map(|h| {
-                let modules: Vec<serde_json::Value> = h
-                    .modules
-                    .iter()
-                    .map(|(id, o)| match o {
-                        // Unified schema: `status` always present (matches
-                        // apply/rollback); `reasons` holds the drift detail.
-                        ProbeOutcome::Aligned => json!({ "module": id, "status": "aligned" }),
-                        ProbeOutcome::Drifted(reasons) => {
-                            json!({ "module": id, "status": "drifted", "reasons": reasons })
-                        }
-                        ProbeOutcome::Failed(e) => {
-                            json!({ "module": id, "status": "failed", "error": e })
-                        }
-                    })
-                    .collect();
+                let modules: Vec<serde_json::Value> =
+                    h.modules.iter().map(|(id, o)| probe_json(id, o)).collect();
                 host_status_doc(h, modules)
             })
             .collect();
@@ -4209,7 +4239,7 @@ fn cmd_report(args: ReportArgs) -> Result<i32> {
             let state = if outcomes().any(|o| matches!(o, ProbeOutcome::Failed(_))) {
                 failures += 1;
                 DriftState::Failed
-            } else if outcomes().any(|o| matches!(o, ProbeOutcome::Drifted(_))) {
+            } else if outcomes().any(|o| matches!(o, ProbeOutcome::Drifted(..))) {
                 DriftState::Drifted
             } else {
                 DriftState::Aligned
@@ -5557,9 +5587,9 @@ mod tests {
         use ProbeOutcome::*;
         let got = rows(
             &[
-                ("sshd", Drifted(vec!["port 22 -> 2222".into()])),
-                ("docker", Drifted(vec!["not installed".into()])),
-                ("kernel", Aligned),
+                ("sshd", Drifted(vec!["port 22 -> 2222".into()], vec![])),
+                ("docker", Drifted(vec!["not installed".into()], vec![])),
+                ("kernel", Aligned(vec![])),
                 ("vector", Failed("vector: not found".into())),
             ],
             Some(&["sshd", "kernel"]),
@@ -5632,7 +5662,7 @@ mod tests {
         let got = rows(
             &[
                 ("vector", Failed("x".into())),
-                ("sshd", Drifted(vec!["a\x1bb".into()])),
+                ("sshd", Drifted(vec!["a\x1bb".into()], vec![])),
             ],
             None,
         );
@@ -5644,7 +5674,88 @@ mod tests {
         // Host text is made inert.
         assert_eq!(got[1].2[0], "a?b");
         // Not recorded and drifted, no installs, not diffable: add, reasons only.
-        let got = rows(&[("lynis", Drifted(vec!["r".into()]))], Some(&[]));
+        let got = rows(&[("lynis", Drifted(vec!["r".into()], vec![]))], Some(&[]));
         assert_eq!(got, vec![("lynis".into(), "add", vec!["r".into()])]);
+    }
+
+    #[test]
+    fn plan_rows_show_notes_also_under_an_ok_row() {
+        use ProbeOutcome::*;
+        let got = rows(
+            &[
+                ("kernel", Aligned(vec!["kernel: 3 skipped\x1b[2J".into()])),
+                ("sshd", Drifted(vec!["r".into()], vec!["n".repeat(300)])),
+                ("lynis", Aligned(vec![])),
+            ],
+            Some(&["sshd", "kernel", "lynis"]),
+        );
+        // Host text is made inert; a note comes before the hints.
+        assert_eq!(
+            got[0],
+            (
+                "kernel".into(),
+                "ok",
+                vec!["note: kernel: 3 skipped?[2J".into(), "installs kmod".into()]
+            )
+        );
+        // Reasons first, then notes, cut like a reason.
+        assert_eq!(got[1].2[0], "r");
+        assert_eq!(got[1].2[1], format!("note: {}", "n".repeat(200)));
+        assert_eq!(got[2], ("lynis".into(), "ok", vec![]));
+    }
+
+    #[test]
+    fn notes_are_capped_per_module() {
+        let notes = |n: usize| (0..n).map(|i| format!("n{i}")).collect::<Vec<_>>();
+        assert_eq!(super::kept_notes(notes(20)), notes(20));
+        let mut want = notes(20);
+        want.push("and 1 more".into());
+        assert_eq!(super::kept_notes(notes(21)), want);
+        assert_eq!(super::kept_notes(notes(45))[20], "and 25 more");
+        assert_eq!(super::kept_notes(notes(45)).len(), 21);
+        assert!(super::kept_notes(Vec::new()).is_empty());
+        // Each kept note is cut too: JSON carries them as kept.
+        let long = super::kept_notes(vec!["é".repeat(500), "short".into()]);
+        assert_eq!(long[0], "é".repeat(200));
+        assert_eq!(long[1], "short");
+    }
+
+    #[test]
+    fn probe_outcomes_carry_the_notes_into_json() {
+        let run = |stdout: &str| {
+            ProbeOutcome::from_run(Ok(ssh::RemoteOutput {
+                stdout: stdout.into(),
+                stderr: String::new(),
+                exit_code: Some(0),
+            }))
+        };
+        assert_eq!(
+            super::probe_json("m", &run("OK: a\n")),
+            json!({ "module": "m", "status": "aligned" })
+        );
+        assert_eq!(
+            super::probe_json("m", &run("OK: a\nNOTE: m: 2 skipped\n")),
+            json!({ "module": "m", "status": "aligned", "notes": ["m: 2 skipped"] })
+        );
+        assert_eq!(
+            super::probe_json("m", &run("NOTE: n\nDRIFTED: r\n")),
+            json!({ "module": "m", "status": "drifted", "reasons": ["r"], "notes": ["n"] })
+        );
+        let long = format!("NOTE: {}\n", "x".repeat(5000));
+        assert_eq!(
+            super::probe_json("m", &run(&long))["notes"][0]
+                .as_str()
+                .map(str::len),
+            Some(200)
+        );
+        let many: String = (0..30).map(|i| format!("NOTE: n{i}\n")).collect();
+        assert_eq!(
+            super::probe_json("m", &run(&many))["notes"][20],
+            "and 10 more"
+        );
+        assert_eq!(
+            super::probe_json("m", &ProbeOutcome::Failed("e".into())),
+            json!({ "module": "m", "status": "failed", "error": "e" })
+        );
     }
 }
