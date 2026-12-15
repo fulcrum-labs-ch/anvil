@@ -193,7 +193,7 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   the whole registry, plus one `cat` per stored rollback script. It started
   seven processes for every recorded module and item (two `base64`, two
   `cat`, `sha256sum`, `cut`, `grep`). For 30 recorded modules that is 34
-  processes instead of 231, and 0.07 s instead of 0.90 s on a macOS
+  commands started instead of 231, and 0.07 s instead of 0.90 s on a macOS
   development machine, where a process start costs more than on Linux. The
   listing prints the same bytes as before, and a test holds it to the old
   script's output (#110).

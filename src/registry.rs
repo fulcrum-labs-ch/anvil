@@ -1899,17 +1899,12 @@ mod tests {
             let l = parse_listing(&now.1);
             assert!(l.entries.len() >= 110, "{locale}: {}", l.entries.len());
             let of = |id: &str| l.items_of(id).count();
-            // A symlinked meta and a line after a NUL commit items too.
-            let holding = [
-                "demo",
-                "meta-items",
-                "last-line",
-                "late-line",
-                "metalink",
-                "nul-before",
-            ];
-            assert_eq!(holding.map(of), [2, 4, 1, 1, 1, 1], "{locale}");
-            assert_eq!(l.items.len(), 10, "{locale}: only those hold items");
+            // A symlinked meta commits items too. What a line is in a file
+            // with a NUL is grep's to say, so those are only compared.
+            let holding = ["demo", "meta-items", "last-line", "late-line", "metalink"];
+            assert_eq!(holding.map(of), [2, 4, 1, 1, 1], "{locale}");
+            let none = ["staged", "almost-meta", "almost-script", "script-decides"];
+            assert_eq!(none.map(of), [0, 0, 0, 0], "{locale}");
         }
         // What cannot be read fails as before, never a shorter listing. Root
         // reads it anyway, so this needs an ordinary user.
