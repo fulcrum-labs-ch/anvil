@@ -320,6 +320,16 @@ mod tests {
             .to_string()
     }
 
+    /// A test that cannot set set-id bits returns early. Where `CI` is set
+    /// that would be a pass without a check, so there it fails instead.
+    fn skip_without_set_id(why: &str) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{why}: the CI must not pass this test by skipping it"
+        );
+        eprintln!("skipping: {why}");
+    }
+
     /// `script` reading a mount table in `dir` that calls `/` a local
     /// read-write filesystem, then `more` lines: no test reads the real one.
     fn mounts(script: &str, dir: &str, more: &str) -> String {
@@ -731,7 +741,7 @@ mod tests {
             .map(|m| m.permissions().mode() & 0o4000 != 0)
             .unwrap_or(true);
         if !sudo_ok || mode_of(&abc[0]) & 0o4000 == 0 {
-            eprintln!("skipping: filesystem does not keep the setuid bit");
+            skip_without_set_id("filesystem does not keep the setuid bit");
             return;
         }
         run(&converge);
@@ -795,7 +805,7 @@ mod tests {
         let link = dir.join("link");
         fs::write(&real, "").expect("write target");
         if fs::set_permissions(&real, fs::Permissions::from_mode(0o4755)).is_err() {
-            eprintln!("skipping: setuid bits are refused here (RestrictSUIDSGID)");
+            skip_without_set_id("setuid bits are refused here (RestrictSUIDSGID)");
             return;
         }
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
@@ -843,7 +853,7 @@ mod tests {
             let f = format!("{root}/{d}/sub/evil");
             fs::write(&f, b"x").expect("write fixture");
             if fs::set_permissions(&f, fs::Permissions::from_mode(0o4755)).is_err() {
-                eprintln!("skipping: setuid bits are refused here (RestrictSUIDSGID)");
+                skip_without_set_id("setuid bits are refused here (RestrictSUIDSGID)");
                 return;
             }
         }
@@ -900,7 +910,7 @@ mod tests {
             let f = format!("{root}/{d}/evil");
             fs::write(&f, b"x").expect("write fixture");
             if fs::set_permissions(&f, fs::Permissions::from_mode(0o4755)).is_err() {
-                eprintln!("skipping: setuid bits are refused here (RestrictSUIDSGID)");
+                skip_without_set_id("setuid bits are refused here (RestrictSUIDSGID)");
                 return;
             }
         }
@@ -1013,7 +1023,7 @@ mod tests {
             .map(|m| m.permissions().mode() & 0o4000 != 0)
             .unwrap_or(true);
         if !sudo_ok || mode_of(&inside) & 0o4000 == 0 {
-            eprintln!("skipping: filesystem does not keep the setuid bit");
+            skip_without_set_id("filesystem does not keep the setuid bit");
             return;
         }
         let redirect = |s: String| {
