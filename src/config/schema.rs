@@ -586,6 +586,9 @@ pub struct FilesystemSection {
     pub check_sticky_bits: bool,
     #[serde(default = "t")]
     pub check_world_writable: bool,
+    /// Off unless named: an existing config must not start closing homes.
+    #[serde(default)]
+    pub check_home_dirs: bool,
     #[serde(default)]
     pub aide_baseline: bool,
     #[serde(default)]

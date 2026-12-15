@@ -132,7 +132,9 @@ These constraints are **hard edges** that no `order_override` or
   `/var/lib/anvil/suid.state` so drift and rollback stay exact.
 - **filesystem** — `/tmp` `noexec,nosuid,nodev` via
   `/etc/systemd/system/tmp.mount.d/60-anvil.conf`, sticky-bit and
-  world-writable scans, optional AIDE baseline.
+  world-writable scans, optional AIDE baseline. With `check_home_dirs`,
+  home directories of local users lose group-write and all "other" access
+  (`0755` to `0750`); homes it cannot judge safely are skipped and counted.
 - **packages** — apt install/purge with a dpkg lock timeout; each package's
   state verified afterwards.
 - **updates** — unattended-upgrades via `99-anvil*` drop-ins under

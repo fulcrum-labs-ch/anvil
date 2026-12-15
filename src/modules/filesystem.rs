@@ -11,7 +11,7 @@
 //! the one embedded literal (the drop-in content) is shell-escaped anyway.
 
 use crate::config::schema::FilesystemSection;
-use crate::engine::{Declaration, ManagedCommand, MARK_CHANGED, MARK_FAILED, MARK_OK};
+use crate::engine::{Declaration, ManagedCommand, MARK_CHANGED, MARK_FAILED, MARK_NOTE, MARK_OK};
 use crate::escape::shell_escape;
 
 use super::{apt_install, Module};
@@ -208,6 +208,161 @@ fn tmp_rollback() -> String {
     )
 }
 
+/// Where the home check records the modes it changed, for rollback: one
+/// `<mode before> <mode after> <uid> <inode> <path>` line per home.
+pub const HOMES_STATE_FILE: &str = "/var/lib/anvil/filesystem-homes.state";
+const HOMES_STATE_DIR: &str = "/var/lib/anvil";
+const PASSWD: &str = "/etc/passwd";
+const LOGIN_DEFS: &str = "/etc/login.defs";
+const MOUNTS: &str = "/proc/self/mounts";
+
+/// The one selection of homes, shared by detect, converge and rollback so they
+/// cannot cover different homes. `__anvil_fs_homes` prints, per home of a local
+/// account (UID_MIN..UID_MAX of login.defs, and root at /root), either
+/// `<uid> <mode> <inode> <path>` or `S <rule>` for one it leaves out. The rules
+/// run in order and a skipped home is not touched by a later one; rule 3
+/// (not on a local read-write filesystem) reads the mount table as text only,
+/// so an autofs or NFS home is never looked up.
+const HOME_FNS: &str = r#"__anvil_fs_local() {
+  __h="$1" awk 'function dec(s,  o, i) { o = ""; while ((i = match(s, /\\[0-7][0-7][0-7]/)) > 0) { o = o substr(s, 1, i - 1) sprintf("%c", substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)); s = substr(s, i + 4) } return o s } { m = dec($2); t[m] = $3; o[m] = "," $4 "," } END { n = split(ENVIRON["__h"], c, "/"); p = ""; f = 0; for (i = 1; i <= n; i++) { if (i > 1) p = p "/" c[i]; m = (i == 1) ? "/" : p; if (m in t) { f = 1; if (t[m] !~ /^(ext2|ext3|ext4|xfs|btrfs|zfs|f2fs)$/ || o[m] ~ /,ro,/) exit 1 } } exit !f }' @mounts@ 2>/dev/null
+}
+__anvil_fs_parents() {
+  local d=/ rest=${1#/} s
+  while :; do
+    [ ! -L "$d" ] || return 1
+    s=$(stat -c '%u %a' -- "$d" 2>/dev/null) || return 1
+    case "${s##* }" in ''|*[!0-7]*) return 1 ;; esac
+    [ "${s%% *}" = 0 ] && [ $(( 0${s##* } & 022 )) -eq 0 ] || return 1
+    case "$rest" in */*) d=${d%/}/${rest%%/*}; rest=${rest#*/} ;; *) return 0 ;; esac
+  done
+}
+__anvil_fs_homes() {
+  local k u h s su sm si
+  awk -F: -v defs=@login_defs@ 'BEGIN { min = 1000; max = 60000; while ((getline l < defs) > 0) { split(l, a, " "); if (a[2] ~ /^[0-9]+$/) { if (a[1] == "UID_MIN") min = a[2] + 0; if (a[1] == "UID_MAX") max = a[2] + 0 } } } $3 ~ /^[0-9]+$/ && (($3 + 0 >= min && $3 + 0 <= max) || ($1 == "root" && $3 + 0 == 0 && $6 == "/root")) { if (!($6 in c)) order[++n] = $6; c[$6]++; uid[$6] = $3 + 0 } END { for (i = 1; i <= n; i++) { h = order[i]; if (h == "/" || h !~ /^\// || h ~ /\/\// || h ~ /\/$/ || h ~ /\/\.\.?(\/|$)/) print "S 1"; else if (c[h] > 1) print "S 2"; else print "C " uid[h] " " h } }' @passwd@ 2>/dev/null |
+  while IFS=' ' read -r k u h; do
+    if [ "$k" = S ]; then printf 'S %s\n' "$u"; continue; fi
+    __anvil_fs_local "$h" || { printf 'S 3\n'; continue; }
+    __anvil_fs_parents "$h" || { printf 'S 4\n'; continue; }
+    [ ! -L "$h" ] && [ -d "$h" ] || { printf 'S 5\n'; continue; }
+    s=$(stat -c '%u %a %i' -- "$h" 2>/dev/null) || s=
+    IFS=' ' read -r su sm si <<< "$s"
+    case "$sm" in ''|*[!0-7]*) printf 'S 7\n'; continue ;; esac
+    case "$su:$si" in :*|*:|*[!0-9:]*) printf 'S 7\n'; continue ;; esac
+    [ "$su" = "$u" ] || { printf 'S 6\n'; continue; }
+    printf '%s %s %s %s\n' "$su" "$sm" "$si" "$h"
+  done
+}
+__anvil_fs_home_note() {
+  local s=$1 r c l t=
+  [ -n "$s" ] || return 0
+  for r in 1 2 3 4 5 6 7; do
+    c=${s//[!$r]/}
+    [ -n "$c" ] || continue
+    case $r in 1) l='with an unusable path' ;; 2) l=shared ;; 3) l='not on a local filesystem' ;; 4) l='below an unsafe directory' ;; 5) l='missing or not a directory' ;; 6) l='not owned by its account' ;; *) l=unreadable ;; esac
+    t="$t${t:+, }${#c} $l"
+  done
+  printf '@note@ filesystem: %d home(s) not checked: %s\n' "${#s}" "$t"
+}
+"#;
+
+fn home_fns() -> String {
+    HOME_FNS
+        .replace("@mounts@", &shell_escape(MOUNTS))
+        .replace("@login_defs@", &shell_escape(LOGIN_DEFS))
+        .replace("@passwd@", &shell_escape(PASSWD))
+        .replace("@note@", MARK_NOTE)
+}
+
+/// Homes of local accounts carry no group-write bit and no bit for "other"
+/// (`mode & 027 == 0`). Converge only removes bits, and records each mode it
+/// changes immediately before the `chmod`, replacing an earlier line for the
+/// same home; a converged home is never recorded.
+fn home_command() -> ManagedCommand {
+    let detect = r#"{
+@fns@__bad=0; __skip=
+while IFS=' ' read -r __u __m __i __h; do
+  if [ "$__u" = S ]; then __skip="$__skip$__m"; continue; fi
+  [ $(( 0$__m & 027 )) -eq 0 ] || __bad=1
+done < <(__anvil_fs_homes)
+__anvil_fs_home_note "$__skip"
+[ "$__bad" = 0 ]
+}"#;
+    let converge = r#"@fns@mkdir -p @state_dir@
+while IFS=' ' read -r __u __m __i __h; do
+  [ "$__u" != S ] || continue
+  [ $(( 0$__m & 027 )) -ne 0 ] || continue
+  : > @state@.new
+  chmod 0600 @state@.new
+  if [ -f @state@ ]; then
+    while IFS=' ' read -r __sb __sa __su __si __sp; do
+      [ "$__sp" = "$__h" ] || printf '%s %s %s %s %s\n' "$__sb" "$__sa" "$__su" "$__si" "$__sp"
+    done < @state@ >> @state@.new
+  fi
+  printf '%s %o %s %s %s\n' "$__m" "$(( 0$__m & 07750 ))" "$__u" "$__i" "$__h" >> @state@.new
+  mv -f @state@.new @state@
+  chmod g-w,o-rwx "$__h" || { printf '@failed@ filesystem could not close the home %s\n' "$__h"; exit 1; }
+done < <(__anvil_fs_homes)"#;
+    let fill = |s: &str| {
+        s.replace("@fns@", &home_fns())
+            .replace("@state_dir@", &shell_escape(HOMES_STATE_DIR))
+            .replace("@state@", &shell_escape(HOMES_STATE_FILE))
+            .replace("@failed@", MARK_FAILED)
+    };
+    ManagedCommand::new(
+        "no group-write or other access to home directories",
+        fill(detect),
+        fill(converge),
+    )
+}
+
+/// Rollback for the home modes: restore `<mode before>` only where the home
+/// is still what anvil left (rules 3 to 5 pass again; same owner, inode and
+/// `<mode after>`); anything else is left alone and forgotten. A restore
+/// that fails stays recorded and fails the rollback, so a later run can
+/// retry it. No state file: a no-op.
+fn home_rollback() -> String {
+    r#"
+# rollback (module-authored): filesystem home modes
+if [ -f @state@ ]; then
+@fns@  __n=0; __left=0; __fail=0
+  : > @state@.new
+  chmod 0600 @state@.new
+  while IFS=' ' read -r __b __a __u __i __h; do
+    case "$__b:$__a" in :*|*:|*[!0-7:]*) continue ;; esac
+    case "$__h" in /*) ;; *) continue ;; esac
+    if __anvil_fs_local "$__h" && __anvil_fs_parents "$__h" && [ ! -L "$__h" ] && [ -d "$__h" ] && [ "$(stat -c '%u %i %a' -- "$__h" 2>/dev/null)" = "$__u $__i $__a" ]; then
+      if chmod "$__b" "$__h" 2>/dev/null; then
+        __n=$((__n + 1))
+      else
+        __fail=$((__fail + 1))
+        printf '%s %s %s %s %s\n' "$__b" "$__a" "$__u" "$__i" "$__h" >> @state@.new
+      fi
+    else
+      __left=$((__left + 1))
+    fi
+  done < @state@
+  if [ "$__fail" -gt 0 ]; then
+    mv -f @state@.new @state@
+    printf '@failed@ filesystem could not restore %d home mode(s); they stay recorded in %s\n' "$__fail" @state@
+    exit 1
+  fi
+  rm -f @state@ @state@.new
+  if [ "$__n" -gt 0 ]; then
+    printf '@changed@ filesystem restored %d home mode(s), left %d alone\n' "$__n" "$__left"
+  else
+    printf '@ok@ filesystem restored no home mode, left %d alone\n' "$__left"
+  fi
+else
+  printf '@ok@ filesystem has no recorded home modes\n'
+fi
+"#
+    .replace("@fns@", &home_fns())
+    .replace("@state@", &shell_escape(HOMES_STATE_FILE))
+    .replace("@failed@", MARK_FAILED)
+    .replace("@changed@", MARK_CHANGED)
+    .replace("@ok@", MARK_OK)
+}
+
 fn aide_command() -> ManagedCommand {
     ManagedCommand::new(
         "install AIDE and initialize its baseline",
@@ -236,6 +391,9 @@ impl Module for FilesystemModule {
             decl = decl.command_file("/etc/fstab");
             decl = decl.rollback_script(tmp_rollback());
         }
+        if self.cfg.check_home_dirs {
+            decl = decl.command(home_command());
+        }
         if self.cfg.check_sticky_bits {
             decl = decl.command(sticky_command());
         }
@@ -245,7 +403,9 @@ impl Module for FilesystemModule {
         if self.cfg.aide_baseline {
             decl = decl.command(aide_command());
         }
-        decl
+        // Always: a host closed with `check_home_dirs` and then switched off
+        // must still get its home modes back on rollback.
+        decl.rollback_script(home_rollback())
     }
 }
 
@@ -325,7 +485,7 @@ mod tests {
         let reload = rb.find("systemctl daemon-reload").expect("daemon-reload");
         assert!(rm < reload, "remove, then reload:\n{rb}");
         assert!(rb.contains("CHANGED:") && rb.contains("OK:"));
-        assert!(!rb.contains("FAILED:"));
+        assert!(!tmp_rollback().contains("FAILED:"));
         let off = module(|c| c.tmp_noexec = false)
             .declaration()
             .render_rollback();
@@ -496,6 +656,647 @@ mod tests {
         assert!(last.contains("FAILED: AIDE not installed") && last.contains("exit 1"));
     }
 
+    // --- home check (#107) ---------------------------------------------------
+
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+
+    /// A scratch tree the generated home check runs against: the three files
+    /// it reads and its state file are redirected by string replace, and a
+    /// `stat` shim on PATH answers GNU `stat -c` (also on a BSD userland).
+    /// The shim reports root as the owner of everything unless `own` says
+    /// otherwise, and a root-owned `0755` for the real directories above the
+    /// tree: the check trusts only root-owned parents, and a test is not root.
+    struct Fix {
+        dir: String,
+        tree: String,
+    }
+
+    fn fix(name: &str) -> Fix {
+        let base = fs::canonicalize(std::env::temp_dir()).expect("canonical tmp");
+        let dir = format!("{}/anvil-fs-{name}-{}", base.display(), std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        let tree = format!("{dir}/t");
+        fs::create_dir_all(&tree).expect("mkdir tree");
+        fs::create_dir_all(format!("{dir}/bin")).expect("mkdir bin");
+        for f in ["owners", "mute", "passwd", "mounts"] {
+            fs::write(format!("{dir}/{f}"), "").expect("touch");
+        }
+        let shim = format!(
+            "#!/bin/sh\n\
+             fmt=$2; shift 2; [ \"$1\" = -- ] && shift; p=$1\n\
+             grep -qxF -- \"$p\" '{dir}/mute' && exit 0\n\
+             case \"$fmt:$p\" in %d:*|*:'{tree}'|*:'{tree}'/*) ;; *) printf '%s\\n' \"$fmt\" | sed 's/%u/0/; s/%a/755/; s/%i/1/'; exit 0 ;; esac\n\
+             r=$(/usr/bin/stat -c '%u %a %i %d' -- \"$p\" 2>/dev/null) || r=$(/usr/bin/stat -f '%u %Mp%Lp %i %d' -- \"$p\" 2>/dev/null) || exit 1\n\
+             set -- $r; u=$1; a=$(printf '%o' \"0$2\"); i=$3; d=$4\n\
+             case \"$p\" in\n\
+             '{tree}'|'{tree}'/*) u=$(awk -v p=\"$p\" 'substr($0, index($0, \" \") + 1) == p {{ u = $1 }} END {{ print u + 0 }}' '{dir}/owners') ;;\n\
+             *) u=0; a=755 ;;\n\
+             esac\n\
+             printf '%s\\n' \"$fmt\" | sed \"s/%u/$u/; s/%a/$a/; s/%i/$i/; s/%d/$d/\"\n"
+        );
+        fs::write(format!("{dir}/bin/stat"), shim).expect("write stat shim");
+        let f = Fix { dir, tree };
+        f.chmod_abs(&format!("{}/bin/stat", f.dir), 0o755);
+        f.chmod_abs(&f.tree, 0o755);
+        f
+    }
+
+    impl Fix {
+        fn chmod_abs(&self, path: &str, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+
+        /// Create `rel` below the tree with `mode`, owned (for the shim) by `uid`.
+        fn home(&self, rel: &str, mode: u32, uid: u32) -> String {
+            let p = format!("{}/{rel}", self.tree);
+            fs::create_dir_all(&p).expect("mkdir");
+            self.chmod_abs(&p, mode);
+            assert_eq!(self.mode(rel), mode, "fixture mode of {rel}");
+            self.own(rel, uid);
+            p
+        }
+
+        fn own(&self, rel: &str, uid: u32) {
+            let old = fs::read_to_string(format!("{}/owners", self.dir)).expect("owners");
+            fs::write(
+                format!("{}/owners", self.dir),
+                format!("{old}{uid} {}/{rel}\n", self.tree),
+            )
+            .expect("write owners");
+        }
+
+        fn mode(&self, rel: &str) -> u32 {
+            fs::metadata(format!("{}/{rel}", self.tree))
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+
+        fn inode(&self, rel: &str) -> u64 {
+            fs::metadata(format!("{}/{rel}", self.tree))
+                .expect("stat")
+                .ino()
+        }
+
+        fn put(&self, file: &str, content: &str) {
+            fs::write(format!("{}/{file}", self.dir), content).expect("write fixture");
+        }
+
+        fn state(&self) -> String {
+            fs::read_to_string(format!("{}/state/homes", self.dir)).unwrap_or_default()
+        }
+
+        fn redirect(&self, script: &str) -> String {
+            let to = |f: &str| shell_escape(&format!("{}/{f}", self.dir));
+            script
+                .replace(&shell_escape(PASSWD), &to("passwd"))
+                .replace(&shell_escape(LOGIN_DEFS), &to("login.defs"))
+                .replace(&shell_escape(MOUNTS), &to("mounts"))
+                .replace(&shell_escape(HOMES_STATE_FILE), &to("state/homes"))
+                .replace(&shell_escape(HOMES_STATE_DIR), &to("state"))
+                .replace("\"/root\"", &format!("\"{}/root\"", self.tree))
+        }
+
+        /// Run under the engine's shell options; returns (exit ok, stdout, stderr).
+        fn bash(&self, flags: &str, script: &str) -> (bool, String, String) {
+            let out = Command::new("bash")
+                .args([
+                    flags,
+                    &format!("set -euo pipefail\n{}", self.redirect(script)),
+                ])
+                .env(
+                    "PATH",
+                    format!(
+                        "{}/bin:{}",
+                        self.dir,
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .expect("run bash");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        }
+
+        /// The home detect: (converged, its NOTE line or "").
+        fn detect(&self) -> (bool, String) {
+            let (ok, out, err) = self.bash(
+                "-c",
+                &format!(
+                    "if {}; then echo ALIGNED; else echo DRIFT; fi",
+                    home_command().detect
+                ),
+            );
+            assert!(ok, "detect ran:\n{out}{err}");
+            let note = out
+                .lines()
+                .find(|l| l.starts_with("NOTE:"))
+                .unwrap_or("")
+                .to_string();
+            assert!(out.contains("ALIGNED") != out.contains("DRIFT"), "{out}");
+            (out.contains("ALIGNED"), note)
+        }
+
+        fn converge(&self) -> (bool, String, String) {
+            self.bash("-c", &home_command().converge)
+        }
+
+        fn rollback(&self) -> (bool, String, String) {
+            self.bash("-c", &home_rollback())
+        }
+
+        fn done(self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const ROOT_FS: &str = "/dev/root / ext4 rw,relatime 0 0\n";
+
+    #[test]
+    fn home_check_closes_covered_homes_and_counts_the_rest() {
+        let f = fix("homes");
+        let t = &f.tree;
+        // Covered and changed.
+        f.home("root", 0o755, 0);
+        f.home("home/alice", 0o755, 1000);
+        f.home("home/carol", 0o775, 1002);
+        // setgid survives; the group must be ours for the bit to stick.
+        let gid = fs::metadata(format!("{t}/home/carol")).expect("stat").gid();
+        std::os::unix::fs::chown(format!("{t}/home/carol"), None, Some(gid)).ok();
+        f.chmod_abs(&format!("{t}/home/carol"), 0o2775);
+        f.home("home/sp ace", 0o711, 60000);
+        // Covered, already closed.
+        f.home("home/bob", 0o700, 1001);
+        // Not covered: a second uid 0, a system account, above UID_MAX, nobody.
+        f.home("toor", 0o755, 0);
+        f.home("sys", 0o755, 999);
+        f.home("home/over", 0o755, 60001);
+        f.home("nobody", 0o755, 65534);
+        // Skipped, by rule.
+        f.home("home/dots", 0o755, 1011);
+        f.home("home/slash", 0o755, 1012);
+        f.home("home/shared", 0o755, 1003);
+        f.home("nfs/n1", 0o755, 1017);
+        fs::create_dir_all(format!("{t}/auto")).expect("mkdir");
+        f.home("ro/r1", 0o755, 1019);
+        f.home("mnt sp/u", 0o755, 1020);
+        f.home("own/h", 0o755, 1014);
+        f.own("own", 1014);
+        f.home("gw/h", 0o755, 1015);
+        f.chmod_abs(&format!("{t}/gw"), 0o775);
+        f.home("real/h", 0o755, 1016);
+        std::os::unix::fs::symlink(format!("{t}/real"), format!("{t}/plink")).expect("symlink");
+        std::os::unix::fs::symlink(format!("{t}/home/bob"), format!("{t}/home/link"))
+            .expect("symlink");
+        f.home("home/foreign", 0o755, 4242);
+        f.home("home/mute", 0o755, 1021);
+        f.put("mute", &format!("{t}/home/mute\n"));
+        f.put(
+            "passwd",
+            &format!(
+                "root:x:0:0:root:{t}/root:/bin/bash\n\
+                 toor:x:0:0::{t}/toor:/bin/bash\n\
+                 daemon:x:999:999::{t}/sys:/usr/sbin/nologin\n\
+                 nobody:x:65534:65534::{t}/nobody:/usr/sbin/nologin\n\
+                 +::::::\n\
+                 alice:x:1000:1000:Alice:{t}/home/alice:/bin/bash\n\
+                 bob:x:1001:1001::{t}/home/bob:/bin/bash\n\
+                 carol:x:1002:1002::{t}/home/carol:/bin/bash\n\
+                 agent:x:60000:60000::{t}/home/sp ace:/usr/sbin/nologin\n\
+                 over:x:60001:60001::{t}/home/over:/bin/bash\n\
+                 dan:x:1003:1003::{t}/home/shared:/bin/bash\n\
+                 erin:x:1004:1004::{t}/home/shared:/bin/bash\n\
+                 link:x:1005:1005::{t}/home/link:/bin/bash\n\
+                 gone:x:1006:1006::{t}/home/gone:/bin/bash\n\
+                 frank:x:1008:1008::{t}/home/foreign:/bin/bash\n\
+                 r1:x:1009:1009::/:/bin/bash\n\
+                 r2:x:1010:1010::relative/home:/bin/bash\n\
+                 r3:x:1011:1011::{t}/home/../home/dots:/bin/bash\n\
+                 r4:x:1012:1012::{t}/home/slash/:/bin/bash\n\
+                 r5:x:1013:1013:::\n\
+                 own:x:1014:1014::{t}/own/h:/bin/bash\n\
+                 gw:x:1015:1015::{t}/gw/h:/bin/bash\n\
+                 pl:x:1016:1016::{t}/plink/h:/bin/bash\n\
+                 n1:x:1017:1017::{t}/nfs/n1:/bin/bash\n\
+                 a1:x:1018:1018::{t}/auto/a1:/bin/bash\n\
+                 ro:x:1019:1019::{t}/ro/r1:/bin/bash\n\
+                 sp:x:1020:1020::{t}/mnt sp/u:/bin/bash\n\
+                 mute:x:1021:1021::{t}/home/mute:/bin/bash\n"
+            ),
+        );
+        // The last line for a mount point wins: {t}/home is rw by now.
+        f.put(
+            "mounts",
+            &format!(
+                "{ROOT_FS}srv:/export {t}/nfs/n1 nfs4 rw 0 0\n\
+                 /etc/auto.home {t}/auto autofs rw 0 0\n\
+                 /dev/sdb1 {t}/ro ext4 ro,relatime 0 0\n\
+                 srv:/sp {t}/mnt\\040sp nfs4 rw 0 0\n\
+                 /dev/sdc1 {t}/home ext3 ro 0 0\n\
+                 /dev/sdc1 {t}/home ext4 rw,relatime 0 0\n"
+            ),
+        );
+        let note = "NOTE: filesystem: 17 home(s) not checked: 5 with an unusable path, \
+                    1 shared, 4 not on a local filesystem, 3 below an unsafe directory, \
+                    2 missing or not a directory, 1 not owned by its account, 1 unreadable";
+
+        assert_eq!(f.detect(), (false, note.to_string()));
+        let (ok, out, err) = f.converge();
+        assert!(ok, "{out}{err}");
+        for (rel, want) in [
+            ("root", 0o750),
+            ("home/alice", 0o750),
+            ("home/carol", 0o2750),
+            ("home/sp ace", 0o710),
+            ("home/bob", 0o700),
+        ] {
+            assert_eq!(f.mode(rel), want, "{rel}");
+        }
+        for rel in [
+            "toor",
+            "sys",
+            "home/over",
+            "nobody",
+            "home/dots",
+            "home/slash",
+            "home/shared",
+            "nfs/n1",
+            "ro/r1",
+            "mnt sp/u",
+            "own/h",
+            "gw/h",
+            "real/h",
+            "home/foreign",
+            "home/mute",
+        ] {
+            assert_eq!(f.mode(rel), 0o755, "{rel} is left alone");
+        }
+        let line = |b: &str, a: &str, uid: u32, rel: &str| {
+            format!("{b} {a} {uid} {} {t}/{rel}\n", f.inode(rel))
+        };
+        let recorded = format!(
+            "{}{}{}{}",
+            line("755", "750", 0, "root"),
+            line("755", "750", 1000, "home/alice"),
+            line("2775", "2750", 1002, "home/carol"),
+            line("711", "710", 60000, "home/sp ace"),
+        );
+        assert_eq!(
+            f.state(),
+            recorded,
+            "one line per chmod, written by converge only"
+        );
+        assert_eq!(
+            fs::metadata(format!("{}/state/homes", f.dir))
+                .expect("state")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(f.detect(), (true, note.to_string()), "converge then detect");
+
+        // Converged: a second run changes and records nothing.
+        assert!(f.converge().0);
+        assert_eq!(f.state(), recorded, "no chmod, no write");
+
+        // Opened again by hand: the next chmod replaces that home's line.
+        f.chmod_abs(&format!("{t}/home/alice"), 0o777);
+        assert!(!f.detect().0);
+        assert!(f.converge().0);
+        assert_eq!(f.mode("home/alice"), 0o750);
+        assert_eq!(
+            f.state(),
+            format!(
+                "{}{}{}{}",
+                line("755", "750", 0, "root"),
+                line("2775", "2750", 1002, "home/carol"),
+                line("711", "710", 60000, "home/sp ace"),
+                line("777", "750", 1000, "home/alice"),
+            )
+        );
+        f.done();
+    }
+
+    #[test]
+    fn home_check_reads_the_uid_range_from_login_defs() {
+        let f = fix("defs");
+        let t = &f.tree;
+        for uid in [1999, 2000, 2001, 2002] {
+            f.home(&format!("u{uid}"), 0o755, uid);
+        }
+        f.put(
+            "passwd",
+            &format!(
+                "a:x:1999:1::{t}/u1999:/bin/sh\nb:x:2000:1::{t}/u2000:/bin/sh\n\
+                 c:x:2001:1::{t}/u2001:/bin/sh\nd:x:2002:1::{t}/u2002:/bin/sh\n"
+            ),
+        );
+        f.put("mounts", ROOT_FS);
+        f.put(
+            "login.defs",
+            "# UID_MIN 5\n  UID_MIN\t\t 2000\nUID_MAX 2001\nSYS_UID_MAX 2500\nUID_MIN_X 1\n",
+        );
+        assert_eq!(f.detect(), (false, String::new()));
+        assert!(f.converge().0);
+        let modes: Vec<u32> = [1999, 2000, 2001, 2002]
+            .iter()
+            .map(|u| f.mode(&format!("u{u}")))
+            .collect();
+        assert_eq!(modes, [0o755, 0o750, 0o750, 0o755]);
+        assert_eq!(
+            f.detect(),
+            (true, String::new()),
+            "no NOTE when nothing is skipped"
+        );
+        f.done();
+    }
+
+    #[test]
+    fn a_home_that_is_not_local_is_never_touched() {
+        // autofs mounts on a lookup and NFS can hang: after the mount-table
+        // test (text only) no command may name such a home. `[` is a
+        // builtin, so the trace is the witness, not a PATH shim.
+        let f = fix("nonlocal");
+        let t = &f.tree;
+        f.home("nfs/n1", 0o755, 1000);
+        f.home("ro/r1", 0o755, 1002);
+        f.home("ok", 0o755, 1003);
+        f.put(
+            "passwd",
+            &format!(
+                "n:x:1000:1::{t}/nfs/n1:/bin/sh\na:x:1001:1::{t}/auto/a1:/bin/sh\n\
+                 r:x:1002:1::{t}/ro/r1:/bin/sh\nk:x:1003:1::{t}/ok:/bin/sh\n"
+            ),
+        );
+        f.put(
+            "mounts",
+            &format!(
+                "{ROOT_FS}srv:/x {t}/nfs/n1 nfs4 rw 0 0\nmap {t}/auto autofs rw 0 0\n\
+                 /dev/sdb1 {t}/ro ext4 ro 0 0\n"
+            ),
+        );
+        let cmd = home_command();
+        for script in [
+            format!("if {}; then :; fi", cmd.detect),
+            cmd.converge.clone(),
+            home_rollback(),
+        ] {
+            let (ok, out, trace) = f.bash("-xc", &script);
+            assert!(ok, "{out}{trace}");
+            // The control: the local home is stat-ed, so the trace does show paths.
+            assert!(trace.contains(&format!("' -- {t}/ok\n")), "{trace}");
+            for home in ["nfs/n1", "auto/a1", "ro/r1"] {
+                let path = format!("{t}/{home}");
+                for l in trace.lines().filter(|l| l.contains(&path)) {
+                    let cmd = l.trim_start_matches('+').trim_start();
+                    assert!(
+                        cmd.starts_with("__anvil_fs_local ") || cmd.starts_with("__h="),
+                        "{home} is named after the mount-table test: {l}"
+                    );
+                }
+            }
+        }
+        assert_eq!(f.mode("nfs/n1"), 0o755);
+        assert_eq!(f.mode("ro/r1"), 0o755);
+        assert_eq!(
+            f.mode("ok"),
+            0o755,
+            "closed by converge, restored by rollback"
+        );
+        // No mount table, or none that names `/`: nothing counts as local.
+        f.chmod_abs(&format!("{t}/ok"), 0o755);
+        f.put("mounts", "");
+        let skipped = "NOTE: filesystem: 4 home(s) not checked: 4 not on a local filesystem";
+        assert_eq!(f.detect(), (true, skipped.to_string()));
+        fs::remove_file(format!("{}/mounts", f.dir)).expect("rm mounts");
+        assert_eq!(f.detect(), (true, skipped.to_string()));
+        f.done();
+    }
+
+    #[test]
+    fn a_home_whose_mode_cannot_be_read_is_skipped_not_converged() {
+        let f = fix("mute");
+        let t = &f.tree;
+        f.home("m", 0o755, 1000);
+        f.put("passwd", &format!("m:x:1000:1::{t}/m:/bin/sh\n"));
+        f.put("mounts", ROOT_FS);
+        assert!(!f.detect().0, "the control: readable, it is drift");
+        f.put("mute", &format!("{t}/m\n"));
+        assert_eq!(
+            f.detect(),
+            (
+                true,
+                "NOTE: filesystem: 1 home(s) not checked: 1 unreadable".to_string()
+            )
+        );
+        assert!(f.converge().0);
+        assert_eq!(f.mode("m"), 0o755);
+        assert_eq!(f.state(), "");
+        f.done();
+    }
+
+    #[test]
+    fn home_check_leaves_rootless_sandbox_slot_homes_alone() {
+        // `rootless_sandbox` keeps a slot user's home at root:755 and its
+        // detect demands exactly that; closing it would make the two modules
+        // fight. Such a home is not owned by its account, so it is skipped.
+        let f = fix("slot");
+        let t = &f.tree;
+        f.home("slot1", 0o755, 0);
+        f.put(
+            "passwd",
+            &format!("anvil-slot-1:x:1000:1000::{t}/slot1:/bin/sh\n"),
+        );
+        f.put("mounts", ROOT_FS);
+        assert_eq!(
+            f.detect(),
+            (
+                true,
+                "NOTE: filesystem: 1 home(s) not checked: 1 not owned by its account".to_string()
+            )
+        );
+        assert!(f.converge().0);
+        assert_eq!(f.mode("slot1"), 0o755);
+        f.done();
+    }
+
+    #[test]
+    fn home_rollback_restores_only_what_anvil_set_and_keeps_what_it_could_not() {
+        let f = fix("rb");
+        let t = &f.tree;
+        let names = ["back", "tighter", "recreated", "chowned", "stuck", "moved"];
+        let mut passwd = String::new();
+        for (i, n) in names.iter().enumerate() {
+            f.home(n, 0o755, 1000 + i as u32);
+            passwd.push_str(&format!("{n}:x:{}:1::{t}/{n}:/bin/sh\n", 1000 + i));
+        }
+        f.put("passwd", &passwd);
+        f.put("mounts", ROOT_FS);
+        assert!(f.converge().0);
+        assert_eq!(f.state().lines().count(), 6);
+
+        // The owner closed it further; another inode; another owner; a home
+        // that has left the local filesystems since.
+        f.chmod_abs(&format!("{t}/tighter"), 0o700);
+        f.put(
+            "state/homes",
+            &f.state().replace(
+                &format!(" {} {t}/recreated\n", f.inode("recreated")),
+                &format!(" 1 {t}/recreated\n"),
+            ),
+        );
+        f.own("chowned", 4242);
+        f.put(
+            "mounts",
+            &format!("{ROOT_FS}srv:/x {t}/moved nfs4 rw 0 0\n"),
+        );
+        // And one whose chmod fails (an immutable home): a chmod shim.
+        fs::write(
+            format!("{}/bin/chmod", f.dir),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *'{t}/stuck') exit 1 ;; esac\nexec /bin/chmod \"$@\"\n"
+            ),
+        )
+        .expect("write chmod shim");
+        f.chmod_abs(&format!("{}/bin/chmod", f.dir), 0o755);
+
+        let (ok, out, _) = f.rollback();
+        assert!(!ok, "a failed restore fails the rollback:\n{out}");
+        assert!(
+            out.contains("FAILED: filesystem could not restore 1 home mode(s)"),
+            "{out}"
+        );
+        assert!(!out.contains("CHANGED:") && !out.contains("OK:"), "{out}");
+        assert_eq!(f.mode("back"), 0o755, "restored");
+        assert_eq!(f.mode("tighter"), 0o700, "the owner's mode stays");
+        for n in ["recreated", "chowned", "stuck", "moved"] {
+            assert_eq!(f.mode(n), 0o750, "{n} is left alone");
+        }
+        // Only the failed home stays recorded, so a later rollback retries it.
+        assert_eq!(
+            f.state(),
+            format!("755 750 1004 {} {t}/stuck\n", f.inode("stuck"))
+        );
+
+        fs::remove_file(format!("{}/bin/chmod", f.dir)).expect("rm chmod shim");
+        let (ok, out, _) = f.rollback();
+        assert!(ok, "{out}");
+        assert_eq!(
+            out.trim(),
+            "CHANGED: filesystem restored 1 home mode(s), left 0 alone"
+        );
+        assert_eq!(f.mode("stuck"), 0o755);
+        assert!(!std::path::Path::new(&format!("{}/state/homes", f.dir)).exists());
+        assert!(!std::path::Path::new(&format!("{}/state/homes.new", f.dir)).exists());
+
+        let (ok, out, _) = f.rollback();
+        assert!(ok);
+        assert_eq!(out.trim(), "OK: filesystem has no recorded home modes");
+
+        // Nothing restorable: OK with the count, state file gone.
+        f.put(
+            "state/homes",
+            &format!("755 750 1001 1 {t}/tighter\nnot a line\n"),
+        );
+        let (ok, out, _) = f.rollback();
+        assert!(ok);
+        assert_eq!(
+            out.trim(),
+            "OK: filesystem restored no home mode, left 1 alone"
+        );
+        assert!(!std::path::Path::new(&format!("{}/state/homes", f.dir)).exists());
+        f.done();
+    }
+
+    #[test]
+    fn home_check_is_opt_in_and_its_rollback_always_renders() {
+        let describe = home_command().describe;
+        let has = |m: &FilesystemModule| {
+            m.declaration()
+                .commands
+                .iter()
+                .any(|c| c.describe == describe)
+        };
+        // The default is off: an existing config changes no home on upgrade.
+        assert!(!has(&module(|_| {})));
+        let on = module(|c| c.check_home_dirs = true);
+        assert!(has(&on));
+        // /tmp, homes, sticky, world-writable.
+        let order: Vec<String> = on
+            .declaration()
+            .commands
+            .iter()
+            .map(|c| c.describe.clone())
+            .collect();
+        assert_eq!(order[1], describe, "{order:?}");
+        assert_eq!(order.len(), 4);
+        // A host closed with the check on and then switched off must still
+        // get its homes back: the fragment renders either way, after /tmp's.
+        for m in [module(|_| {}), on, module(|c| c.tmp_noexec = false)] {
+            let rb = m.declaration().render_rollback();
+            assert!(rb.contains(&home_rollback()), "{rb}");
+            assert!(rb.trim_end().ends_with(home_rollback().trim_end()));
+        }
+        // FAILED: is in the home fragment only, on its failed-restore branch.
+        let rb = home_rollback();
+        assert_eq!(rb.matches("FAILED:").count(), 1);
+        let failed = rb.find("FAILED:").expect("failed branch");
+        let keep = rb.find("mv -f").expect("the failed lines are kept");
+        let drop = rb.find("rm -f").expect("the state file is removed");
+        assert!(keep < failed && failed < drop, "{rb}");
+        assert!(rb[failed..drop].contains("exit 1"));
+    }
+
+    #[test]
+    fn home_detect_and_converge_share_one_selection_and_the_probe_is_read_only() {
+        let cmd = home_command();
+        let fns = home_fns();
+        assert!(fns.contains("__anvil_fs_homes()"));
+        for s in [&cmd.detect, &cmd.converge, &home_rollback()] {
+            assert!(s.contains(&fns), "the one selection snippet");
+        }
+        for s in [&cmd.detect, &cmd.converge] {
+            assert_eq!(s.matches("< <(__anvil_fs_homes)").count(), 1);
+        }
+        let state = shell_escape(HOMES_STATE_FILE);
+        assert!(!cmd.detect.contains("chmod") && !cmd.detect.contains(&state));
+        let probe = module(|c| c.check_home_dirs = true)
+            .declaration()
+            .render_probe();
+        assert!(probe.contains("__anvil_fs_homes"));
+        assert!(!probe.contains("chmod g-w,o-rwx") && !probe.contains(&state));
+        // Converge records before it changes, and only removes bits.
+        let record = cmd.converge.find("mv -f").expect("record");
+        let chmod = cmd.converge.find("chmod g-w,o-rwx ").expect("chmod");
+        assert!(record < chmod);
+        // The local list is the design's.
+        assert!(fns.contains("/^(ext2|ext3|ext4|xfs|btrfs|zfs|f2fs)$/"));
+    }
+
+    #[test]
+    fn only_the_full_template_turns_the_home_check_on() {
+        let full = include_str!("../full_extra.toml");
+        let section = full
+            .split("\n[filesystem]\n")
+            .nth(1)
+            .expect("[filesystem] in the init --full template")
+            .split("\n[")
+            .next()
+            .expect("section body");
+        assert!(section.contains("\ncheck_home_dirs = true"), "{section}");
+        let cfg: FilesystemSection = toml::from_str(section).expect("template section parses");
+        assert!(cfg.check_home_dirs);
+        let bare: FilesystemSection = toml::from_str("").expect("empty section");
+        assert!(!bare.check_home_dirs);
+    }
+
     #[test]
     fn rendered_scripts_parse_under_bash_n() {
         use std::io::Write as _;
@@ -512,7 +1313,11 @@ mod tests {
             eprintln!("skipping: bash not available");
             return;
         }
-        let decl = module(|c| c.aide_baseline = true).declaration();
+        let decl = module(|c| {
+            c.aide_baseline = true;
+            c.check_home_dirs = true;
+        })
+        .declaration();
         for (kind, script) in [
             ("probe", decl.render_probe()),
             ("apply", decl.render_apply()),

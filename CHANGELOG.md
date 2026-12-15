@@ -120,6 +120,15 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   note says what a probe left out; it never changes a verdict or an exit
   code. No module prints one yet (#107).
 
+- `[filesystem] check_home_dirs`: home directories of local users (UID
+  `UID_MIN` to `UID_MAX`, and `/root`) lose the group-write bit and every
+  bit for "other", so `0755` becomes `0750`. Off by default, so an existing
+  config changes no home; `init --full` writes it as `true`. Homes that are
+  shared, not on a local read-write filesystem, below an unsafe directory or
+  not owned by their account are skipped and counted in a `NOTE:` line.
+  `rollback` restores a home only while it is still as anvil left it. A
+  service that reads a home through "other" breaks with this check on (#107).
+
 - `[openbao]`: OpenBao from its pinned, SHA-256-verified release `.deb`, with
   Raft storage and a loopback listener meant for a `[caddy]` tailnet site.
   It starts only after its config validates and restarts (sealing it) only

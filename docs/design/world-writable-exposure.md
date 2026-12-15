@@ -270,7 +270,7 @@ skipped is not touched by any later test:
 
 | # | Skipped when | Reason |
 |---|---|---|
-| 1 | The path is empty, `/`, or not absolute | Never chmod `/`. |
+| 1 | The path is empty, `/`, not absolute, or has a `.`, `..` or empty part (a doubled or trailing slash) | Never chmod `/`. Test 3 matches the path text, so a path such as `/var/../mnt/nfs-home` would hide its mount: none of its prefixes equals the mount point. |
 | 2 | The path is the home of two covered accounts | Closing it would lock out the one that does not own it (`users.rs::distinct_key_files` knows this case). |
 | 3 | The path, or a directory above it, is not on a local read-write filesystem **(decided)** | See below. |
 | 4 | A directory above it is a symlink, is not owned by root, or is writable by group or other | The account could swap its home for a symlink between the test and the `chmod`. With `/home/<name>` under a root-owned `/home` this cannot happen. |
@@ -283,7 +283,9 @@ each prefix of the path, from `/` down to the home, it takes the last line
 of `/proc/self/mounts` whose mount point is that prefix (octal escapes
 decoded). The home is skipped when that line has a type outside the local
 list (`ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `zfs`, `f2fs`) or the option
-`ro`. Only then does test 4 `lstat` that prefix, and it stops at a symlink.
+`ro`, or when no prefix has a line at all (no mount table). Test 3 is done
+for every prefix before test 4 `lstat`s the first one, and test 4 stops at
+a symlink.
 
 - An indirect autofs map (`/home` is type `autofs`) is skipped at `/home`. No
   name below it is looked up, so nothing is mounted.
@@ -395,9 +397,15 @@ per home:
   "before".
 - **Rollback** restores `<mode before>` only when all of these hold: the
   path passes skip rules 3 to 5 again; its owner is `<uid>`; its inode is
-  `<inode>`; and its **current mode is `<mode after>`**. Then the state file
-  is removed. It prints `CHANGED:` or `OK:` with the number of homes left
-  alone, never `FAILED:`. A second run finds no file and prints `OK:`.
+  `<inode>`; and its **current mode is `<mode after>`**. A home that fails
+  one of these is left alone and its line is dropped. It prints `CHANGED:`
+  or `OK:` with the number of homes left alone, and the state file is
+  removed. A second run finds no file and prints `OK:`.
+- **A restore that fails** (the `chmod` itself, on an immutable home) is
+  not dropped: the state file is rewritten with only those lines, the
+  fragment prints `FAILED:` and exits 1, and a later rollback retries
+  them. It is the last fragment of the module's rollback, so the `/tmp`
+  part has run by then.
 - **The fragment renders whenever `[filesystem]` is enabled**, whatever
   `check_home_dirs` says. Without the file it is a no-op. Turning the check
   off and rolling back still restores.
@@ -541,7 +549,7 @@ Two traps the review and the scratch run showed:
 | Homes: the `root:755` home of a `rootless_sandbox` slot user | not covered; the test names that module |
 | Homes: detect and converge expand the same selection snippet | the two cannot cover different homes |
 | Homes: the state line | written before the `chmod`; replaced by a later `chmod`; not written without one |
-| Homes: rollback | restored when the mode is still the mode set; left alone after the owner changed it, with another inode, with another owner; state file gone; second run `OK:` |
+| Homes: rollback | restored when the mode is still the mode set; left alone after the owner changed it, with another inode, with another owner; state file gone; second run `OK:`; a failed `chmod` prints `FAILED:` and keeps only its line |
 | `check_home_dirs = false` | no home command; the rollback fragment is still there |
 | An empty `[filesystem]` section | no home command (the default is `false`) |
 | The `init --full` template; the built-in profiles | the template names `check_home_dirs = true` and `scan_closed_dirs = false`; no profile names `check_home_dirs` |

@@ -1166,6 +1166,28 @@ mod tests {
         }
     }
 
+    /// #107: a host on a built-in profile is an unchanged config too, so no
+    /// profile may turn the home check on.
+    #[test]
+    fn no_builtin_profile_names_check_home_dirs() {
+        let dir = tmp();
+        for name in BUILTIN_PROFILES {
+            let text = toml::to_string(&builtin_profile(name).unwrap()).unwrap();
+            assert!(!text.contains("check_home_dirs"), "profile {name}");
+            let p = write(
+                &dir,
+                &format!("homes-{name}.toml"),
+                &format!("profile = \"{name}\"\n[host]\naddress = \"h\"\nuser = \"u\"\n"),
+            );
+            let c = load(&p).unwrap();
+            assert!(c.filesystem.iter().all(|f| !f.check_home_dirs), "{name}");
+        }
+        // The control: cis-level1 does carry the section.
+        assert!(toml::to_string(&builtin_profile("cis-level1").unwrap())
+            .unwrap()
+            .contains("[filesystem]"));
+    }
+
     /// #39: a profile change must never make `apply` remove anything, so no
     /// built-in profile may enable an app.
     #[test]

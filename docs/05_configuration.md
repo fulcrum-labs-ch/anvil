@@ -367,7 +367,34 @@ No fields. Installs Lynis; the `score` command runs the audit.
 | `tmp_noexec` | `true` (`/tmp` `noexec,nosuid,nodev` via a `tmp.mount` drop-in) |
 | `check_sticky_bits` | `true` |
 | `check_world_writable` | `true` |
+| `check_home_dirs` | `false` (`true` in the `init --full` template; see below) |
 | `aide_baseline` | `false` (install AIDE + initialize baseline) |
+
+`check_home_dirs` removes the group-write bit and every bit for "other" from
+the home directories of local users: `0755` becomes `0750`, `0711` becomes
+`0710`, `0750` and `0700` stay. Only the home directory itself is changed,
+and no bit is ever added.
+
+- Covered: accounts in `/etc/passwd` with a UID from `UID_MIN` to `UID_MAX`
+  (`/etc/login.defs`; 1000 and 60000 if unset), whatever their shell, and
+  `root` when its home is `/root`. System accounts are not covered.
+- A home is left alone, and counted in a `NOTE:` line of `check`, when its
+  path is not a plain absolute path (`/`, relative, a `.` or `..` part, a
+  doubled or trailing slash), when two covered accounts share it, when it is
+  not on a local read-write filesystem (`ext2`, `ext3`, `ext4`, `xfs`,
+  `btrfs`, `zfs`, `f2fs`; an NFS or autofs home is not even looked up), when
+  a directory above it is a symlink, not owned by root or writable by group
+  or other, when it is missing or not a directory, when its account does not
+  own it, or when its mode cannot be read.
+- It breaks a reader that reaches the home through "other": a web server or
+  another account's service reading files in it, or a tool tree shared from
+  a home. Leave the check off for such a host, move the data out of the
+  home, or add the reader to the home's group.
+- `rollback` gives a home its earlier mode back only if its owner, inode and
+  mode are still what anvil left, also after `check_home_dirs` was set back
+  to `false`. The modes are recorded in
+  `/var/lib/anvil/filesystem-homes.state`. A restore that fails is reported
+  as failed and stays recorded for the next `rollback`.
 
 ### `[docker]`
 

@@ -63,6 +63,7 @@ compress = true
 
 [filesystem]
 tmp_noexec = true
+check_home_dirs = true                     # homes of local users lose g+w and all "other" access (0755 -> 0750); false leaves them alone
 
 [docker]
 iptables_off = false
