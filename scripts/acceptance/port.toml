@@ -17,5 +17,8 @@ auto_reboot = false
 
 [lynis]
 
+[filesystem]
+check_home_dirs = true       # #107: the test home below is closed to 0750
+
 [sshd]
 port = 2222

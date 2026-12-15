@@ -1,6 +1,7 @@
 # Design: world-writable scans measure real exposure (#107)
 
-Status: **proposed, not implemented**. Problem: part 2 of #105. Tracking
+Status: **implemented, not yet run on a host** (the acceptance steps are
+written; the run is the operator's). Problem: part 2 of #105. Tracking
 issue: #107. Nothing here was run against a host. Each claim names the
 file, man page or source it rests on; what could not be checked is listed
 under "Not verified".
@@ -500,7 +501,7 @@ Change: one more marker, `NOTE:`, defined once in `engine.rs`.
 | **ACL mask**, home check | A home with mode `0750` and an ACL can let named users in with `r-x`; the home check passes. | Accepted, not detected. Part 1 is not affected: such a directory is not closed, so it is scanned. |
 | ACL, scans | A named entry cannot open a closed directory: the mask has no `x`. | Covered by the definition. Not run on Linux. |
 | Group members | A `0750` directory lets its group in. | Covered: it is not closed, so files below it are scanned. |
-| Bind mount of a closed tree on the same filesystem at an open path | Same device, so `find` descends at the open path and finds the file. | Expected to be covered. Not run. |
+| Bind mount on the same filesystem at an open path | A bind mount shows the mode of its source directory, not of the old mount point. A closed directory mounted elsewhere is still `0700` there: still closed, still skipped, and still not reachable. A directory that is open itself but lies below a closed one becomes reachable at the mount point: same device, so `find` descends there and finds the file. | Expected to be covered. Not run. |
 | A directory opened later | From then on the files are exposed. The next `check` reports them. Nothing notices in between. | Run `check` on a schedule. |
 | Races between detect and converge | Converge runs its own `find`; a tree opened or closed in between is handled as it is at that moment. | Converge is idempotent and only removes bits. |
 | Path swap during `-exec chmod` | A user who owns a scanned directory can swap an entry for a symlink between `find`'s test and `chmod`. | Exists today. Closed trees are still walked, now only for files with more than one link, so the window is narrower there and unchanged elsewhere. |
@@ -579,17 +580,17 @@ Only a real host can show (steps to add to `scripts/acceptance.sh` and
 |---|---|
 | before step 4 | Create `anvil-accept-home` (`useradd -m`), set its home `0755`. Put `0666` files: one in the home, one in a `0700` directory below it, one in that directory with a second name in `/var/tmp`, one in `/opt`. The config has `check_home_dirs = true`. |
 | 4, after apply | Home is `750`. The home file, the `/opt` file and both names of the linked file lost `o+w`. The file in the `0700` directory is still `0666`. The state file holds `755 750 <uid> <inode> <home>`. `check` is aligned and prints a `NOTE:` with a count of at least 1. GNU `find` and `printf` semantics are confirmed here. |
-| 4 | `/boot/efi` or another closed mount point: no file below it is counted or changed (device guard). |
+| 4 | A closed mount point of another filesystem (a tmpfs with mode `0700` on `/mnt/anvil-accept-dev`, standing in for `/boot/efi`): a `0666` file with two names below it is not changed and `check` is aligned (device guard). Two names, because a file with one link would be left alone with or without the guard. |
 | 4 | The login account's home has no `g+w` or `o+rwx` and the next SSH command still works (StrictModes). |
 | 4 | Print the time of `check --only filesystem` (not asserted). |
 | 5, after reboot | Still aligned. |
-| 7, drift | `chmod 755` on the `0700` directory: `check` reports the world-writable reason; apply fixes the file. `chmod o+rx` on the test home: `check` reports the home; apply closes it; the state line is replaced. |
+| 7, drift | `chmod 755` on the `0700` directory: `check` reports the world-writable reason; apply fixes the file. `chmod o+x` on the test home (`0751`): `check` reports the home; apply closes it; the state line is replaced by `751 750 …`, which a `755` could not show. |
 | 7 | Set `scan_closed_dirs = true` and put a new `0666` file in a `0700` directory: `check` reports it and prints no `NOTE:`. Set it back. |
 | 7 | `setfacl -m u:nobody:--x` on a `0700` directory with a `0666` file: the directory is no longer closed and the file is reported. |
-| 7 | `mount --bind` a `0700` directory with a `0666` file to `/mnt/anvil-accept-bind` (`0755`): `check` reports the file; unmount. |
+| 7 | `mount --bind` an open (`0755`) directory that lies below a `0700` directory, with a `0666` file, to `/mnt/anvil-accept-bind`: `check` reports the file; unmount. The source must be open: a `0700` source is `0700` at the mount point too and the file would stay skipped. |
 | `--podman` | Unchanged steps must still pass: rootless containers start with closed homes. |
-| 9, rollback | Test home back to `0755`; state file gone. A second test home that was set to `700` by hand after the apply is left at `700`. |
-| 10, clean up | `userdel -r` the test accounts; remove the `/opt` and `/var/tmp` files. |
+| 9, rollback | Test home back to `0751`, the mode before anvil's last `chmod` (step 7); state file gone. A second test home that was set to `700` by hand after the apply is left at `700`. |
+| 10, clean up | `userdel -r` the test accounts; remove the `/opt` and `/var/tmp` files and the tmpfs. |
 
 ## Implementation plan
 

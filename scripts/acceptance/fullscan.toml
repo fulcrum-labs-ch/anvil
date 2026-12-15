@@ -1,0 +1,23 @@
+# Acceptance fixture: cis.toml with the full permission scans (#107): nothing
+# below a closed directory is skipped. Only checked, never applied.
+# Kept a full copy: `profile` cannot come from an include.
+profile = "cis-level1"
+include = ["host.toml"]
+
+[[users.create]]
+name = "ops"
+sudo = true
+shell = "/bin/bash"
+ssh_authorized_keys = ["${ANVIL_ACCEPT_PUBKEY}"]
+
+[firewall]
+restrict_ssh = false         # same plain allow as step1: no allow→limit switch
+
+[updates]
+auto_reboot = false
+
+[lynis]
+
+[filesystem]
+check_home_dirs = true
+scan_closed_dirs = true
