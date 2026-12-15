@@ -1,0 +1,20 @@
+# Acceptance fixture: cis.toml without `check_home_dirs` (#110): the default, which
+# only counts the open homes on a NOTE line.
+# Only checked, never applied.
+# Kept a full copy: `profile` cannot come from an include.
+profile = "cis-level1"
+include = ["host.toml"]
+
+[[users.create]]
+name = "ops"
+sudo = true
+shell = "/bin/bash"
+ssh_authorized_keys = ["${ANVIL_ACCEPT_PUBKEY}"]
+
+[firewall]
+restrict_ssh = false         # same plain allow as step1: no allow→limit switch
+
+[updates]
+auto_reboot = false
+
+[lynis]

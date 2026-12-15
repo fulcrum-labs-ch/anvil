@@ -1331,7 +1331,7 @@ prep() {
 }
 gate "connect, open lifeline session, wait for cloud-init" prep
 
-validate_all() { local f; for f in step1 step1-no-sshd cis fullscan port containers containers-gone beszel podman podman-services podman-forge podman-v2; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
+validate_all() { local f; for f in step1 step1-no-sshd cis fullscan wholedisk ownfs homes-off port containers containers-gone beszel podman podman-services podman-forge podman-v2; do ff validate -c "$WORK/$f.toml" >/dev/null || return 1; done; }
 step "validate fixtures (local)" validate_all
 gate "doctor ($LOGIN@22)" ff doctor -c "$WORK/step1.toml" --timeout 60
 
@@ -1363,9 +1363,11 @@ sshd_rolled_back() {
 step "section removal: rollback --only sshd runs its stored script" sshd_rolled_back
 step "section removal: re-apply step 1 (sshd back)" apply_ok step1.toml step1-back
 
-# 2a. World-writable exposure (#107): a test home and 0666 files that the
-# CIS apply must fix, skip and count, or leave alone. /home, /opt and
-# /var/tmp must be one filesystem (a hard link crosses them).
+# 2a. World-writable exposure (#107) and scan scope (#110): test homes, and
+# 0666 files that the CIS apply must fix, skip and count, or leave alone.
+# The scans start at system directories, so their fixtures lie in /opt and
+# /srv; what lies in a home is out of scope. /opt and /var/tmp must be one
+# filesystem (a hard link crosses them).
 WW_SETUP=$(cat <<'EOF'
 for u in anvil-accept-home anvil-accept-home2; do
   id "$u" >/dev/null 2>&1 || useradd -m -s /usr/sbin/nologin "$u"
@@ -1374,20 +1376,28 @@ done
 # useradd made the home of ops 0750 (HOME_MODE): open it, so that the apply
 # has to close it and the login after it says something about StrictModes.
 chmod 0755 "$(getent passwd ops | cut -d: -f6)"
-h=$(getent passwd anvil-accept-home | cut -d: -f6)
-install -d -m 0700 -o anvil-accept-home "$h/closed"
-for f in "$h/open" "$h/closed/skipped" "$h/closed/linked" /opt/anvil-accept-ww; do : > "$f"; chmod 0666 "$f"; done
-ln -f "$h/closed/linked" /var/tmp/anvil-accept-linked
+h=$(getent passwd anvil-accept-home | cut -d: -f6); s=/opt/anvil-accept-scan
+install -d -m 0755 "$s"; install -d -m 0700 "$s/closed"
+for f in "$s/open" "$s/closed/skipped" "$s/closed/linked" /opt/anvil-accept-ww; do : > "$f"; chmod 0666 "$f"; done
+ln -f "$s/closed/linked" /var/tmp/anvil-accept-linked
+# Outside the default scope (#110): a 0666 file and a set-id file in a home.
+: > "$h/open"; chmod 0666 "$h/open"
+: > "$h/setid"; chmod 4755 "$h/setid"
 # A closed mount point of another filesystem (like /boot/efi): nothing below
 # it is scanned, not even a file with two links.
-install -d /mnt/anvil-accept-dev
-mountpoint -q /mnt/anvil-accept-dev || mount -t tmpfs -o mode=0700 tmpfs /mnt/anvil-accept-dev
-: > /mnt/anvil-accept-dev/a; chmod 0666 /mnt/anvil-accept-dev/a
-ln -f /mnt/anvil-accept-dev/a /mnt/anvil-accept-dev/b
-echo "  ww: fixtures in $h, /opt, /var/tmp and /mnt/anvil-accept-dev"
+install -d /opt/anvil-accept-dev
+mountpoint -q /opt/anvil-accept-dev || mount -t tmpfs -o mode=0700 tmpfs /opt/anvil-accept-dev
+: > /opt/anvil-accept-dev/a; chmod 0666 /opt/anvil-accept-dev/a
+ln -f /opt/anvil-accept-dev/a /opt/anvil-accept-dev/b
+# An open filesystem of its own below a start point: -xdev keeps the default
+# scan out of it; named in scan_paths (ownfs.toml) it is a start point.
+install -d /srv/anvil-accept-fs
+mountpoint -q /srv/anvil-accept-fs || mount -t tmpfs -o mode=0755 tmpfs /srv/anvil-accept-fs
+: > /srv/anvil-accept-fs/f; chmod 0666 /srv/anvil-accept-fs/f
+echo "  ww: fixtures in $s, $h, /opt, /var/tmp, /opt/anvil-accept-dev and /srv/anvil-accept-fs"
 EOF
 )
-step "world-writable fixtures: test homes and the home of ops at 0755, 0666 files open, closed, linked" rsudo "$OPS" 22 "$WW_SETUP"
+step "world-writable fixtures: test homes and the home of ops at 0755, 0666 files open, closed, linked, out of scope" rsudo "$OPS" 22 "$WW_SETUP"
 
 # 2. CIS Level 1, idempotency, score, report.
 step "CIS apply" apply_ok cis.toml cis
@@ -1395,12 +1405,14 @@ step "CIS idempotent: re-apply ok, check 0, diff empty" converged cis.toml cis
 
 # 2b. What the apply did with the fixtures of 2a (first run on GNU find).
 WW_IS='rc=0; is() { if [ "$(stat -c %a "$2")" = "$1" ]; then echo "  ok: $2 is $1"; else echo "  FAIL: $2 is $(stat -c %a "$2"), expected $1"; rc=1; fi; }
-h=$(getent passwd anvil-accept-home | cut -d: -f6); h2=$(getent passwd anvil-accept-home2 | cut -d: -f6); st=/var/lib/anvil/filesystem-homes.state'
+h=$(getent passwd anvil-accept-home | cut -d: -f6); h2=$(getent passwd anvil-accept-home2 | cut -d: -f6); st=/var/lib/anvil/filesystem-homes.state; s=/opt/anvil-accept-scan'
 WW_APPLIED=$(cat <<'EOF'
 is 750 "$h"; is 750 "$h2"
-is 664 "$h/open"; is 664 /opt/anvil-accept-ww
-is 664 "$h/closed/linked"; is 664 /var/tmp/anvil-accept-linked
-is 666 "$h/closed/skipped"; is 666 /mnt/anvil-accept-dev/a
+is 664 "$s/open"; is 664 /opt/anvil-accept-ww
+is 664 "$s/closed/linked"; is 664 /var/tmp/anvil-accept-linked
+is 666 "$s/closed/skipped"; is 666 /opt/anvil-accept-dev/a
+# Out of the default scope (#110): a home, and a filesystem below a start point.
+is 666 "$h/open"; is 4755 "$h/setid"; is 666 /srv/anvil-accept-fs/f
 is 600 "$st"
 want="755 750 $(stat -c '%u %i' "$h") $h"
 grep -qxF "$want" "$st" || { echo "  FAIL: no state line '$want'"; rc=1; }
@@ -1415,11 +1427,13 @@ fs_check() {
   ff check -c "$WORK/$1" --only filesystem --output json --timeout "$TIMEOUT" > "$WORK/$2.json" || rc=$?
   want_rc "$3" "$rc"
 }
-# fs_has <tag> <reasons|notes> <text>: the filesystem row carries it
-fs_has() {
+# row_has <tag> <module> <reasons|notes> <text>: that module's row carries it
+row_has() {
   [[ $DRY == 1 ]] && return 0
-  jq -e --arg k "$2" --arg t "$3" '.[0].modules[] | select(.module == "filesystem") | (.[$k] // [])[] | select(contains($t))' "$WORK/$1.json" >/dev/null
+  jq -e --arg m "$2" --arg k "$3" --arg t "$4" '.[0].modules[] | select(.module == $m) | (.[$k] // [])[] | select(contains($t))' "$WORK/$1.json" >/dev/null
 }
+# fs_has <tag> <reasons|notes> <text>: the filesystem row carries it
+fs_has() { row_has "$1" filesystem "$2" "$3"; }
 ww_applied() {
   rsudo "$OPS" 22 "$WW_IS"$'\n'"$WW_APPLIED" || return 1
   rssh "$OPS" 22 true || { note "no login after the home check (StrictModes)"; return 1; }
@@ -1427,8 +1441,21 @@ ww_applied() {
   fs_check cis.toml ww-check 0 || return 1
   note "check --only filesystem took $((SECONDS - t))s (not asserted)"
   fs_has ww-check notes "world-writable file(s) below closed directories; not checked" || { note "no NOTE with the skipped count"; return 1; }
+  # Scan scope (#110). The whole root filesystem sees the home's files.
+  local rc=0
+  ff check -c "$WORK/wholedisk.toml" --only suid,filesystem --output json --timeout "$TIMEOUT" > "$WORK/ww-whole.json" || rc=$?
+  want_rc 3 "$rc" || return 1
+  { fs_has ww-whole reasons "world-writable bit on files" && row_has ww-whole suid reasons "setuid/setgid"; } \
+    || { note "scan_paths = [\"/\"] does not report the 0666 and the set-id file in the home"; return 1; }
+  rc=0; ff check -c "$WORK/cis.toml" --only suid --output json --timeout "$TIMEOUT" > "$WORK/suid-check.json" || rc=$?
+  want_rc 0 "$rc" || { note "suid drifts on a set-id file outside its scope"; return 1; }
+  # A start point on its own filesystem is scanned: -xdev holds per start point.
+  { fs_check ownfs.toml ww-ownfs 3 && fs_has ww-ownfs reasons "world-writable bit on files"; } \
+    || { note "a start point that is its own filesystem is not scanned"; return 1; }
+  rsudo "$OPS" 22 'chmod 0644 /srv/anvil-accept-fs/f' || return 1
+  fs_check ownfs.toml ww-ownfs2 0
 }
-step "world-writable: homes 0750, open and linked files fixed, closed ones skipped and counted" ww_applied
+step "world-writable: homes 0750, open and linked files fixed, closed ones skipped and counted; scan scope" ww_applied
 score() {
   ff score -c "$WORK/cis.toml" --output json --timeout "$TIMEOUT" > "$WORK/score.json"
   [[ $DRY == 1 ]] || jq -r '.[0] | "  lynis hardening index: \(.index // "n/a")"' "$WORK/score.json"
@@ -1508,10 +1535,11 @@ drift() {
 }
 step "drift: hand edit -> check 3, diff shows it, apply fixes, check 0" drift
 
-# 5b. World-writable drift (#107): a closed directory opened, a home opened,
-# the full scan, an ACL, and a bind mount of an open directory below a closed one.
+# 5b. World-writable drift (#107): a home opened (counted by default, #110;
+# drift with check_home_dirs), a closed directory opened, the full scan, an
+# ACL, and a bind mount of an open directory below a closed one.
 WW_DRIFT_FIXED=$(cat <<'EOF'
-is 664 "$h/closed/skipped"; is 750 "$h"
+is 664 "$s/closed/skipped"; is 750 "$h"
 grep -qxF "751 750 $(stat -c '%u %i' "$h") $h" "$st" || { echo "  FAIL: the state line of $h was not replaced"; rc=1; }
 [ "$(grep -c " $h\$" "$st")" = 1 ] || { echo "  FAIL: more than one state line for $h"; rc=1; }
 exit $rc
@@ -1519,7 +1547,12 @@ EOF
 )
 ww_drift() {
   local c=/opt/anvil-accept-closed
-  rsudo "$OPS" 22 "$WW_IS"$'\nchmod 0755 "$h/closed"; chmod o+x "$h"' || return 1
+  # A home opened by hand. Without check_home_dirs (the default) it is only
+  # counted: exit 0 and a NOTE (#110).
+  rsudo "$OPS" 22 "$WW_IS"$'\nchmod o+x "$h"' || return 1
+  { fs_check homes-off.toml ww-homes 0 && fs_has ww-homes notes "home(s) open to group-write or to other users; check_home_dirs = true closes them"; } \
+    || { note "the default config does not count the open home, or reports it as drift"; return 1; }
+  rsudo "$OPS" 22 "$WW_IS"$'\nchmod 0755 "$s/closed"' || return 1
   fs_check cis.toml ww-drift 3 || return 1
   { fs_has ww-drift reasons "world-writable bit on files" && fs_has ww-drift reasons "home directories"; } \
     || { note "check does not name both reasons"; return 1; }
@@ -1540,14 +1573,14 @@ ww_drift() {
   # An open directory below the closed one, bind-mounted at an open path:
   # the file is reachable there, so it is drift. (A bind mount of the closed
   # directory itself would carry its 0700 and stay skipped.)
-  rsudo "$OPS" 22 "install -d -m 0755 $c/src /mnt/anvil-accept-bind; mv $c/f $c/src/f; mount --bind $c/src /mnt/anvil-accept-bind" || return 1
+  rsudo "$OPS" 22 "install -d -m 0755 $c/src /srv/anvil-accept-bind; mv $c/f $c/src/f; mount --bind $c/src /srv/anvil-accept-bind" || return 1
   local rc=0
   { fs_check cis.toml ww-bind 3 && fs_has ww-bind reasons "world-writable bit on files"; } || { note "the bind-mounted file is not reported"; rc=1; }
-  rsudo "$OPS" 22 "umount /mnt/anvil-accept-bind; rmdir /mnt/anvil-accept-bind; rm -rf $c" || return 1
+  rsudo "$OPS" 22 "umount /srv/anvil-accept-bind; rmdir /srv/anvil-accept-bind; rm -rf $c" || return 1
   [[ $rc == 0 ]] || return 1
   fs_check cis.toml ww-end 0
 }
-step "world-writable drift: opened directory and home, full scan, ACL, bind mount" ww_drift
+step "world-writable drift: open home counted by default, opened directory and home, full scan, ACL, bind mount" ww_drift
 
 # 6. Opt-in module stages: apply, converged, own checks, rollback --only.
 if [[ $CONTAINERS == 1 ]]; then
@@ -1956,9 +1989,11 @@ step "final: re-apply ok, check 0, diff empty" converged cis.toml final
 step "remove the hand-added ufw rule for $NEW_PORT" rssh "$OPS" 22 sudo -n ufw delete allow "$NEW_PORT/tcp"
 WW_CLEANUP=$(cat <<'EOF'
 for u in anvil-accept-home anvil-accept-home2; do userdel -r "$u" >/dev/null 2>&1 || true; done
-rm -f /opt/anvil-accept-ww /var/tmp/anvil-accept-linked
-if mountpoint -q /mnt/anvil-accept-dev; then umount /mnt/anvil-accept-dev; fi
-rmdir /mnt/anvil-accept-dev 2>/dev/null || true
+rm -rf /opt/anvil-accept-ww /var/tmp/anvil-accept-linked /opt/anvil-accept-scan
+for m in /opt/anvil-accept-dev /srv/anvil-accept-fs; do
+  if mountpoint -q "$m"; then umount "$m"; fi
+  rmdir "$m" 2>/dev/null || true
+done
 ! id anvil-accept-home >/dev/null 2>&1 && ! id anvil-accept-home2 >/dev/null 2>&1
 EOF
 )

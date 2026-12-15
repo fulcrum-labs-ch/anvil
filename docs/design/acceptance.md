@@ -61,6 +61,9 @@ the environment.
 | `cis.toml` | Tutorial step 2 (`examples/fresh-vps-cis.toml`): `profile = "cis-level1"`, the same `ops`, `restrict_ssh = false`, `auto_reboot = false`, `[lynis]`, and `[filesystem] check_home_dirs = true` (#107; the profile leaves it off) |
 | `port.toml` | `cis.toml` plus `[sshd] port = 2222`. A full copy, because `profile` only works in the top-level file |
 | `fullscan.toml` | `cis.toml` plus `[filesystem] scan_closed_dirs = true` (#107). Only checked in step 7, never applied |
+| `wholedisk.toml` | `cis.toml` plus `scan_paths = ["/"]` in `[suid]` and `[filesystem]` (#110): the scope before the system-directory default. Only checked in step 4, never applied |
+| `ownfs.toml` | `cis.toml` plus `[filesystem] scan_paths = ["/srv/anvil-accept-fs"]` (#110): a start point that is its own filesystem. Only checked in step 4, never applied |
+| `homes-off.toml` | `cis.toml` without `check_home_dirs` (#110): the default, which only counts open homes. Only checked in step 7, never applied |
 | `step1-no-sshd.toml` | `step1.toml` with its `[sshd]` section deleted (#39 section removal) |
 | `containers.toml` | `--containers` only: `[docker]` (default `iptables_off = true`) and one compose project, `accept`: `nginx:alpine` on `127.0.0.1:18080` and `0.0.0.0:18081`, with a named volume `data` |
 | `containers-gone.toml` | `--containers` only: `containers.toml` with the `accept` project's section deleted (#39 section removal) |
@@ -192,15 +195,23 @@ for u in anvil-accept-home anvil-accept-home2; do      # one login per useradd c
   chmod 0755 "$(getent passwd "$u" | cut -d: -f6)"     #   useradd makes a home 0750
 done
 chmod 0755 "$(getent passwd ops | cut -d: -f6)"        # the apply has to close this one too
-#   0666 files: ~home/open, ~home/closed/skipped (closed is 0700), ~home/closed/linked
-#   with a second name /var/tmp/anvil-accept-linked, and /opt/anvil-accept-ww
-#   tmpfs (mode 0700) on /mnt/anvil-accept-dev with one 0666 file under two names
+#   in scope, s=/opt/anvil-accept-scan: 0666 files $s/open, $s/closed/skipped (closed is 0700),
+#   $s/closed/linked with a second name /var/tmp/anvil-accept-linked, and /opt/anvil-accept-ww
+#   out of scope (#110): ~home/open (0666) and ~home/setid (4755)
+#   tmpfs (mode 0700) on /opt/anvil-accept-dev with one 0666 file under two names
+#   tmpfs (mode 0755) on /srv/anvil-accept-fs with one 0666 file
 anvil apply -c $WORK/cis.toml --output json
 anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to change
-# after it, as root: both test homes 750; open, /opt and both linked names 664;
-#   closed/skipped and the tmpfs file still 666; state line "755 750 <uid> <inode> <home>",
+# after it, as root: both test homes 750; $s/open, /opt/anvil-accept-ww and both linked names 664;
+#   $s/closed/skipped and the file in the closed tmpfs still 666;
+#   out of scope and untouched: ~home/open 666, ~home/setid 4755, /srv/anvil-accept-fs/f 666;
+#   state line "755 750 <uid> <inode> <home>",
 #   state file 0600; the home of ops (0755 before) has no g+w and no "other" bit; a fresh login as ops works
 anvil check -c $WORK/cis.toml --only filesystem --output json   # exit 0, a note "… world-writable file(s) below closed directories; not checked"; its time is printed
+anvil check -c $WORK/wholedisk.toml --only suid,filesystem --output json   # exit 3: scan_paths = ["/"] reports the 0666 and the set-id file in the home
+anvil check -c $WORK/cis.toml --only suid --output json        # exit 0: the set-id file in the home is outside the scope
+anvil check -c $WORK/ownfs.toml --only filesystem --output json # exit 3: a start point on its own filesystem is scanned
+#   chmod 0644 /srv/anvil-accept-fs/f, then the same check: exit 0
 anvil score -c $WORK/cis.toml --output json      # prints the Lynis index
 anvil status -c $WORK/cis.toml   # deprecated; warns on stderr
 anvil report -c $WORK/cis.toml --check
@@ -227,8 +238,17 @@ anvil report -c $WORK/cis.toml --check
   scans on GNU `find`: the fixture files show what is fixed (reachable, or
   more than one link), what is skipped and counted (below a `0700`
   directory) and what is not scanned (a closed mount point of another
-  filesystem). `/home`, `/opt` and `/var/tmp` must be one filesystem, or the
+  filesystem). `/opt` and `/var/tmp` must be one filesystem, or the
   hard link of the fixture fails the step.
+  Scan scope (#110): the scans start at system directories, so the scan
+  fixtures lie in `/opt` and `/srv`. A `0666` file and a set-id file in a
+  test home are left alone and not reported; `wholedisk.toml` reports
+  both. A tmpfs on `/srv/anvil-accept-fs` is not entered by the default scan
+  (`-xdev` below the start point `/srv`) and is scanned when `ownfs.toml`
+  names it: this is the run that shows `-xdev` holds per start point. Two
+  tmpfs mounts are added for this step (`/opt/anvil-accept-dev`,
+  `/srv/anvil-accept-fs`); a reboot drops them and step 10 removes the
+  directories.
 - **auditd:** installs `auditd` and writes `rules.d/99-anvil.rules`.
 - **fail2ban:** installs `fail2ban` and writes `jail.d/99-anvil.conf`.
 - **lynis:** installs `lynis`. `score` runs a full Lynis audit, which takes
@@ -295,7 +315,9 @@ anvil check -c $WORK/cis.toml   # exit 0
 Then the world-writable cases (#107), each with `check --only filesystem`:
 
 ```bash
-chmod 0755 ~home/closed; chmod o+x ~home         # check: exit 3, both reasons named
+chmod o+x ~home                                  # the home is open (0751)
+anvil check -c $WORK/homes-off.toml              # exit 0, and a note "… home(s) open to group-write or to other users; check_home_dirs = true closes them" (#110)
+chmod 0755 /opt/anvil-accept-scan/closed         # check with cis.toml: exit 3, both reasons named
 anvil apply -c $WORK/cis.toml                    # filesystem changed: closed/skipped 664, home 750, state line now "751 750 …"
 install -d -m 0700 /opt/anvil-accept-closed      # with a 0666 file f
 anvil check -c $WORK/cis.toml                    # exit 0: skipped
@@ -303,8 +325,8 @@ anvil check -c $WORK/fullscan.toml               # exit 3, and no note about clo
 setfacl -m u:nobody:--x /opt/anvil-accept-closed # (installs acl if missing) check: exit 3, the ACL opens it
 setfacl -b …; chmod 0700 …
 install -d -m 0755 /opt/anvil-accept-closed/src  # f moved into it
-mount --bind /opt/anvil-accept-closed/src /mnt/anvil-accept-bind   # check: exit 3, reachable at the open path
-umount /mnt/anvil-accept-bind; rm -rf /opt/anvil-accept-closed     # check: exit 0
+mount --bind /opt/anvil-accept-closed/src /srv/anvil-accept-bind   # check: exit 3, reachable at the open path
+umount /srv/anvil-accept-bind; rm -rf /opt/anvil-accept-closed     # check: exit 0
 ```
 
 The bind mount uses an open directory below the closed one. A bind mount of
@@ -313,7 +335,7 @@ file would stay skipped, correctly.
 
 **Host:** a comment line added to the kernel sysctl drop-in. A comment has no
 runtime effect. `apply` writes the file back. The world-writable cases leave
-`~anvil-accept-home/closed` at `0755` and may leave the `acl` package
+`/opt/anvil-accept-scan/closed` at `0755` and may leave the `acl` package
 installed; everything under `/opt/anvil-accept-closed` and the bind mount is
 removed. **Reverted?** Yes. The
 first-write `.anvil.bak` is not touched, because a backup is only taken
@@ -546,8 +568,8 @@ anvil apply -c $WORK/cis.toml                    # CIS on 22 again
 anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to change
 ssh ops@<host> sudo -n ufw delete allow 2222/tcp
 # as root: userdel -r for anvil-accept-home, then for anvil-accept-home2 (one login per call);
-#   rm /opt/anvil-accept-ww /var/tmp/anvil-accept-linked;
-#   umount and rmdir /mnt/anvil-accept-dev
+#   rm -rf /opt/anvil-accept-ww /var/tmp/anvil-accept-linked /opt/anvil-accept-scan;
+#   umount and rmdir /opt/anvil-accept-dev and /srv/anvil-accept-fs
 ssh -S $WORK/lifeline.sock -O exit <host>        # at exit, when all gates passed
 ```
 
