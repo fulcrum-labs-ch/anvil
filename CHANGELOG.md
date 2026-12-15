@@ -157,14 +157,15 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
     the ones you named yourself.
   - `suid` on a host swept before: bits stripped from a file outside the
     new scope stay recorded and `rollback` restores them; if a package
-    sets such a bit again, it is no longer drift. A mode already in the
-    state file is not recorded a second time.
+    sets such a bit again, it is no longer drift. A mode that is already
+    the last record of a file is not recorded a second time.
   - `[suid] scan_paths` and `exclude_paths` are validated now, like the
     new fields: normalized absolute paths (no `.`, `..`, `//`, trailing
     `/` or control character). A relative entry was passed to `find` as
     written and is an error now. `exclude_paths = ["/"]` is refused, and
     so is a start point at or inside a tree no scan enters (`/proc`,
-    `/sys`, `/dev`, `/run`, `/snap`, the container stores).
+    `/sys`, `/dev`, `/run`, `/snap`, the container stores; in
+    `[filesystem]` also `/tmp` and `/var/tmp`).
 - `[filesystem]`: with `check_home_dirs` off (the default), `check` prints
   how many home directories of local users are open to group-write or to
   other users, on a `NOTE:` line. Information only: no drift, no change of

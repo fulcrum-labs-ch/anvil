@@ -1640,7 +1640,8 @@ mod tests {
         let root = scope(&["/"], true);
         // The head of the walk, written out: the test of a start point is
         // the home check's (local read-write filesystem, asked first), then
-        // a directory with no symlink in its path.
+        // no symlink in its path (each component asked before anything
+        // follows it), then a directory.
         let home = home_fns();
         let local = home
             .strip_prefix("__anvil_fs_local() {\n  ")
@@ -1648,7 +1649,7 @@ mod tests {
             .expect("the home check's test")
             .0;
         let start = format!(
-            r#"( __anvil_scan_start() {{ {local} || return 2; [ -d "$1" ] && [ "$(readlink -f -- "$1" 2>/dev/null)" = "$1" ] || return 1; }}; set --; for __p in '/'; do __anvil_scan_start "$__p" || continue; set -- "$@" "$__p"; done; [ $# -gt 0 ] || exit 0; __anvil_x=''; __anvil_d=$(stat -c %d -- "$@" 2>/dev/null) || true; export __anvil_d __anvil_x; find "$@" -xdev "#
+            r#"( __anvil_scan_start() {{ {local} || return 2; __t=; __q=${{1#/}}; while [ -n "$__q" ]; do __t="$__t/${{__q%%/*}}"; [ ! -L "$__t" ] || return 1; [ "$__q" != "${{__q#*/}}" ] || break; __q=${{__q#*/}}; done; [ -d "$1" ] || return 1; }}; set --; for __p in '/'; do __anvil_scan_start "$__p" || continue; set -- "$@" "$__p"; done; [ $# -gt 0 ] || exit 0; __anvil_x=''; __anvil_d=$(stat -c %d -- "$@" 2>/dev/null) || true; export __anvil_d __anvil_x; find "$@" -xdev "#
         );
         assert_eq!(Scope::of(&root).walk("REST"), format!("{start}REST )"));
         let was = |old: &str| {

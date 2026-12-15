@@ -539,12 +539,14 @@ pub(crate) fn fs_local_fn() -> String {
 
 /// `__anvil_scan_start <path>` answers for one start point of `scan_paths`:
 /// 0 walk it; 2 it is not on a local read-write filesystem (asked first, so
-/// such a path is never looked up); 1 it is missing, not a directory, or a
-/// component of it is a symlink (the prunes compare path text). One line:
-/// it stands inside single-line scan commands.
+/// such a path is never looked up); 1 a component of it is a symlink (the
+/// prunes compare path text), or it is missing or not a directory. Each
+/// component is asked with `-L` before anything follows it, so a symlink to
+/// a network mount is never looked up either. One line: it stands inside
+/// single-line scan commands.
 fn scan_start_fn() -> String {
     format!(
-        "__anvil_scan_start() {{ {} || return 2; [ -d \"$1\" ] && [ \"$(readlink -f -- \"$1\" 2>/dev/null)\" = \"$1\" ] || return 1; }}; ",
+        "__anvil_scan_start() {{ {} || return 2; __t=; __q=${{1#/}}; while [ -n \"$__q\" ]; do __t=\"$__t/${{__q%%/*}}\"; [ ! -L \"$__t\" ] || return 1; [ \"$__q\" != \"${{__q#*/}}\" ] || break; __q=${{__q#*/}}; done; [ -d \"$1\" ] || return 1; }}; ",
         fs_local()
     )
 }

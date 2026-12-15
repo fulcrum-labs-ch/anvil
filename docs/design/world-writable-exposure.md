@@ -319,11 +319,13 @@ filesystem.
   any other: on a root filesystem of another type (overlay) every start
   point is left out.
 - **A start point that does not exist, is not a directory, or has a
-  symlink in any component is left out** (`readlink -f` of the path is
-  not the path; the paths are normalized by validation). `find` would not
-  follow a symlink given as a start point (`-P`), but it follows one in a
-  directory above, and then `PRUNE` and `exclude_paths`, which compare
-  path text, do not match what is reached (`/var/run/x` is `/run/x`).
+  symlink in any component is left out.** The components are asked from
+  the top with `-L`, each before anything follows it, so a start point
+  that is a symlink to a network mount is never looked up; then `-d`.
+  `find` would not follow a symlink given as a start point (`-P`), but it
+  follows one in a directory above, and then `PRUNE` and `exclude_paths`,
+  which compare path text, do not match what is reached (`/var/run/x` is
+  `/run/x`).
 - **What was left out is counted** on `NOTE:` lines: the start points off
   a local read-write filesystem, and the start points the operator named
   that are missing or behind a symlink. A built-in default entry that is
@@ -399,8 +401,10 @@ starts with `/`, has no empty, `.` or `..` part, no trailing slash
 - `/` is refused in `exclude_paths`: `filesystem` pruned everything with
   it, `suid` nothing (its prefix was `//`).
 - A start point at or inside a tree of `suid`'s prune list is refused, in
-  both sections; a `*` of the list stands for one component. A test pins
-  that `filesystem`'s list names no other tree but `/tmp` and `/var/tmp`.
+  both sections; a `*` of the list stands for one component. In
+  `[filesystem]` the same holds for `/tmp` and `/var/tmp`, which only that
+  module prunes; `suid` may scan them. A test pins that `filesystem`'s
+  list names no other tree.
 
 ### What a host swept under the old default sees
 
@@ -416,8 +420,10 @@ starts with `/`, has no empty, `.` or `..` part, no trailing slash
 - The built-in profile `cis-level1` has no `scan_paths` (decided): a host
   on the profile gets the new scope. The changelog and the docs name it.
 - `suid`: the state file, the sudo safety net and rollback are unchanged,
-  but for one thing: a line already in the state file is not appended
-  again (a strip that failed was recorded on every `apply`).
+  but for one thing: a mode is not appended when it is already the last
+  line for that file (a strip that failed was recorded on every `apply`).
+  Only the last line counts: rollback replays the lines in order, so a
+  mode that comes back after another one must be recorded again.
   A bit stripped earlier from a file outside the new scope stays recorded
   in `/var/lib/anvil/suid.state`, and `rollback` still restores it.
 - A set-id file outside the scope that anvil stripped earlier and a
@@ -808,7 +814,7 @@ Two traps the review and the scratch run showed:
 | Scan scope: a missing start point, a symlink, none left, an empty list | skipped; no `find` starts, in detect and in converge |
 | Scan scope: start points on `nfs4`, on a read-only `ext4`, below such a mount; a symlink in a middle component; a misspelt name | left out in detect and converge of both modules, modes unchanged; the two `NOTE:` lines with their counts; no line for a default entry, one for a named path; one report for both `filesystem` scans |
 | Scan scope: the head of the walk for `/` | written out in the test, with the home check's mount-table test in it |
-| `suid`: a strip that fails, three applies | each mode once in the state file |
+| `suid`: a strip that fails, three applies; modes `4711`, `4755`, `4711` before three sweeps | each mode once in the state file; rollback restores `4711` |
 | The `cis-level1` profile | no `scan_paths`; `scan_paths = ["/"]` next to it replaces the default |
 | Scan scope: several start points | one `find`; a closed directory on the device of the second start point is scanned below |
 | Scan scope: `exclude_paths` with hostile names (`*`, `{}`, quotes, a space) | left out above and below closed directories; a sibling that a pattern would match is still scanned |
@@ -988,7 +994,6 @@ breaks and one non-status marker in use already).
 - **Start points on real mounts.** The rule for a start point off a local
   read-write filesystem ran against a fixture mount table only: no NFS,
   no read-only volume, no relocated container store, no overlay root.
-  `readlink -f` ran from BSD and from GNU coreutils (CI).
 - **`-xdev` per start point.** find(1) does not say in so many words that
   the device is taken anew for each start point. No unit test can prove
   it: the `stat` shim fakes devices for `stat` only. A test with two

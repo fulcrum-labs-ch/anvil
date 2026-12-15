@@ -2862,15 +2862,22 @@ fn validate_scan_paths(section: &str, scan: &[String], exclude: &[String]) -> Re
                     "a path below '/' (an empty scan_paths scans nothing)",
                 ));
             }
+            // `filesystem` also prunes the two temporary trees.
+            let tmp: &[&str] = if section == "filesystem" {
+                &["/tmp", "/var/tmp"]
+            } else {
+                &[]
+            };
             if field == "scan_paths"
                 && crate::modules::suid::SCAN_PRUNE
                     .iter()
+                    .chain(tmp)
                     .any(|tree| in_pruned_tree(p, tree))
             {
                 return Err(invalid(
                     &format!("{section}.{field}"),
                     p,
-                    "outside the trees no scan enters (pseudo-filesystems, snap and container stores)",
+                    "outside the trees no scan enters (pseudo-filesystems, /snap, container stores; in [filesystem] also /tmp and /var/tmp)",
                 ));
             }
         }
@@ -4242,6 +4249,22 @@ mod tests {
                 "/procx",
                 "/snapshots",
             ] {
+                scan(near).unwrap_or_else(|e| panic!("{near:?}: {e}"));
+            }
+            // /tmp and /var/tmp are pruned by filesystem only; suid may
+            // scan them.
+            for p in ["/tmp", "/tmp/x", "/var/tmp", "/var/tmp/project/a"] {
+                match (section, scan(p)) {
+                    ("suid", r) => r.unwrap_or_else(|e| panic!("{p:?}: {e}")),
+                    (_, r) => assert!(
+                        r.expect_err(p)
+                            .to_string()
+                            .contains("outside the trees no scan enters"),
+                        "{p:?}"
+                    ),
+                }
+            }
+            for near in ["/tmpx", "/var/tmpfiles", "/srv/tmp"] {
                 scan(near).unwrap_or_else(|e| panic!("{near:?}: {e}"));
             }
             // An exclude may name such a tree: it only leaves more out.

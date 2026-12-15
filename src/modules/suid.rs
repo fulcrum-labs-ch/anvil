@@ -6,7 +6,8 @@
 //!
 //! Safety net: before any bit is stripped, each victim's current octal mode and
 //! path are recorded (`stat -c '%a %n'`) into the state file (mode 0600), unless
-//! that line is already there (a strip that failed is not recorded again). After
+//! that is already the last line for this path (a strip that failed is not
+//! recorded again; rollback replays the lines in order). After
 //! the sweep, if `/usr/bin/sudo` exists but has lost its setuid bit, every
 //! recorded mode is restored from the state file and the apply fails loudly —
 //! a sweep must never leave the operator locked out.
@@ -148,7 +149,8 @@ impl SuidModule {
              \x20 printf '%s\\n' \"$__unexpected\" | while IFS= read -r __b; do\n\
              \x20\x20 [ -n \"$__b\" ] || continue\n\
              \x20\x20 __r=\"$(stat -c '%a %n' -- \"$__b\" 2>/dev/null || true)\"\n\
-             \x20\x20 if [ -n \"$__r\" ] && ! grep -qxF -e \"$__r\" {state}; then printf '%s\\n' \"$__r\" >> {state}; fi\n\
+             \x20\x20 __l=\"$(__p=\"$__b\" awk '{{ i = index($0, \" \"); if (substr($0, i + 1) == ENVIRON[\"__p\"]) l = $0 }} END {{ print l }}' {state})\"\n\
+             \x20\x20 if [ -n \"$__r\" ] && [ \"$__r\" != \"$__l\" ]; then printf '%s\\n' \"$__r\" >> {state}; fi\n\
              \x20\x20 chmod u-s,g-s -- \"$__b\" 2>/dev/null || true\n\
              \x20 done\n\
              fi\n\
@@ -785,6 +787,17 @@ mod tests {
         once(&fs::read_to_string(&state_file).expect("state"));
         run(&rollback);
         assert_eq!(mode_of(&d), 0o4755, "rollback restored d");
+
+        // Rollback replays the lines in order, so the last line of a file
+        // must be its mode before the last strip: a mode that comes back
+        // after another one is recorded again.
+        for mode in [0o4711, 0o4755, 0o4711] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(mode)).expect("chmod d");
+            run(&converge);
+            assert_eq!(mode_of(&d) & 0o7000, 0, "stripped from {mode:o}");
+        }
+        run(&rollback);
+        assert_eq!(mode_of(&d), 0o4711, "the mode before the last strip");
         let _ = fs::remove_dir_all(&dir);
     }
 

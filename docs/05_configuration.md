@@ -465,7 +465,8 @@ holds for `/`, for the top-level directories themselves (a `0777` `/data`
 without the sticky bit) and for files directly in `/`: only what lies at
 or below a start point is judged. `scan_paths = ["/"]` scans the whole
 root filesystem, as anvil did before. `/tmp`, `/var/tmp`, the pseudo-filesystems and the
-container stores stay out with any value. `/root` is a start point, but it
+container stores stay out with any value; a start point at or inside one of
+them is refused when the config is loaded. `/root` is a start point, but it
 is a closed directory: what lies below it is skipped and counted.
 
 Homes are outside the scans, so the module looks at the home directories
