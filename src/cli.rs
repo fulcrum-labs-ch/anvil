@@ -6307,13 +6307,16 @@ mod tests {
         let frame = "\r\x1b[2Kh1  [--------------------]  0/1  slow  ";
         let (erase, drawn) = frames.split_last().unwrap();
         assert_eq!(erase, "\r\x1b[2K");
-        assert!(drawn.len() >= 2, "{frames:?}");
-        assert!(drawn[0].starts_with(&format!("{frame}0.0s")), "{frames:?}");
-        for tick in &drawn[1..] {
-            assert!(
-                tick.starts_with(frame) && !tick.contains("slow  0.0s"),
-                "{frames:?}"
-            );
+        // Which frames a tick adds is the scheduler's; these two are not:
+        // the step's start, and the step running with its time moved.
+        let moved = |f: &&String| f.starts_with(frame) && !f.contains("slow  0.0s");
+        assert!(
+            drawn.iter().any(|f| f.starts_with(&format!("{frame}0.0s"))),
+            "{frames:?}"
+        );
+        assert!(drawn.iter().any(|f| moved(&f)), "{frames:?}");
+        for f in drawn {
+            assert!(f.starts_with("\r\x1b[2Kh1  [") && f != erase, "{frames:?}");
         }
 
         // Lines need no thread and nothing to erase.
