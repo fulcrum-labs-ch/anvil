@@ -1371,6 +1371,9 @@ for u in anvil-accept-home anvil-accept-home2; do
   id "$u" >/dev/null 2>&1 || useradd -m -s /usr/sbin/nologin "$u"
   chmod 0755 "$(getent passwd "$u" | cut -d: -f6)"
 done
+# useradd made the home of ops 0750 (HOME_MODE): open it, so that the apply
+# has to close it and the login after it says something about StrictModes.
+chmod 0755 "$(getent passwd ops | cut -d: -f6)"
 h=$(getent passwd anvil-accept-home | cut -d: -f6)
 install -d -m 0700 -o anvil-accept-home "$h/closed"
 for f in "$h/open" "$h/closed/skipped" "$h/closed/linked" /opt/anvil-accept-ww; do : > "$f"; chmod 0666 "$f"; done
@@ -1384,7 +1387,7 @@ ln -f /mnt/anvil-accept-dev/a /mnt/anvil-accept-dev/b
 echo "  ww: fixtures in $h, /opt, /var/tmp and /mnt/anvil-accept-dev"
 EOF
 )
-step "world-writable fixtures: test homes at 0755, 0666 files open, closed, linked" rsudo "$OPS" 22 "$WW_SETUP"
+step "world-writable fixtures: test homes and the home of ops at 0755, 0666 files open, closed, linked" rsudo "$OPS" 22 "$WW_SETUP"
 
 # 2. CIS Level 1, idempotency, score, report.
 step "CIS apply" apply_ok cis.toml cis

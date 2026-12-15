@@ -188,6 +188,7 @@ lifeline is open.
 ```bash
 # before the apply, as root: the world-writable fixtures (#107)
 useradd -m -s /usr/sbin/nologin anvil-accept-home anvil-accept-home2   # both homes set to 0755
+chmod 0755 ~ops                                  # useradd made it 0750; the apply has to close it
 #   0666 files: ~home/open, ~home/closed/skipped (closed is 0700), ~home/closed/linked
 #   with a second name /var/tmp/anvil-accept-linked, and /opt/anvil-accept-ww
 #   tmpfs (mode 0700) on /mnt/anvil-accept-dev with one 0666 file under two names
@@ -195,7 +196,7 @@ anvil apply -c $WORK/cis.toml --output json
 anvil apply / check / diff -c $WORK/cis.toml     # all ok, exit 0, nothing to change
 # after it, as root: both test homes 750; open, /opt and both linked names 664;
 #   closed/skipped and the tmpfs file still 666; state line "755 750 <uid> <inode> <home>",
-#   state file 0600; the home of ops has no g+w and no "other" bit; a fresh login as ops works
+#   state file 0600; the home of ops (0755 before) has no g+w and no "other" bit; a fresh login as ops works
 anvil check -c $WORK/cis.toml --only filesystem --output json   # exit 0, a note "… world-writable file(s) below closed directories; not checked"; its time is printed
 anvil score -c $WORK/cis.toml --output json      # prints the Lynis index
 anvil status -c $WORK/cis.toml   # deprecated; warns on stderr
