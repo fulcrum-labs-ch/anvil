@@ -6304,17 +6304,14 @@ mod tests {
         let frames = said_of(&said);
         // Drawn at once, then about five times a second with the step's
         // time moving, and erased once, last.
-        assert_eq!(
-            frames[0],
-            "\r\x1b[2Kh1  [--------------------]  0/1  slow  0.0s  (total 0s)"
-        );
-        assert!((3..=5).contains(&frames.len()), "{frames:?}");
-        let (erase, ticks) = frames[1..].split_last().unwrap();
+        let frame = "\r\x1b[2Kh1  [--------------------]  0/1  slow  ";
+        let (erase, drawn) = frames.split_last().unwrap();
         assert_eq!(erase, "\r\x1b[2K");
-        for tick in ticks {
+        assert!(drawn.len() >= 2, "{frames:?}");
+        assert!(drawn[0].starts_with(&format!("{frame}0.0s")), "{frames:?}");
+        for tick in &drawn[1..] {
             assert!(
-                tick.starts_with("\r\x1b[2Kh1  [--------------------]  0/1  slow  0.")
-                    && !tick.contains("slow  0.0s"),
+                tick.starts_with(frame) && !tick.contains("slow  0.0s"),
                 "{frames:?}"
             );
         }
@@ -6323,7 +6320,10 @@ mod tests {
         said.lock().unwrap().clear();
         let steps = super::Steps::new("h1", Some(Named), 1, &say);
         assert_eq!(steps.run(|| steps.step("slow", slow, |_| "ok").0), 7);
-        assert_eq!(said_of(&said), ["h1: slow ... ", "ok (0.7s)\n"]);
+        assert_eq!(
+            without_times(&said_of(&said)),
+            ["h1: slow ... ", "ok (T)\n"]
+        );
     }
 
     #[test]

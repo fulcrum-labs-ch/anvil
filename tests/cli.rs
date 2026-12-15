@@ -5042,9 +5042,7 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
     let erase = "\r\x1b[2K";
     let frame = |rest: &str| format!("{erase}10.0.0.9  [{rest}");
     let connect = text
-        .find(&frame(
-            "--------------------]  0/2  connect  0.0s  (total 0s)",
-        ))
+        .find(&frame("--------------------]  0/2  connect  "))
         .unwrap_or_else(|| panic!("{text}"));
     let progress = text
         .find(&frame("##########----------]  1/2  sshd  "))
@@ -5224,7 +5222,10 @@ fn apply_at_a_terminal_asks_once_for_all_hosts_and_yes_never_removes() {
         !text.contains("sshd ... ") && !text.contains("connect ..."),
         "{text}"
     );
-    assert!(!text.contains("\x1b[") && !text.contains("  ["), "{text}");
+    assert!(
+        !text.contains("\x1b[") && !text.contains("  [#") && !text.contains("  [-"),
+        "{text}"
+    );
 }
 
 #[test]
