@@ -166,14 +166,25 @@ const WW_BELOW_DETECT: &str =
 const WW_BELOW_CONVERGE: &str = r#"-links +1 -exec chmod o-w "$__b" +"#;
 const STICKY_BELOW_DETECT: &str = r#"-exec printf 'S%.0s' "$__b" +"#;
 
-/// The `sh -c` word the outer find hands its closed directories to: one
-/// nested find per directory, only below it, with the same prune and test.
-/// A closed mount point of another filesystem (`-xdev` still visits it) is
-/// left out by its device number. GNU find allows one `{}` in all arguments
-/// of an `-exec … {} +`, so this word builds its own braces in `$__b`.
+/// The `sh -c` word the outer find hands a batch of closed directories to:
+/// one nested find for the batch, only below them, with the same prune and
+/// test. A closed mount point of another filesystem (`-xdev` still visits
+/// it) is left out by its device number. GNU find allows one `{}` in all
+/// arguments of an `-exec … {} +`, so this word builds its own braces in
+/// `$__b`.
+///
+/// One `stat` answers for the whole batch, one line per directory (#110: a
+/// `stat` and a `find` per directory cost 7 ms each). A directory that
+/// vanished gives no line; then the lines no longer line up and each
+/// directory is asked alone. `$__a` names the directories that passed by
+/// position (`"${3}"`), never by text, so `eval` sees no file name.
 fn scan_inner(test: &str, below: &str) -> String {
     format!(
-        "__b='{{''}}'; __r=$(stat -c %d /); for __d; do [ \"$(stat -c %d -- \"$__d\")\" = \"$__r\" ] || continue; find \"$__d\" -xdev {PRUNE} {test} {below}; done"
+        "__b='{{''}}'; __r=$(stat -c %d /); __s=$(stat -c %d -- \"$@\"); \
+         __n=0; for __v in $__s; do __n=$((__n+1)); done; \
+         [ \"$__n\" -eq $# ] || {{ __s=; for __d; do __v=$(stat -c %d -- \"$__d\"); __s=\"$__s ${{__v:--}}\"; done; }}; \
+         __a=$(__n=0; for __v in $__s; do __n=$((__n+1)); [ \"$__v\" != \"$__r\" ] || printf ' \"${{%d}}\"' \"$__n\"; done); \
+         [ -n \"$__a\" ] || exit 0; eval \"set -- $__a\"; find \"$@\" -xdev {PRUNE} {test} {below}"
     )
 }
 
@@ -731,7 +742,8 @@ mod tests {
 
     /// A scratch tree the generated home check runs against: the three files
     /// it reads and its state file are redirected by string replace, and a
-    /// `stat` shim on PATH answers GNU `stat -c` (also on a BSD userland).
+    /// `stat` shim on PATH answers GNU `stat -c` (also on a BSD userland),
+    /// for every path it is given, and logs each call to `calls`.
     /// The shim reports root as the owner of everything unless `own` says
     /// otherwise, and a root-owned `0755` for the real directories above the
     /// tree: the check trusts only root-owned parents, and a test is not root.
@@ -752,7 +764,9 @@ mod tests {
         }
         let shim = format!(
             "#!/bin/sh\n\
-             fmt=$2; shift 2; [ \"$1\" = -- ] && shift; p=$1\n\
+             echo stat >> '{dir}/calls'\n\
+             fmt=$2; shift 2; [ \"$1\" = -- ] && shift; rc=0\n\
+             for p; do (\n\
              grep -qxF -- \"$p\" '{dir}/mute' && exit 0\n\
              case \"$fmt:$p\" in %d:*|*:'{tree}'|*:'{tree}'/*) ;; *) printf '%s\\n' \"$fmt\" | sed 's/%u/0/; s/%a/755/; s/%i/1/'; exit 0 ;; esac\n\
              r=$(/usr/bin/stat -c '%u %a %i %d' -- \"$p\" 2>/dev/null) || r=$(/usr/bin/stat -f '%u %Mp%Lp %i %d' -- \"$p\" 2>/dev/null) || exit 1\n\
@@ -762,7 +776,8 @@ mod tests {
              '{tree}'|'{tree}'/*) u=$(awk -v p=\"$p\" 'substr($0, index($0, \" \") + 1) == p {{ u = $1 }} END {{ print u + 0 }}' '{dir}/owners') ;;\n\
              *) u=0; a=755 ;;\n\
              esac\n\
-             printf '%s\\n' \"$fmt\" | sed \"s/%u/$u/; s/%a/$a/; s/%i/$i/; s/%d/$d/\"\n"
+             printf '%s\\n' \"$fmt\" | sed \"s/%u/$u/; s/%a/$a/; s/%i/$i/; s/%d/$d/\"\n\
+             ) || rc=1; done; exit $rc\n"
         );
         fs::write(format!("{dir}/bin/stat"), shim).expect("write stat shim");
         let f = Fix { dir, tree };
@@ -1762,6 +1777,151 @@ mod tests {
         assert_eq!(f.mode("w702"), 0o1702);
         assert_eq!(f.scan_detect(&w), (true, String::new()));
         assert_eq!(f.scan_detect(&s), (true, String::new()));
+        f.done();
+    }
+
+    // --- one stat and one find per batch of closed directories (#110) -------
+
+    impl Fix {
+        /// A `find` shim that logs each call, like the `stat` shim does.
+        fn count_finds(&self) {
+            let shim = format!("{}/bin/find", self.dir);
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\necho find >> '{}/calls'\nexec /usr/bin/find \"$@\"\n",
+                    self.dir
+                ),
+            )
+            .expect("write find shim");
+            self.chmod_abs(&shim, 0o755);
+        }
+
+        /// (stat, find) processes started since the last call.
+        fn calls(&self) -> (usize, usize) {
+            let log = format!("{}/calls", self.dir);
+            let seen = fs::read_to_string(&log).unwrap_or_default();
+            fs::write(&log, "").expect("reset calls");
+            (seen.matches("stat").count(), seen.matches("find").count())
+        }
+
+        /// The raw bytes of a scan (`D` drift, `S` skipped) on the tree.
+        fn scan_raw(&self, test: &str, below: &str) -> String {
+            let find = scan_find(test, "-exec printf 'D%.0s' {} +", Some(below));
+            let (ok, raw, err) = self.bash("-c", &self.scan(&find));
+            assert!(ok, "{err}");
+            raw
+        }
+    }
+
+    /// Closed directories whose names try to break a shell: each is one
+    /// argument of the batch.
+    const HOSTILE: [&str; 7] = [
+        "sp ace",
+        "new\nline",
+        "quo'te\"d",
+        "-dash",
+        "$(touch pwned)",
+        "*",
+        "back\\slash",
+    ];
+
+    /// `n` closed directories with hostile names. Each holds a world-writable
+    /// file, one with a second name outside, and a world-writable directory.
+    fn closed_tree(name: &str, n: usize) -> Fix {
+        let f = fix(name);
+        f.dir("out", 0o755);
+        for i in 0..n {
+            let d = format!("{} {i}", HOSTILE[i % HOSTILE.len()]);
+            f.dir(&format!("{d}/wwdir"), 0o777);
+            f.file(&format!("{d}/ww"));
+            f.file(&format!("{d}/linked"));
+            fs::hard_link(
+                format!("{}/{d}/linked", f.tree),
+                format!("{}/out/l{i}", f.tree),
+            )
+            .expect("hard link");
+            f.dir(&d, 0o700);
+        }
+        f.count_finds();
+        f.calls();
+        f
+    }
+
+    #[test]
+    fn closed_directories_cost_one_stat_and_one_find_per_batch() {
+        // The device of the root and of the batch; the outer and the nested
+        // find. Not one pair per closed directory (#110).
+        for n in [7, 300] {
+            let f = closed_tree(&format!("batch{n}"), n);
+            // Reachable: the second names in out/. Below: one file each.
+            let raw = f.scan_raw(WW_TEST, WW_BELOW_DETECT);
+            assert_eq!(f.calls(), (2, 2), "{n} closed directories, files");
+            assert_eq!(raw.matches('D').count(), 2 * n, "{raw}");
+            assert_eq!(raw.matches('S').count(), n, "{raw}");
+            let raw = f.scan_raw(STICKY_TEST, STICKY_BELOW_DETECT);
+            assert_eq!(f.calls(), (2, 2), "{n} closed directories, sticky");
+            assert_eq!(raw, "S".repeat(n));
+            f.scan_converge(&world_writable_command(false));
+            assert_eq!(f.calls(), (2, 2), "{n} closed directories, converge");
+            for i in 0..n {
+                let d = format!("{} {i}", HOSTILE[i % HOSTILE.len()]);
+                assert_eq!(f.mode(&format!("{d}/linked")), 0o664, "{d}");
+                assert_eq!(f.mode(&format!("{d}/ww")), 0o666, "{d}");
+            }
+            assert!(!std::path::Path::new("pwned").exists());
+            f.done();
+        }
+    }
+
+    #[test]
+    fn a_batch_keeps_the_device_guard_for_each_directory() {
+        let f = closed_tree("guard", 7);
+        let dir = |i: usize| format!("{}/{} {i}", f.tree, HOSTILE[i]);
+        // Two closed mount points of another filesystem among the seven.
+        f.put("otherdev", &format!("{}\n{}\n", dir(0), dir(3)));
+        // Both names inside one of them: only the guard keeps it unfixed.
+        f.file("sp ace 0/two");
+        fs::hard_link(format!("{}/two", dir(0)), format!("{}/two2", dir(0))).expect("hard link");
+        assert_eq!(f.scan_raw(STICKY_TEST, STICKY_BELOW_DETECT), "SSSSS");
+        assert_eq!(f.calls(), (2, 2));
+        // Their linked files are not reached from below; out/ still is.
+        let raw = f.scan_raw(WW_TEST, WW_BELOW_DETECT);
+        assert_eq!(
+            (raw.matches('D').count(), raw.matches('S').count()),
+            (12, 5)
+        );
+        f.scan_converge(&world_writable_command(false));
+        assert_eq!(f.mode("sp ace 0/two"), 0o666, "another filesystem");
+        assert_eq!(f.mode("quo'te\"d 2/linked"), 0o664);
+        f.calls();
+
+        // A directory stat cannot read (it vanished): the answers no longer
+        // line up with the batch, so each directory is asked alone. It is
+        // left out; the others are still scanned, by one find.
+        f.put("mute", &format!("{}\n", dir(5)));
+        assert_eq!(f.scan_raw(STICKY_TEST, STICKY_BELOW_DETECT), "SSSS");
+        assert_eq!(f.calls(), (2 + 7, 2));
+
+        // No directory passes the guard: the nested find must not start (it
+        // would scan the current directory). The same for an empty batch.
+        let all: Vec<String> = (0..7).map(dir).collect();
+        f.put("otherdev", &format!("{}\n", all.join("\n")));
+        f.put("mute", "");
+        assert_eq!(f.scan_raw(STICKY_TEST, STICKY_BELOW_DETECT), "");
+        assert_eq!(f.calls(), (2, 1));
+        let inner = scan_inner(STICKY_TEST, STICKY_BELOW_DETECT)
+            .replace("stat -c %d /)", &format!("stat -c %d {})", f.tree));
+        let (ok, out, err) = f.bash(
+            "-c",
+            &format!(
+                "cd {} && sh -c {} sh",
+                shell_escape(&dir(1)),
+                shell_escape(&inner)
+            ),
+        );
+        assert!(ok && out.is_empty(), "{out}{err}");
+        assert_eq!(f.calls().1, 0, "no find without a start point");
         f.done();
     }
 

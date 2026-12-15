@@ -484,6 +484,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `filesystem`: the scans start one `stat` and one `find` per batch of closed
+  directories instead of one pair per directory; 20,000 directories of mode
+  `0700` took a check from 12 s to 295 s (#110).
+
 - `[coding_agents]`: the pinned checksum of the OpenCode installer script
   follows upstream's new script; a fresh install failed with only
   `installer failed (exit 1)`. A script that no longer matches its pin now

@@ -81,17 +81,21 @@ set"). Then only its owner and root can enter it by path.
 
 One Rust function builds every scan string. In words: walk as today; at a
 closed directory do not descend, hand it to a nested `find` that looks only
-below it. Each directory is read once.
+below it. Each directory is read once. The nested `find` runs once per
+batch of closed directories, not once per directory (#110).
 
 ```text
 find / -xdev PRUNE \( CLOSED -exec sh -c INNER sh {} + \) -o TEST OUTER
 
 INNER = __b='{''}'
         __r=$(stat -c %d /)
-        for __d; do
-          [ "$(stat -c %d -- "$__d")" = "$__r" ] || continue
-          find "$__d" -xdev PRUNE TEST BELOW
-        done
+        __s=$(stat -c %d -- "$@")          one line per directory
+        (fewer lines than directories: ask each directory alone, "-" for
+         one that gives no answer)
+        __a=the positions whose line equals $__r, as ' "${1}" "${4}" …'
+        [ -n "$__a" ] || exit 0
+        eval "set -- $__a"
+        find "$@" -xdev PRUNE TEST BELOW
 ```
 
 | Rule | `TEST` | `OUTER` (reachable) | `BELOW` (under a closed directory) |
@@ -116,6 +120,21 @@ INNER = __b='{''}'
   nested `find` on another filesystem. The guard compares the device
   number with that of `/` and skips it, so other filesystems stay
   unscanned, as today.
+- **One `stat` and one `find` per batch (#110).** The first version ran a
+  `stat` and a `find` for every closed directory: about 7 ms each, 280 s
+  for 20,000 directories of mode `0700`, per scan. Now one `stat` prints
+  the device of every directory of the batch, and one `find` takes all that
+  passed as start points. GNU `stat` prints nothing for a path it cannot
+  read (a directory removed since the outer `find` saw it), so the lines
+  are counted; if one is missing, each directory is asked alone, and
+  still one `find` runs. The directories are selected by position
+  (`"${3}"`); the `eval` sees digits only, no file name. If none passes,
+  no `find` starts: without a start point GNU `find` scans the current
+  directory.
+- **Argument limits.** The outer `find` sizes each batch of `{} +` for the
+  command `sh -c INNER sh DIRS`. The nested `stat` and `find` get the same
+  `DIRS` and fewer other bytes (`INNER` holds the nested expression), so
+  they fit when the batch did. Nothing is collected across batches.
 - `INNER` is one word passed through `escape::shell_escape`; `PRUNE`
   contains single quotes.
 - **No `{}` inside `INNER`.** GNU `find` accepts one `{}` among all the
@@ -208,8 +227,11 @@ A pass is one read of every directory on the root filesystem outside
 | Home check | — | no walk |
 
 The count needs no walk of its own. The sticky converge reads less than a
-pass, because it does not go below closed directories. The time on a large
-host was not measured.
+pass, because it does not go below closed directories. Measured on Ubuntu
+26.04 (#110): a pass costs about 5 s per million files, and the first
+version added about 7 ms per closed directory per scan. The batched nested
+`find` removes the cost per directory; its time on a host was not measured
+yet.
 
 ### Probe and apply cannot disagree
 
@@ -727,7 +749,11 @@ breaks and one non-status marker in use already).
   2026-12-14. The `uv` version on the host was not compared.
 - `HOME_MODE 0750` in a fresh Ubuntu 26.04 `login.defs`. Canonical
   announced it for new installs from 21.04; not read on 26.04.
-- The time of a pass on a large host.
+- The time of a pass with the batched nested `find` on a host (#110 has
+  the times before it), and that the host's `stat` prints one line per
+  path when given several. The tests ran with a stand-in `stat`; if a host
+  prints fewer lines, the scan is still right but asks each directory
+  alone.
 - The man pages cited (find(1), path_resolution(7), login.defs(5),
   sshd(8), sshd_config(5), acl(5), capabilities(7), automount(8)) were read
   in their Ubuntu 26.04 versions. They are read, not run.
