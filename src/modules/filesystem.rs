@@ -1289,7 +1289,7 @@ mod tests {
                 ),
             );
         }
-        assert!(f.state().contains(&format!("700 7")), "{}", f.state());
+        assert!(f.state().contains("700 7"), "{}", f.state());
         // And one whose chmod fails (an immutable home).
         f.fail_chmod("stuck");
 
