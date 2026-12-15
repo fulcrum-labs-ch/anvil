@@ -198,6 +198,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   `check -v` adds each probe's time to its row of the plan, and the JSON of
   `check` carries it per module as `probe_seconds` (#110).
 
+- The same commands say at once that they are connecting: before the first
+  module, `<host>: connect ... ok (1.9s)` covers the SSH connection and the
+  registry read, which took a second or two in silence. Under the same
+  condition as the module lines. `check -v` shows the step and its time
+  above the rows, and the JSON of `check` carries it per host as
+  `connect_seconds` (#110).
+
 - `check` shows a probe's `NOTE:` lines under the module's row, also when
   the module is `ok`, and in JSON as `notes` (`check` and `status`). A
   note says what a probe left out; it never changes a verdict or an exit

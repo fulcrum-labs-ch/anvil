@@ -124,28 +124,35 @@ Modules that left the config are listed above the plan, as described below.
 
 Each module is probed in its own call, in plan order. When stderr is a
 terminal and the output is `human`, each module is named on stderr when its
-probe starts and marked when it ends, so a long scan does not look frozen:
+probe starts and marked when it ends, so a long scan does not look frozen.
+The first line is the step before the probes, shown at once: `connect`
+opens the SSH connection and reads the registry of applied modules, and is
+marked `ok` or `failed`:
 
 ```text
+10.0.0.9: connect ... ok (1.9s)
 10.0.0.9: sshd ... aligned (1.3s)
 10.0.0.9: filesystem ... drifted (56.9s)
 ```
 
 With several hosts at once (`--parallel`), a module is one whole line when
-its probe ends. Nothing of this is printed with `--output json` or
-`ndjson`, or when stderr is not a terminal. `status` and the plan an
-interactive `apply` shows first print the same lines.
+its probe ends, and `connect` is two: `10.0.0.9: connect ...` when it
+starts, the whole line when it ends. Nothing of this is printed with
+`--output json` or `ndjson`, or when stderr is not a terminal. `status`
+and the plan an interactive `apply` shows first print the same lines.
 
-`-v`/`--verbose` adds the time each probe took to its row of the plan:
+`-v`/`--verbose` adds the time each probe took to its row of the plan, and
+above the rows the `connect` step with its time:
 
 ```text
 == host 10.0.0.9 ==
+  connect        ok (1.9s)
   sshd           ok (1.3s)
   filesystem     change (56.9s)
 ```
 
 ```json
-[{ "host": "10.0.0.9", "modules": [
+[{ "host": "10.0.0.9", "connect_seconds": 1.874, "modules": [
   { "module": "sshd", "status": "drifted", "action": "change", "reasons": ["…"],
     "probe_seconds": 1.312 }
 ]}]
@@ -163,12 +170,14 @@ millisecond) is the time that module's probe took, measured on the
 operator's machine: it includes the connection, and is close to zero for a
 `hetzner` or `netcup` probe answered from an earlier host's run. Every module
 row has it, whatever its status; the `registry` row of an unreadable
-registry does not.
+registry does not. `connect_seconds` (per host, the same kind of number) is
+the time the SSH connection and the registry read took before the first
+probe; it is there also when that step failed.
 
 ## `status`
 
 Deprecated; use `check`. The same probe and JSON as `check` (without
-`action`, `installs` and `probe_seconds`), but exit `0` on
+`action`, `installs`, `probe_seconds` and `connect_seconds`), but exit `0` on
 drift (non-zero only when a probe fails). Prints a deprecation warning to
 stderr and will be removed in a later release.
 
