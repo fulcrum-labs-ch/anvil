@@ -281,9 +281,34 @@ a symlink is left alone.
 
 | Field | Default |
 |---|---|
-| `scan_paths` | `["/"]` |
-| `exclude_paths` | `[]` |
+| `scan_paths` | `["/etc", "/usr", "/opt", "/var", "/srv", "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64"]` (system directories; see below) |
+| `exclude_paths` | `[]` (paths left out, with everything below) |
 | `extra_whitelist` | `[]` (paths allowed to keep setuid/setgid beyond the stock allowlist) |
+
+The scan starts at the system directories: where root and services read,
+run or trust files. **Not scanned by default:** `/home`, `/mnt`, `/media`,
+`/data` and any other directory at the top level. A set-id file there is
+not reported and not stripped unless `scan_paths` names a directory above
+it. `scan_paths = ["/"]` scans the whole root filesystem, as anvil did
+before; on a host with large homes or data trees that costs about 5 s per
+million files on every `check`.
+
+- A start point that does not exist or is a symlink is skipped. `/bin`,
+  `/sbin`, `/lib` and `/lib64` are symlinks into `/usr` on Ubuntu, so
+  `/usr` covers them.
+- Each start point is scanned on its own filesystem (`find -xdev`). A
+  start point that is a mount point (a separate `/var` or `/boot`) is
+  scanned; a filesystem mounted below a start point is not, unless
+  `scan_paths` names it too. With `["/"]` a separate `/var` is not
+  entered: write `["/", "/var"]`.
+- `/proc`, `/sys`, `/dev`, `/run`, `/snap` and the container stores are
+  never scanned, whatever `scan_paths` says. Do not name a path inside a
+  container store.
+- Entries of both lists must be normalized absolute paths: no `.`, `..`,
+  `//` or trailing `/`.
+- A host swept with an older anvil: bits stripped from a file outside the
+  new scope stay recorded in `/var/lib/anvil/suid.state`, and `rollback`
+  restores them. If a package sets such a bit again, it is no longer drift.
 
 ### `[dns]` (systemd-resolved)
 
@@ -368,6 +393,8 @@ No fields. Installs Lynis; the `score` command runs the audit.
 | `check_sticky_bits` | `true` |
 | `check_world_writable` | `true` |
 | `scan_closed_dirs` | `false` (the two scans skip what lies below a closed directory; see below) |
+| `scan_paths` | `["/etc", "/usr", "/opt", "/var", "/srv", "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64"]` (where the two scans start; see below) |
+| `exclude_paths` | `[]` (paths the two scans leave out, with everything below) |
 | `check_home_dirs` | `false` (`true` in the `init --full` template; see below) |
 | `aide_baseline` | `false` (install AIDE + initialize baseline) |
 
@@ -382,13 +409,24 @@ the count on a `NOTE:` line, also for an aligned module.
   a closed directory too: its other name may lie somewhere open.
 - A file below a `0750` or `0755` directory is reported and fixed as before.
 - `scan_closed_dirs = true` also scans below closed directories, as anvil
-  did before, and prints no count. The scope stays the same: the root
-  filesystem only, without `/tmp`, `/var/tmp` and the container stores. Set it on a host that mounts a path below a closed directory
+  did before, and prints no count. The scope stays the same: `scan_paths`,
+  without `/tmp`, `/var/tmp` and the container stores. Set it on a host that mounts a path below a closed directory
   into a container (`-v ~/proj:/work`): the container enters at the mount
   point, so every UID in it can write a `0666` file there. Set it too when
   an audit judges the host by file modes only.
 - Not covered by the skip: a process that is already inside a closed
   directory, or one that holds `CAP_DAC_READ_SEARCH`.
+
+`scan_paths` and `exclude_paths` mean what they mean in `[suid]`, with the
+same default and the same rules (missing or symlinked start points, one
+filesystem per start point, normalized absolute paths). **Not scanned by
+default:** `/home`, `/mnt`, `/media`, `/data` and any other directory at the
+top level. A world-writable file, or a world-writable directory without the
+sticky bit, is not reported and not changed there unless `scan_paths` names
+a directory above it. `scan_paths = ["/"]` scans the whole root filesystem,
+as anvil did before. `/tmp`, `/var/tmp`, the pseudo-filesystems and the
+container stores stay out with any value. `/root` is a start point, but it
+is a closed directory: what lies below it is skipped and counted.
 
 `check_home_dirs` removes the group-write bit and every bit for "other" from
 the home directories of local users: `0755` becomes `0750`, `0711` becomes

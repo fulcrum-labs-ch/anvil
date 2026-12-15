@@ -345,7 +345,8 @@ pub struct CronSection {
 pub struct SuidSection {
     #[serde(default)]
     pub extra_whitelist: Vec<String>,
-    #[serde(default = "SuidSection::d_scan_paths")]
+    /// Where the scan starts; `["/"]` is the whole root filesystem.
+    #[serde(default = "d_scan_paths")]
     pub scan_paths: Vec<String>,
     #[serde(default)]
     pub exclude_paths: Vec<String>,
@@ -353,13 +354,17 @@ pub struct SuidSection {
     pub order_override: OrderOverride,
 }
 
-impl SuidSection {
-    /// Scan the whole filesystem by default — a setuid binary dropped outside
-    /// the system paths is exactly the kind the scan must catch (module-side
-    /// pruning of pseudo-filesystems lands in a later phase).
-    fn d_scan_paths() -> Vec<String> {
-        vec!["/".into()]
-    }
+/// Where the permission scans of `[suid]` and `[filesystem]` start by
+/// default (#110): the directories root and services read, run or trust.
+/// `/bin`, `/sbin`, `/lib` and `/lib64` are symlinks into `/usr` on a
+/// merged-/usr system and are skipped there. Homes, `/mnt`, `/media` and
+/// data trees are not scanned unless `scan_paths` names them.
+pub const SYSTEM_SCAN_PATHS: &[&str] = &[
+    "/etc", "/usr", "/opt", "/var", "/srv", "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64",
+];
+
+fn d_scan_paths() -> Vec<String> {
+    SYSTEM_SCAN_PATHS.iter().map(|p| p.to_string()).collect()
 }
 
 // --- [dns] (R32) ------------------------------------------------------------
@@ -593,6 +598,13 @@ pub struct FilesystemSection {
     /// neither its group nor "other" can enter. `true`: the full scans.
     #[serde(default)]
     pub scan_closed_dirs: bool,
+    /// Where the two scans start, as in `[suid]`; `["/"]` is the whole root
+    /// filesystem.
+    #[serde(default = "d_scan_paths")]
+    pub scan_paths: Vec<String>,
+    /// Left out of the two scans, with everything below.
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
     #[serde(default)]
     pub aide_baseline: bool,
     #[serde(default)]
@@ -2218,9 +2230,28 @@ jwt_secret = "j"
     }
 
     #[test]
-    fn suid_scans_whole_filesystem_by_default() {
+    fn suid_and_filesystem_scan_system_directories_by_default() {
+        // The public default (#110), spelled out: the whole disk is opt-in.
+        let system = [
+            "/etc", "/usr", "/opt", "/var", "/srv", "/root", "/boot", "/bin", "/sbin", "/lib",
+            "/lib64",
+        ];
         let s: SuidSection = empty();
-        assert_eq!(s.scan_paths, vec!["/"]);
+        let f: FilesystemSection = empty();
+        assert_eq!(s.scan_paths, system);
+        assert_eq!(f.scan_paths, system);
+        assert!(s.exclude_paths.is_empty() && f.exclude_paths.is_empty());
+        let whole = "scan_paths = [\"/\"]\nexclude_paths = [\"/srv/big\"]";
+        let s: SuidSection = toml::from_str(whole).unwrap();
+        let f: FilesystemSection = toml::from_str(whole).unwrap();
+        assert_eq!(
+            (s.scan_paths, s.exclude_paths),
+            (vec!["/".to_string()], vec!["/srv/big".to_string()])
+        );
+        assert_eq!(
+            (f.scan_paths, f.exclude_paths),
+            (vec!["/".to_string()], vec!["/srv/big".to_string()])
+        );
     }
 
     #[test]

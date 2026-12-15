@@ -226,8 +226,9 @@ Each section deserializes to a spec; every spec also accepts an `order_override`
   `blacklist_vfat`, `blacklist_usb_storage`, `blacklist_network_protocols` (bools).
 - R30. `[ssh_crypto]` — (no user fields beyond `order_override`; applies a strong,
   PQ-aware KEX/cipher/MAC policy).
-- R31. `[suid]` — `extra_whitelist`([string] abs paths), `scan_paths`([string]),
-  `exclude_paths`([string]).
+- R31. `[suid]` — `extra_whitelist`([string] abs paths), `scan_paths`([string];
+  default: the system directories, `["/"]` for the whole root filesystem),
+  `exclude_paths`([string]). `[filesystem]` has the same two fields.
 - R32. `[dns]` — `dns_servers`([string]), `fallback_servers`([string]),
   `dnssec_strict`(bool), `dns_over_tls`(bool).
 - R33. `[process]` — `disable_core_dumps`(bool), `disable_sysrq`(bool),

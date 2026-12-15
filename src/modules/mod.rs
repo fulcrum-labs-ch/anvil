@@ -520,6 +520,17 @@ pub(crate) fn prune_superseded(
     .after_apply(format!("\n# superseded {what} images\n{rm}\n"))
 }
 
+/// Shell for the head of a `( … )` group around one `find` over
+/// `scan_paths` (`suid`, `filesystem`): it leaves in `"$@"` the start points
+/// that are directories and not symlinks, and ends the group when none is
+/// left. `find` without a start point walks the current directory.
+pub(crate) fn scan_starts(paths: &[String]) -> String {
+    format!(
+        "set --; for __p in {}; do [ -L \"$__p\" ] || [ ! -d \"$__p\" ] || set -- \"$@\" \"$__p\"; done; [ $# -gt 0 ] || exit 0; ",
+        crate::escape::shell_escape_join(paths)
+    )
+}
+
 /// A hardening module: given its config it renders a [`Declaration`] the engine
 /// turns into probe/apply scripts.
 pub trait Module {

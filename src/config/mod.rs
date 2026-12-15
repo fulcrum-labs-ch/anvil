@@ -1188,6 +1188,12 @@ impl Config {
                 validate_ip("dns.fallback_servers", s)?;
             }
         }
+        if let Some(s) = &self.suid {
+            validate_scan_paths("suid", &s.scan_paths, &s.exclude_paths)?;
+        }
+        if let Some(f) = &self.filesystem {
+            validate_scan_paths("filesystem", &f.scan_paths, &f.exclude_paths)?;
+        }
         if let Some(s) = &self.sudo {
             // Lands inside a quoted sudoers value and a logrotate rule.
             let ok = s.logfile.is_empty()
@@ -2828,6 +2834,31 @@ fn quadlet_publishes_loopback_only(content: &str) -> std::result::Result<(), Str
     Ok(())
 }
 
+/// `scan_paths` and `exclude_paths` of `[suid]` and `[filesystem]`: start
+/// points and prunes of a `find`. Absolute, so none reads as an option;
+/// normalized, because the prunes compare path text (`find //var` prints
+/// `//var/lib/docker`, which no prune matches) and `find /bin/` follows the
+/// symlink.
+fn validate_scan_paths(section: &str, scan: &[String], exclude: &[String]) -> Result<()> {
+    for (field, paths) in [("scan_paths", scan), ("exclude_paths", exclude)] {
+        for p in paths {
+            let plain = p == "/"
+                || p.strip_prefix('/').is_some_and(|rest| {
+                    rest.split('/')
+                        .all(|c| !c.is_empty() && c != "." && c != "..")
+                });
+            if !plain || p.contains(char::is_control) {
+                return Err(invalid(
+                    &format!("{section}.{field}"),
+                    p,
+                    "a normalized absolute path (no '.', '..', '//', trailing '/' or control character)",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn invalid(field: &str, value: &str, want: &str) -> AnvilError {
     AnvilError::Validation(format!("{field}: {value:?} is invalid (must be {want})"))
 }
@@ -4101,6 +4132,43 @@ mod tests {
         // kernel.extra_sysctl key charset.
         validate_body("[kernel]\nextra_sysctl = { \"net.ipv4.tcp_syncookies\" = \"1\" }").unwrap();
         assert!(validate_body("[kernel]\nextra_sysctl = { \"bad key!\" = \"1\" }").is_err());
+    }
+
+    #[test]
+    fn scan_and_exclude_paths_are_normalized_absolute_paths() {
+        // #110: start points and prunes of a find, in both sections alike.
+        for section in ["suid", "filesystem"] {
+            for field in ["scan_paths", "exclude_paths"] {
+                let body = |p: &str| format!("[{section}]\n{field} = [\"/usr\", {p:?}]");
+                for good in ["/", "/srv/data", "/opt/we ird'$(x)*{}", "/-dash"] {
+                    validate_body(&body(good)).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+                }
+                for bad in [
+                    "",
+                    "usr",
+                    "-delete",
+                    "~/x",
+                    "//var",
+                    "/var//lib",
+                    "/var/",
+                    "/bin/",
+                    "/a/./b",
+                    "/a/..",
+                    "/a/../b",
+                    "/a\nb",
+                    "/a\tb",
+                ] {
+                    let err = validate_body(&body(bad)).expect_err(bad).to_string();
+                    assert!(
+                        err.contains(&format!("{section}.{field}")),
+                        "{bad:?}: {err}"
+                    );
+                    assert!(err.contains("normalized absolute path"), "{bad:?}: {err}");
+                }
+            }
+            // An empty list scans nothing and is allowed.
+            validate_body(&format!("[{section}]\nscan_paths = []")).unwrap();
+        }
     }
 
     #[test]

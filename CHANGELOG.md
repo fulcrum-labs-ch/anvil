@@ -115,14 +115,40 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Changed
 
+- **`[suid]` and `[filesystem]`: the permission scans start at system
+  directories, no longer at `/`.** The default of `[suid] scan_paths`
+  changes from `["/"]` to `["/etc", "/usr", "/opt", "/var", "/srv",
+  "/root", "/boot", "/bin", "/sbin", "/lib", "/lib64"]`, and
+  `[filesystem]` gains `scan_paths` and `exclude_paths` with the same
+  meaning and default. A scan costs about 5 s per million files on every
+  `check`; homes and data trees made that minutes (#110).
+  **No longer covered by default:** a set-id file, a world-writable file
+  or a world-writable directory without the sticky bit below `/home`,
+  `/mnt`, `/media`, `/data` or any other top-level directory outside the
+  list is not reported and not changed. **To get the old scope, set
+  `scan_paths = ["/"]` in both sections.**
+  - A system directory on its own filesystem (a separate `/var` or
+    `/boot`) **is scanned now**, because it is a start point; `find /
+    -xdev` never entered it. A filesystem mounted below a start point is
+    still not entered unless `scan_paths` names it.
+  - A start point that does not exist or is a symlink (`/bin` on Ubuntu)
+    is skipped.
+  - `suid` on a host swept before: bits stripped from a file outside the
+    new scope stay recorded and `rollback` restores them; if a package
+    sets such a bit again, it is no longer drift.
+  - `[suid] scan_paths` and `exclude_paths` are validated now, like the
+    new fields: normalized absolute paths (no `.`, `..`, `//` or trailing
+    `/`). A relative entry was passed to `find` as written and is an error
+    now.
+
 - `[filesystem]`: the world-writable and sticky-bit scans no longer report
   or change what lies below a **closed** directory, one that neither its
   group nor "other" can enter (`0700`; not `0750`). They count it, and
   `check` prints the count on a `NOTE:` line. A world-writable file with
   more than one link is still reported and fixed below a closed directory
-  too, and so is any file below a `0750` or `0755` directory. The scope of
-  the scans is otherwise unchanged, also with `scan_closed_dirs = true`: the
-  root filesystem only, without `/tmp`, `/var/tmp` and the container stores. This ends the drift from tools
+  too, and so is any file below a `0750` or `0755` directory. This rule does
+  not change where the scans look, also with `scan_closed_dirs = true`:
+  `scan_paths` (see above), without `/tmp`, `/var/tmp` and the container stores. This ends the drift from tools
   that keep creating `0666` files in a private directory (#105, #107).
   **If a path below a closed directory is mounted into a container**
   (`-v ~/proj:/work`), set `scan_closed_dirs = true`: the container enters at
