@@ -180,8 +180,8 @@ Step 1 as built:
   per-module text; the plan rows cover the modules in the selection.
 - Every row lists the packages its module installs, as `check` did before,
   not only `add` and `change` rows.
-- Reasons are always shown; `check --verbose` is kept as a no-op so scripts
-  that pass it keep working.
+- Reasons are always shown; `check --verbose` was kept as a no-op so scripts
+  that pass it keep working (since #110 it adds each probe's time to its row).
 
 Step 2 as built:
 

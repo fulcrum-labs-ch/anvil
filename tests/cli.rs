@@ -1083,6 +1083,78 @@ fn check_shows_notes_under_an_aligned_module_and_in_json() {
 }
 
 #[test]
+fn check_times_each_probe_and_is_silent_without_a_terminal() {
+    // #110: per-module probe time with -v and in JSON; progress only at a
+    // terminal, so a pipe sees no new bytes on stderr or stdout.
+    let cfg = one_host_cfg(&tmpdir(), "timing.toml");
+    let home = config_home("timing");
+    let run = |t: &str, body: &str, args: &[&str]| {
+        Command::new(bin())
+            .env("PATH", fake_ssh(t, body))
+            .env("XDG_CONFIG_HOME", &home)
+            .arg("check")
+            .args(args)
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap()
+    };
+    let ok = "echo 'OK: aligned'\nexit 0";
+
+    let out = run("timing-human", ok, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "== host 10.0.0.9 ==\n  sshd           ok\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+
+    // -v: the row carries the time its probe took, to a tenth of a second.
+    let out = run("timing-v", ok, &["-v"]);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let took = text
+        .strip_prefix("== host 10.0.0.9 ==\n  sshd           ok (")
+        .and_then(|l| l.strip_suffix("s)\n"))
+        .unwrap_or_else(|| panic!("{text}"));
+    let (whole, tenth) = took.split_once('.').unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        whole.parse::<u64>().is_ok() && tenth.len() == 1 && tenth.parse::<u8>().is_ok(),
+        "{text}"
+    );
+
+    // Machine formats: a number per module, also for a failed probe, and
+    // nothing on stderr.
+    for (format, body, status) in [
+        ("json", ok, "aligned"),
+        ("ndjson", ok, "aligned"),
+        ("json", "echo 'DRIFTED: x'\nexit 0", "drifted"),
+        ("json", "exit 1", "failed"),
+    ] {
+        let out = run(
+            &format!("timing-{format}-{status}"),
+            body,
+            &["--output", format],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "{format} {status}"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let module = if format == "json" {
+            &v[0]["modules"][0]
+        } else {
+            &v["modules"][0]
+        };
+        assert_eq!(module["status"], status);
+        assert!(
+            module["probe_seconds"].as_f64().is_some_and(|s| s >= 0.0),
+            "{format} {status}: {v}"
+        );
+    }
+}
+
+#[test]
 fn check_prints_the_plan_add_versus_change_from_the_registry() {
     // #52: check says what apply would do. A drifted module not recorded on
     // the host is `add`, a recorded one `change`; the reason follows.
@@ -4877,6 +4949,14 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
         !text.contains("[y/N]") && text.contains("  sshd           ok"),
         "{text}"
     );
+    // #110: at a terminal the plan's probe is named and marked, before the plan.
+    let progress = text
+        .find("10.0.0.9: sshd ... aligned (")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        progress < text.find("== host 10.0.0.9 ==").unwrap(),
+        "{text}"
+    );
     // Plan probe + apply probe + flush re-probe (#90.12).
     assert_eq!(log, "list\nprobe\nprobe\nprobe\nrecord\n");
 
@@ -4997,6 +5077,8 @@ fn apply_at_a_terminal_asks_once_for_all_hosts_and_yes_never_removes() {
         apply_at_a_terminal(&shim("plan-tty-json-n"), &cfg, "--output json", "n", &[]).unwrap();
     assert_eq!(code, Some(0), "{text}");
     assert!(text.trim_end().ends_with("[]"), "{text}");
+    // #110: no progress in a machine format, terminal or not.
+    assert!(!text.contains("sshd ... "), "{text}");
 }
 
 #[test]

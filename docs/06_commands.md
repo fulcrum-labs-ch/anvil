@@ -122,9 +122,32 @@ The first 20 notes of a module are kept, each cut to 200 characters. If
 there were more, one further line says how many (`and N more`).
 Modules that left the config are listed above the plan, as described below.
 
+Each module is probed in its own call, in plan order. When stderr is a
+terminal and the output is `human`, each module is named on stderr when its
+probe starts and marked when it ends, so a long scan does not look frozen:
+
+```text
+10.0.0.9: sshd ... aligned (1.3s)
+10.0.0.9: filesystem ... drifted (56.9s)
+```
+
+With several hosts at once (`--parallel`), a module is one whole line when
+its probe ends. Nothing of this is printed with `--output json` or
+`ndjson`, or when stderr is not a terminal. `status` and the plan an
+interactive `apply` shows first print the same lines.
+
+`-v`/`--verbose` adds the time each probe took to its row of the plan:
+
+```text
+== host 10.0.0.9 ==
+  sshd           ok (1.3s)
+  filesystem     change (56.9s)
+```
+
 ```json
 [{ "host": "10.0.0.9", "modules": [
-  { "module": "sshd", "status": "drifted", "action": "change", "reasons": ["…"] }
+  { "module": "sshd", "status": "drifted", "action": "change", "reasons": ["…"],
+    "probe_seconds": 1.312 }
 ]}]
 ```
 
@@ -135,11 +158,17 @@ probe printed any: at most 20 notes of at most 200 characters, and after
 them the string `and N more` if the probe printed more. `action`
 is the plan's word for the same row (`add`, `change`, `ok`, `unknown`). This
 matches `apply`/`rollback` in always emitting `status` — the one field a
-consumer reads for the outcome.
+consumer reads for the outcome. `probe_seconds` (a number, seconds to the
+millisecond) is the time that module's probe took, measured on the
+operator's machine: it includes the connection, and is close to zero for a
+`hetzner` or `netcup` probe answered from an earlier host's run. Every module
+row has it, whatever its status; the `registry` row of an unreadable
+registry does not.
 
 ## `status`
 
-Deprecated; use `check`. The same probe and JSON as `check`, but exit `0` on
+Deprecated; use `check`. The same probe and JSON as `check` (without
+`action`, `installs` and `probe_seconds`), but exit `0` on
 drift (non-zero only when a probe fails). Prints a deprecation warning to
 stderr and will be removed in a later release.
 
