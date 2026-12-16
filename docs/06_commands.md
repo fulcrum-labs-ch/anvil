@@ -136,7 +136,7 @@ entries, what needs you first:
   firewall, cron, updates
 
 1 note
-  filesystem       1 home(s) not checked: 1 missing or not a directory
+  filesystem         1 home(s) not checked: 1 missing or not a directory
 
 See the file changes: anvil diff -c 'harden.toml' --only kernel,fail2ban,docker
 ```
@@ -242,7 +242,7 @@ says `aligned` and `drifted`.
   ~ filesystem   56.9s   world-writable bit on files
 
 1 ok
-  sshd          1.3s
+  sshd            1.3s
 ```
 
 ```json

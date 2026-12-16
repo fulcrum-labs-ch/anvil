@@ -2714,13 +2714,15 @@ const OK: Kind = ("", GREEN);
 const NOTE: Kind = ("", CYAN);
 
 /// A row's marker and name, and the columns they take with a name column
-/// `w` wide.
+/// `w` wide: the same with and without a marker, so that the texts of all
+/// sections start in one column.
 fn row_name((mark, _): Kind, name: &str, w: usize) -> (String, usize) {
-    if mark.is_empty() {
-        (name.to_string(), w)
+    let lead = if mark.is_empty() {
+        name.to_string()
     } else {
-        (format!("{mark} {name}"), w + 2)
-    }
+        format!("{mark} {name}")
+    };
+    (lead, w + 2)
 }
 
 /// One row of a report section: a name in a column `w` wide, its time when
@@ -6407,7 +6409,7 @@ mod tests {
         );
         assert_eq!(
             super::check_text(&h, Verbose, None, false),
-            "h1   2 modules checked in 3s (connect 1.9s)\n\n2 ok\n  sshd      1.2s\n  kernel    0.3s\n"
+            "h1   2 modules checked in 3s (connect 1.9s)\n\n2 ok\n  sshd        1.2s\n  kernel      0.3s\n"
         );
         // No module selected, and no registry read: the summary alone.
         let none = super::HostReport {
@@ -6524,10 +6526,10 @@ h1   6 modules checked in 60s
   filesystem, github_runner, sshd
 
 4 notes
-  filesystem      1 home(s) not checked
-                  and 1 more
-  sshd            filesystem: n
-                  sshd:x
+  filesystem        1 home(s) not checked
+                    and 1 more
+  sshd              filesystem: n
+                    sshd:x
 
 See the file changes: anvil diff -c 'c.toml' --only caddy
 "
@@ -6578,15 +6580,15 @@ h1   6 modules checked in 60s (connect 1.5s)
                                 left in place: B
 
 3 ok
-  filesystem      56.9s
-  github_runner    1.0s   installs Docker (rootless)
-  sshd             0.0s
+  filesystem        56.9s
+  github_runner      1.0s   installs Docker (rootless)
+  sshd               0.0s
 
 4 notes
-  filesystem      1 home(s) not checked
-                  and 1 more
-  sshd            filesystem: n
-                  sshd:x
+  filesystem        1 home(s) not checked
+                    and 1 more
+  sshd              filesystem: n
+                    sshd:x
 
 See the file changes: anvil diff -c 'c.toml' --only caddy
 "
@@ -6608,7 +6610,7 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
         assert_eq!(
             super::check_text(&h, Verbose, None, false),
             "h1   2 modules checked in 0s\n\n2 need changes\n  ~ sshd      0.0s   a\n  \
-             ~ kernel    0.0s   b\n\n1 note\n  kernel   n\n"
+             ~ kernel    0.0s   b\n\n1 note\n  kernel     n\n"
         );
     }
 
@@ -6776,7 +6778,7 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
              \n\x1b[1;32m1 to add\x1b[0m\n  \x1b[32m+ docker\x1b[0m     c\n\
              \n\x1b[1;33m1 no longer in the config\x1b[0m\n  \x1b[33m- itsaplan\x1b[0m   app         applied then\n                           to remove it: A\n\
              \n\x1b[1;32m1 ok\x1b[0m\n  \x1b[32mkernel\x1b[0m\n\
-             \n\x1b[36m1 note\x1b[0m\n  \x1b[36mkernel\x1b[0m     n\n\
+             \n\x1b[36m1 note\x1b[0m\n  \x1b[36mkernel\x1b[0m       n\n\
              \nSee the file changes: \x1b[1manvil diff -c 'c.toml' --only sshd\x1b[0m\n"
         );
         // -v: the times are dim.
@@ -6788,7 +6790,7 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
         );
         assert!(
             verbose.contains(
-                "\n\x1b[1;32m1 ok\x1b[0m\n  \x1b[32mkernel\x1b[0m  \x1b[2m    0.0s\x1b[0m\n"
+                "\n\x1b[1;32m1 ok\x1b[0m\n  \x1b[32mkernel\x1b[0m    \x1b[2m    0.0s\x1b[0m\n"
             ),
             "{verbose:?}"
         );
