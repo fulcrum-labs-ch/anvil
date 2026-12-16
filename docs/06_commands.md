@@ -151,7 +151,9 @@ See the file changes: anvil diff -c 'harden.toml' --only kernel,fail2ban,docker
 | `N notes` | what probes left out, by module |
 
 A note says what a probe left out, for example how many files a scan
-skipped. It never changes the exit code. The first 20 notes of a module are
+skipped. It never changes the exit code. A note that starts with its
+module's name (`filesystem: …`) is shown without it, since the row names
+the module; JSON keeps the text as the probe printed it. The first 20 notes of a module are
 kept, each cut to 200 characters. If there were more, one further line says
 how many (`and N more`).
 

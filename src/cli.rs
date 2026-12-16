@@ -2815,7 +2815,16 @@ fn check_text(h: &HostReport, detail: Detail, hint: Option<String>) -> String {
         .rows
         .iter()
         .filter(|r| !r.notes.is_empty())
-        .map(|r| report_row(w, &r.module, None, &r.notes))
+        .map(|r| {
+            // A module's note names the module first; the row does already.
+            let own = format!("{}: ", r.module);
+            let notes: Vec<String> = r
+                .notes
+                .iter()
+                .map(|n| n.strip_prefix(&own).unwrap_or(n).to_string())
+                .collect();
+            report_row(w, &r.module, None, &notes)
+        })
         .collect();
     let notes = h.rows.iter().map(|r| r.notes.len()).sum();
     section(counted(notes, "note", "notes"), &noted);
@@ -6354,9 +6363,14 @@ mod tests {
             prow("sshd", "ok", &[]),
         ];
         rows[0].installs = vec!["Caddy".into(), "xcaddy".into()];
-        rows[3].notes = vec!["1 home(s) not checked".into(), "and 1 more".into()];
+        // As modules print them: the module's name first. Another module's
+        // name, or the same name without the colon and space, is text.
+        rows[3].notes = vec![
+            "filesystem: 1 home(s) not checked".into(),
+            "and 1 more".into(),
+        ];
         rows[4].installs = vec!["Docker (rootless)".into()];
-        rows[5].notes = vec!["n".into()];
+        rows[5].notes = vec!["filesystem: n".into(), "sshd:x".into()];
         let times = ms(&[400, 200, 100, 56_940, 1_000, 0]);
         let mut left = lc(&[], &[listed("itsaplan"), listed("kernel")], "");
         assert_eq!((left[0].action, left[1].action), ("remove", "keep"));
@@ -6397,10 +6411,11 @@ h1   6 modules checked in 60s
 3 ok
   filesystem, github_runner, sshd
 
-3 notes
+4 notes
   filesystem      1 home(s) not checked
                   and 1 more
-  sshd            n
+  sshd            filesystem: n
+                  sshd:x
 
 See the file changes: anvil diff -c 'c.toml' --only caddy
 "
@@ -6455,10 +6470,11 @@ h1   6 modules checked in 60s (connect 1.5s)
   github_runner    1.0s   installs Docker (rootless)
   sshd             0.0s
 
-3 notes
+4 notes
   filesystem      1 home(s) not checked
                   and 1 more
-  sshd            n
+  sshd            filesystem: n
+                  sshd:x
 
 See the file changes: anvil diff -c 'c.toml' --only caddy
 "

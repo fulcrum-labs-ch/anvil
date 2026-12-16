@@ -1051,7 +1051,7 @@ fn check_shows_notes_in_a_section_of_their_own_and_in_json() {
     assert_eq!(
         untimed(&text),
         "10.0.0.9   1 module checked in Ts\n\n1 ok\n  sshd\n\n\
-         1 note\n  sshd   sshd: 3 thing(s) not checked?[2J\n"
+         1 note\n  sshd   3 thing(s) not checked?[2J\n"
     );
 
     for cmd in ["check", "status"] {
