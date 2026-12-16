@@ -1023,7 +1023,7 @@ fn check_exits_3_on_drift_and_deprecated_status_exits_0() {
 }
 
 #[test]
-fn check_shows_notes_under_an_aligned_module_and_in_json() {
+fn check_shows_notes_in_a_section_of_their_own_and_in_json() {
     // A probe's `NOTE:` lines say what it left out. They are no verdict:
     // the module stays aligned and check exits 0, but the text is shown.
     let dir = tmpdir();
@@ -1048,9 +1048,10 @@ fn check_shows_notes_under_an_aligned_module_and_in_json() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "a note is not drift");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("  sshd           ok\n      - note: sshd: 3 thing(s) not checked?[2J\n"),
-        "{text}"
+    assert_eq!(
+        untimed(&text),
+        "10.0.0.9   1 module checked in Ts\n\n1 ok\n  sshd\n\n\
+         1 note\n  sshd   sshd: 3 thing(s) not checked?[2J\n"
     );
 
     for cmd in ["check", "status"] {
@@ -1103,24 +1104,27 @@ fn check_times_each_probe_and_is_silent_without_a_terminal() {
 
     let out = run("timing-human", ok, &[]);
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "== host 10.0.0.9 ==\n  sshd           ok\n"
+        untimed(&String::from_utf8_lossy(&out.stdout)),
+        "10.0.0.9   1 module checked in Ts\n\n1 ok\n  sshd\n"
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 
     // -v: the row carries the time its probe took, to a tenth of a second.
     let out = run("timing-v", ok, &["-v"]);
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
-    let text = String::from_utf8_lossy(&out.stdout);
-    // Above the rows: the time the connection and the registry read took.
+    let text = untimed(&String::from_utf8_lossy(&out.stdout));
+    // In the summary: the time the connection and the registry read took.
     let rest = text
-        .strip_prefix("== host 10.0.0.9 ==\n  connect        ok (")
+        .strip_prefix("10.0.0.9   1 module checked in Ts (connect ")
         .unwrap_or_else(|| panic!("{text}"));
+    // The ok module is a row; its time is right-aligned in six columns.
     let (connect, rest) = rest
-        .split_once("s)\n  sshd           ok (")
+        .split_once("s)\n\n1 ok\n  sshd  ")
         .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(rest.len(), "   0.0s\n".len() - 1, "{text}");
     let probe = rest
-        .strip_suffix("s)\n")
+        .trim_start_matches(' ')
+        .strip_suffix("s\n")
         .unwrap_or_else(|| panic!("{text}"));
     for took in [connect, probe] {
         let (whole, tenth) = took.split_once('.').unwrap_or_else(|| panic!("{text}"));
@@ -1143,31 +1147,37 @@ fn check_times_each_probe_and_is_silent_without_a_terminal() {
             .unwrap()
     };
     let plain = unread("timing-unread", &[]);
-    let plain = String::from_utf8_lossy(&plain.stdout);
+    let plain = untimed(&String::from_utf8_lossy(&plain.stdout));
     let (head, rows) = plain.split_once('\n').unwrap_or_else(|| panic!("{plain}"));
+    assert_eq!(head, "10.0.0.9   1 module checked in Ts");
     assert!(
-        rows.starts_with("  registry       failed: could not read the registry: "),
+        rows.starts_with("\n2 failed\n  registry   could not read the registry: ")
+            && rows.contains("\n  sshd       probe failed: "),
         "{plain}"
     );
     let out = unread("timing-unread-v", &["-v"]);
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     assert_eq!(out.status.code(), Some(1));
-    let text = String::from_utf8_lossy(&out.stdout);
-    // The same report, plus the step's line and the times.
+    let text = untimed(&String::from_utf8_lossy(&out.stdout));
+    // The same report, plus the step's time and a column of times.
     let timeless: String = text
         .lines()
-        .filter(|l| !l.starts_with("  connect        failed ("))
-        .map(|l| {
-            l.strip_suffix("s)")
-                .map_or(l, |l| l.rsplit_once(" (").unwrap().0)
+        .map(|l| match l.strip_prefix("  ") {
+            // A row: the name's column, eight columns of time, the text.
+            Some(_) => {
+                assert!(l[10..18].trim_start().ends_with('s'), "{text}");
+                format!("{}{}\n", &l[..10], &l[18..])
+            }
+            None => format!("{}\n", l.split_once(" (connect ").map_or(l, |l| l.0)),
         })
-        .map(|l| format!("{l}\n"))
         .collect();
     assert_eq!(timeless, plain, "{text}");
-    assert!(
-        text.starts_with(&format!("{head}\n  connect        failed (")),
-        "{text}"
-    );
+    let step = text
+        .strip_prefix(&format!("{head} (connect "))
+        .and_then(|rest| rest.split_once("s)\n"))
+        .unwrap_or_else(|| panic!("{text}"))
+        .0;
+    assert!(step.parse::<f64>().is_ok(), "{text}");
     let out = unread("timing-unread-json", &["--output", "json"]);
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let registry = &v[0]["modules"][0];
@@ -1228,6 +1238,114 @@ fn check_times_each_probe_and_is_silent_without_a_terminal() {
 }
 
 #[test]
+fn check_reports_each_host_at_the_level_of_detail_asked_for() {
+    // Two hosts, one module that differs: a block per host, and since the
+    // config has several hosts the suggested diff names the one it is for.
+    let cfg = fleet_cfg();
+    let run = |t: &str, args: &[&str]| {
+        let out = Command::new(bin())
+            .env("PATH", fake_ssh(t, "echo 'DRIFTED: forced'\nexit 0"))
+            .arg("check")
+            .args(args)
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            untimed(&String::from_utf8_lossy(&out.stdout)),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let block = |host: &str, hint: bool| {
+        let hint = if hint {
+            format!(
+                "\nSee the file changes: anvil diff -c '{}' --only sshd --host '{host}'\n",
+                cfg.display()
+            )
+        } else {
+            String::new()
+        };
+        format!("{host}   1 module checked in Ts\n\n1 to add\n  sshd   forced\n{hint}")
+    };
+    let (code, out, err) = run("levels-default", &[]);
+    assert_eq!(code, Some(3), "{err}");
+    assert_eq!(
+        out,
+        format!("{}\n{}", block("alpha", true), block("beta", true))
+    );
+    // -q: the summary and what needs a change; no hint.
+    for flag in ["-q", "--quiet"] {
+        let (code, out, _) = run("levels-q", &[flag]);
+        assert_eq!(code, Some(3));
+        assert_eq!(
+            out,
+            format!("{}\n{}", block("alpha", false), block("beta", false))
+        );
+    }
+    // -v, --verbose and -vv: the same report with the times.
+    let (_, verbose, _) = run("levels-v", &["-v", "--host", "alpha"]);
+    let (head, rest) = verbose
+        .split_once(" (connect ")
+        .unwrap_or_else(|| panic!("{verbose}"));
+    assert_eq!(head, "alpha   1 module checked in Ts");
+    let (_, rest) = rest
+        .split_once("s)\n\n1 to add\n  sshd  ")
+        .unwrap_or_else(|| panic!("{verbose}"));
+    let (took, rest) = rest
+        .split_once("s   forced\n")
+        .unwrap_or_else(|| panic!("{verbose}"));
+    assert!(
+        took.trim_start().parse::<f64>().is_ok() && took.len() == 5,
+        "{verbose}"
+    );
+    assert_eq!(
+        rest,
+        format!(
+            "\nSee the file changes: anvil diff -c '{}' --only sshd --host 'alpha'\n",
+            cfg.display()
+        )
+    );
+    let shape = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect()
+    };
+    for flags in [&["--verbose"][..], &["-vv"], &["-v", "-v"]] {
+        let mut args = flags.to_vec();
+        args.extend(["--host", "alpha"]);
+        let (code, out, err) = run("levels-vv", &args);
+        assert_eq!(code, Some(3), "{flags:?}: {err}");
+        assert_eq!(shape(&out), shape(&verbose), "{flags:?}");
+    }
+    // -q and -v contradict each other: a usage error, nothing probed.
+    let (code, out, err) = run("levels-qv", &["-q", "-v"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(out, "");
+    assert!(err.contains("cannot be used with"), "{err}");
+    // Machine output is the same whatever the level, but for its times.
+    let docs = |text: &str| -> Vec<serde_json::Value> {
+        text.lines()
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                v["connect_seconds"] = 0.into();
+                for m in v["modules"].as_array_mut().unwrap() {
+                    m["probe_seconds"] = 0.into();
+                }
+                v
+            })
+            .collect()
+    };
+    let (_, plain, _) = run("levels-json", &["--output", "ndjson"]);
+    assert_eq!(docs(&plain).len(), 2, "{plain}");
+    for flag in ["-q", "-v", "-vv"] {
+        let (code, out, _) = run("levels-json-flag", &["--output", "ndjson", flag]);
+        assert_eq!(code, Some(3));
+        assert_eq!(docs(&out), docs(&plain), "{flag}");
+    }
+}
+
+#[test]
 fn check_prints_the_plan_add_versus_change_from_the_registry() {
     // #52: check says what apply would do. A drifted module not recorded on
     // the host is `add`, a recorded one `change`; the reason follows.
@@ -1253,16 +1371,21 @@ fn check_prints_the_plan_add_versus_change_from_the_registry() {
             assert_eq!(out.status.code(), Some(3), "{want}: drift exits 3");
             let stdout = String::from_utf8_lossy(&out.stdout);
             if output == "human" {
-                assert!(
-                    stdout.contains(&format!("  sshd           {want}\n      - forced\n")),
-                    "{want}: {stdout}"
-                );
-                assert!(!stdout.contains("drifted"), "{stdout}");
-                // The diff hint inspects the same config and host.
-                assert!(
-                    stdout.contains("- file contents: anvil diff --only sshd -c ")
-                        && stdout.contains("plan.toml' --host '10.0.0.9'\n"),
-                    "{stdout}"
+                let title = if want == "add" {
+                    "1 to add"
+                } else {
+                    "1 needs changes"
+                };
+                // The diff hint inspects the same config; the config has
+                // one host, so it names none.
+                assert_eq!(
+                    untimed(&stdout),
+                    format!(
+                        "10.0.0.9   1 module checked in Ts\n\n{title}\n  sshd   forced\n\n\
+                         See the file changes: anvil diff -c '{}' --only sshd\n",
+                        cfg.display()
+                    ),
+                    "{want}"
                 );
             } else {
                 let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -1319,6 +1442,22 @@ fn apply_converges_a_drifted_host_and_reports_changed() {
 }
 
 /// Config used by the single-host shim tests below.
+/// A check report with the time of its summary lines as `T`: the value is
+/// the clock's.
+fn untimed(report: &str) -> String {
+    report
+        .split_inclusive('\n')
+        .map(|l| match l.split_once(" checked in ") {
+            Some((head, tail)) => {
+                let rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+                assert!(rest.len() < tail.len() && rest.starts_with('s'), "{l}");
+                format!("{head} checked in T{rest}")
+            }
+            None => l.to_string(),
+        })
+        .collect()
+}
+
 fn one_host_cfg(dir: &Path, name: &str) -> PathBuf {
     let cfg = dir.join(name);
     std::fs::write(
@@ -3201,23 +3340,35 @@ fn check_names_what_the_v2_runner_installs_on_the_host() {
         "#,
     )
     .unwrap();
-    let run = |output: &str| {
+    let run_with = |output: &str, more: &[&str]| {
         Command::new(bin())
             .env(
                 "PATH",
                 fake_ssh(
-                    &format!("v2-installs-{output}"),
+                    &format!("v2-installs-{output}{}", more.concat()),
                     "echo 'OK: aligned'\nexit 0",
                 ),
             )
-            .args(["check", "--output", output, "-c"])
+            .args(["check", "--output", output])
+            .args(more)
+            .arg("-c")
             .arg(&cfg)
             .output()
             .unwrap()
     };
+    let run = |output: &str| run_with(output, &[]);
+    // What a module installs is a fact, no finding: on its row from -v on.
     let human = String::from_utf8(run("human").stdout).unwrap();
+    assert_eq!(
+        untimed(&human),
+        "10.0.0.9   2 modules checked in Ts\n\n2 ok\n  sshd, github_runner\n"
+    );
+    let human = String::from_utf8(run_with("human", &["-v"]).stdout).unwrap();
     assert!(
-        human.contains("github_runner  ok\n      - installs Docker (rootless)\n"),
+        human
+            .lines()
+            .any(|l| l.starts_with("  github_runner  ")
+                && l.ends_with("s   installs Docker (rootless)")),
         "{human}"
     );
     assert_eq!(human.matches("installs ").count(), 1, "{human}");
@@ -3261,13 +3412,15 @@ fn v2_runner_on_a_podman_host_installs_podman_and_sysbox_is_refused() {
     std::fs::write(&cfg, body.replace("RUNTIME", "")).unwrap();
     let out = Command::new(bin())
         .env("PATH", fake_ssh("v2-podman", "echo 'OK: aligned'\nexit 0"))
-        .args(["check", "-c"])
+        .args(["check", "-v", "-c"])
         .arg(&cfg)
         .output()
         .unwrap();
     let human = String::from_utf8(out.stdout).unwrap();
     assert!(
-        human.contains("github_runner  ok\n      - installs Podman\n"),
+        human
+            .lines()
+            .any(|l| l.starts_with("  github_runner  ") && l.ends_with("s   installs Podman")),
         "{human}"
     );
     std::fs::write(
@@ -3993,10 +4146,19 @@ fn every_connecting_command_lists_what_left_the_config() {
     let ids = ["sshd", "itsaplan", "kernel", "packages", "retired", "../x"];
     for cmd in ["apply", "check", "status", "diff"] {
         let (_, out, _) = run_left(&format!("left-{cmd}"), &cfg, &ids, &[cmd]);
+        // check: a section of its report, up to the blank line after it.
+        let (title, indent, gap) = match cmd {
+            "check" => ("\n5 no longer in the config\n", "  ", "  "),
+            _ => ("  no longer in the config:\n", "    ", ""),
+        };
         let block = out
-            .split_once("  no longer in the config:\n")
+            .split_once(title)
             .unwrap_or_else(|| panic!("{cmd}: no list\n{out}"))
             .1;
+        let block = match cmd {
+            "check" => block.split_once("\n\n").unwrap().0,
+            _ => block,
+        };
         for (id, class, todo) in [
             (
                 "itsaplan",
@@ -4009,13 +4171,13 @@ fn every_connecting_command_lists_what_left_the_config() {
             ("../x", "unreadable", "unreadable registry entry"),
         ] {
             assert!(
-                block.contains(&format!("    {id:<14} {class:<11} applied 2026-11-30T10:00:00Z from old.toml, anvil 0.1.0\n")),
+                block.contains(&format!("{indent}{id:<width$} {gap}{class:<11} applied 2026-11-30T10:00:00Z from old.toml, anvil 0.1.0\n", width = if cmd == "check" { 8 } else { 14 })),
                 "{cmd} {id}:\n{out}"
             );
             assert!(block.contains(todo), "{cmd} {id}:\n{out}");
         }
         assert!(
-            !block.contains("    sshd "),
+            !block.contains(&format!("{indent}sshd ")),
             "{cmd}: sshd is in the plan\n{out}"
         );
         // The suggested rollback acts on the config and host inspected.
@@ -4122,7 +4284,17 @@ fn an_empty_plan_still_reads_the_registry() {
             }),
             "{cmd}\n{out}"
         );
-        assert!(out.contains("    itsaplan       app "), "{cmd}\n{out}");
+        let row = match cmd {
+            "check" => "\n1 no longer in the config\n  itsaplan   app ",
+            _ => "    itsaplan       app ",
+        };
+        assert!(out.contains(row), "{cmd}\n{out}");
+        if cmd == "check" {
+            assert!(
+                untimed(&out).starts_with("10.0.0.9   0 modules checked in Ts\n"),
+                "{out}"
+            );
+        }
     }
     // apply --dry-run is offline: it cannot know, so an empty plan is empty.
     let out = Command::new(bin())
@@ -4874,6 +5046,18 @@ fn apply_at_a_terminal(
     answer: &str,
     env: &[(&str, &str)],
 ) -> Option<(Option<i32>, String)> {
+    anvil_at_a_terminal("apply", path, cfg, args, answer, env)
+}
+
+/// [`apply_at_a_terminal`] for any command.
+fn anvil_at_a_terminal(
+    cmd: &str,
+    path: &std::ffi::OsStr,
+    cfg: &Path,
+    args: &str,
+    answer: &str,
+    env: &[(&str, &str)],
+) -> Option<(Option<i32>, String)> {
     if Command::new("script").arg("--version").output().is_err() {
         assert!(
             std::env::var_os("CI").is_none(),
@@ -4888,7 +5072,7 @@ fn apply_at_a_terminal(
         "-q",
         "-e",
         "-c",
-        &format!("\"$ANVIL_BIN\" apply {args} -c \"$ANVIL_CFG\""),
+        &format!("\"$ANVIL_BIN\" {cmd} {args} -c \"$ANVIL_CFG\""),
         "/dev/null",
     ])
     .env("ANVIL_BIN", bin())
@@ -4915,6 +5099,46 @@ fn apply_at_a_terminal(
         out.status.code(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     ))
+}
+
+// script(1) as the helper calls it is the one of util-linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn check_at_a_terminal_erases_the_lines_its_report_repeats() {
+    let cfg = one_host_cfg(&tmpdir(), "check-tty.toml");
+    let run = |t: &str, term: &str| {
+        let path = registry_shim(t, "echo 'DRIFTED: forced'", REC_OK, REC_OK, "echo 'OK: x'");
+        anvil_at_a_terminal("check", &path, &cfg, "", "", &[("TERM", term)])
+    };
+    let Some((code, text)) = run("check-tty", "xterm") else {
+        return;
+    };
+    assert_eq!(code, Some(3), "{text}");
+    // While the host is probed, the step that did not end ok leaves a line
+    // above the live line. The report names the module and its reason
+    // again, so that line is erased with the live line, right before it.
+    let kept = text
+        .find("10.0.0.9: sshd ... add (")
+        .unwrap_or_else(|| panic!("{text}"));
+    let report = text
+        .find("10.0.0.9   1 module checked in ")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(kept < report, "{text}");
+    assert!(text[..report].ends_with("\r\x1b[1A\x1b[J"), "{text}");
+    assert_eq!(text.matches("\x1b[1A").count(), 1, "{text}");
+    assert!(
+        text[report..].contains("\r\n\r\n1 to add\r\n  sshd   forced\r\n")
+            && !text[report..].contains('\x1b'),
+        "{text}"
+    );
+    // A terminal that cannot redraw a line keeps its lines.
+    let (code, text) = run("check-tty-dumb", "dumb").unwrap();
+    assert_eq!(code, Some(3), "{text}");
+    assert!(
+        text.contains("10.0.0.9: sshd ... add (") && !text.contains('\x1b'),
+        "{text}"
+    );
+    assert!(text.contains("1 to add\r\n  sshd   forced\r\n"), "{text}");
 }
 
 #[test]
@@ -5517,8 +5741,15 @@ fn every_connecting_command_lists_an_item_the_config_dropped() {
     let env = [("FAKE_LIST", list.as_str())];
     for cmd in ["apply", "check", "status", "diff"] {
         let (code, out, err, log) = items_run(&format!("items-list-{cmd}"), &cfg, &[cmd], &env);
-        assert!(out.contains("no longer in the config:"), "{cmd}: {out}");
-        assert!(out.contains("containers compose:old app"), "{cmd}: {out}");
+        let (title, row) = match cmd {
+            "check" => (
+                "\n2 no longer in the config\n",
+                "  containers compose:old   app ",
+            ),
+            _ => ("no longer in the config:", "containers compose:old app"),
+        };
+        assert!(out.contains(title), "{cmd}: {out}");
+        assert!(out.contains(row), "{cmd}: {out}");
         assert!(
             out.contains("anvil rollback --only containers --item 'compose:old' -c "),
             "{cmd}: {out}"

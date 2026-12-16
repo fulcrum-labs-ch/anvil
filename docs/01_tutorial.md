@@ -87,11 +87,10 @@ $ ssh root@203.0.113.10 true
 root@203.0.113.10: Permission denied (publickey).
 
 $ anvil check -c fresh-vps.toml
-== host 203.0.113.10 ==
-  users          ok
-  sshd           ok
-  firewall       ok
-  updates        ok
+203.0.113.10   4 modules checked in 6s
+
+4 ok
+  users, sshd, firewall, updates
 ```
 
 Running `apply` again is the idempotency test

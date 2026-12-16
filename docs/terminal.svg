@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="346" viewBox="0 0 720 346" role="img" aria-labelledby="t d">
   <title id="t">anvil apply, then anvil check</title>
-  <desc id="d">Terminal session: anvil apply changes four modules; anvil check reports them aligned. Output copied from docs/tutorial.md.</desc>
+  <desc id="d">Terminal session: anvil apply changes four modules; anvil check reports them ok. Output copied from docs/tutorial.md.</desc>
   <rect x="0" y="0" width="720" height="346" rx="10" fill="#0D1117"/>
   <rect x="0" y="0" width="720" height="36" rx="10" fill="#161B22"/>
   <rect x="0" y="26" width="720" height="10" fill="#161B22"/>
@@ -15,10 +15,8 @@
     <text x="20" y="154">&#160;&#160;firewall&#160;&#160;&#160;&#160;&#160;&#160;&#160;<tspan fill="#E3B341">changed</tspan></text>
     <text x="20" y="176">&#160;&#160;updates&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<tspan fill="#E3B341">changed</tspan></text>
     <text x="20" y="214"><tspan fill="#7EE787">$</tspan> anvil check -c fresh-vps.toml</text>
-    <text x="20" y="236">== host 203.0.113.10 ==</text>
-    <text x="20" y="258">&#160;&#160;users&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<tspan fill="#7EE787">aligned</tspan></text>
-    <text x="20" y="280">&#160;&#160;sshd&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<tspan fill="#7EE787">aligned</tspan></text>
-    <text x="20" y="302">&#160;&#160;firewall&#160;&#160;&#160;&#160;&#160;&#160;&#160;<tspan fill="#7EE787">aligned</tspan></text>
-    <text x="20" y="324">&#160;&#160;updates&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<tspan fill="#7EE787">aligned</tspan></text>
+    <text x="20" y="236">203.0.113.10&#160;&#160;&#160;4 modules checked in 6s</text>
+    <text x="20" y="280"><tspan fill="#7EE787">4 ok</tspan></text>
+    <text x="20" y="302">&#160;&#160;users, sshd, firewall, updates</text>
   </g>
 </svg>

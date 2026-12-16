@@ -101,7 +101,7 @@ you want it gone. `--dry-run` connects nowhere: removals are decided when
 
 ## `check`
 
-Read-only drift probe that prints the plan: what `apply` would do with each
+Read-only drift probe that reports what `apply` would do with each
 module (#52). Exit `3` on drift (including an app that
 [left the config](#modules-that-left-the-config) and is waiting for removal),
 `1` on any probe failure (failure wins when both occur).
@@ -113,14 +113,62 @@ module (#52). Exit `3` on drift (including an app that
 | `ok` | aligned; apply changes nothing there (it may still refresh the module's registry record) |
 | `unknown` | the probe failed. If an earlier module is `add` or `change`, the row names it, since that change may fix it. A forecast, not a promise: apply probes the module again only if no earlier failure or safety gate skips it |
 
-Under each row: the probe's reasons, its notes (`note: …`), the packages the
-module installs, and for a changing module with managed files,
-`anvil diff --only <module>` with the same `-c` and `--host`.
+The report starts with one line per host: the host, the number of modules
+checked and the time that took. Sections follow, each only when it has
+entries, what needs you first:
+
+```text
+203.0.113.10   15 modules checked in 4s
+
+1 failed
+  auditd           probe failed: auditctl: command not found; apply changes kernel first, which may fix it
+
+2 need changes
+  kernel           /etc/sysctl.d/99-anvil-kernel.conf content, mode, or owner differs
+  fail2ban         /etc/fail2ban/jail.d/99-anvil.conf content, mode, or owner differs
+                   ensure fail2ban service active
+
+1 to add
+  docker           /etc/docker/daemon.json missing
+
+11 ok
+  sudo, sshd, ssh_crypto, kernel_modules, process, suid, filesystem, journald,
+  firewall, cron, updates
+
+1 note
+  filesystem       1 home(s) not checked: 1 missing or not a directory
+
+See the file changes: anvil diff -c 'harden.toml' --only kernel,fail2ban,docker
+```
+
+| Section | Holds |
+|---|---|
+| `N failed` | modules whose action is `unknown`, and a `registry` row when the registry could not be read |
+| `N need changes` | modules whose action is `change`, each with the probe's reasons |
+| `N to add` | modules whose action is `add`, each with the probe's reasons |
+| `N no longer in the config` | [modules that left the config](#modules-that-left-the-config), each with what to do about it |
+| `N ok` | the modules whose action is `ok`, in one list wrapped under 80 columns |
+| `N notes` | what probes left out, by module |
+
 A note says what a probe left out, for example how many files a scan
-skipped. It is shown under an `ok` row too and never changes the exit code.
-The first 20 notes of a module are kept, each cut to 200 characters. If
-there were more, one further line says how many (`and N more`).
-Modules that left the config are listed above the plan, as described below.
+skipped. It never changes the exit code. The first 20 notes of a module are
+kept, each cut to 200 characters. If there were more, one further line says
+how many (`and N more`).
+
+The last line is one `anvil diff` command for all changing modules that
+have managed files. It can be run as printed: it names the config as you
+gave it, and the host with `--host` when the config has more than one.
+Several hosts get one such block each, with a blank line between two.
+
+| Flag | Report |
+|---|---|
+| `-q`, `--quiet` | the summary line and the sections `failed`, `need changes` and `to add`; of what left the config only the entries that make the exit code `3`; no hint |
+| (none) | as above |
+| `-v`, `--verbose` | also the time of the `connect` step in the summary line, a column with the time each probe took, one row per `ok` module, and on a module's row what it installs (`installs …`) |
+| `-vv` | accepted; the same as `-v` |
+
+`-q` and `-v` cannot be combined. None of them changes `--output json` or
+`ndjson`, or the exit code.
 
 Each module is probed in its own call, in plan order. When stderr is a
 terminal and the output is `human`, one live line on stderr shows how far
@@ -142,8 +190,13 @@ other step leaves a line above the live line, in the words of the plan
 10.0.0.9: caddy ... change (0.6s)
 ```
 
-When the host is done the live line is erased; those lines stay. The live
-line is at most 79 columns wide and is not fitted to a narrower terminal.
+When the host is done the live line is erased. With `check`, the lines
+above it are erased too when stdout is a terminal as well: the report that
+follows names the same modules with their reasons. When stdout goes to a
+file or a pipe they stay, as they do for `status` and `apply`. The live
+line is at most 79 columns wide and is not fitted to a narrower terminal; a
+line above it that is wider than the terminal is erased only in its last
+row.
 
 Two cases get lines instead of the live line. A terminal that cannot
 redraw a line (`TERM=dumb`, or no `TERM`) names each step when it starts
@@ -163,14 +216,17 @@ changes nothing: no colour is used. `status` and the plan an interactive
 `apply` shows first print the same; the report of `status` itself still
 says `aligned` and `drifted`.
 
-`-v`/`--verbose` adds the time each probe took to its row of the plan, and
-above the rows the `connect` step with its time:
+`-v`/`--verbose` adds the time each probe took to its row, makes every
+`ok` module a row, and names the `connect` step's time in the summary line:
 
 ```text
-== host 10.0.0.9 ==
-  connect        ok (1.9s)
-  sshd           ok (1.3s)
-  filesystem     change (56.9s)
+10.0.0.9   2 modules checked in 60s (connect 1.9s)
+
+1 needs changes
+  filesystem   56.9s   world-writable bit on files
+
+1 ok
+  sshd          1.3s
 ```
 
 ```json
@@ -230,7 +286,9 @@ config has no modules left. The suggested `rollback` names the config and host
 that were inspected; the steps are in
 [02_concepts.md](02_concepts.md#removing-a-section-versus-going-back).
 `apply --dry-run` connects nowhere and lists nothing.
-Nothing is removed:
+Nothing is removed. `check` prints the list as the section
+`N no longer in the config` of its report, with the same two lines per
+entry; the other commands print it like this:
 
 ```text
 == host 10.0.0.9 ==

@@ -115,6 +115,21 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Changed
 
+- **`check`: the human report has a new layout.** Per host it prints a
+  summary line (host, modules checked, time) and then sections, each only
+  when it has entries: `N failed`, `N need changes`, `N to add`,
+  `N no longer in the config`, `N ok` (one wrapped list) and `N notes`.
+  One line at the end names the `anvil diff` for all changing modules; it
+  was repeated under every one. The `== host … ==` header, the row per
+  `ok` module and the `installs …` lines are gone from the default
+  report. `-q`/`--quiet` (new) prints only the summary and what failed or
+  needs a change; `-v` adds the times, a row per `ok` module and the
+  `installs …` lines; `-vv` is accepted and reads as `-v`. At a terminal
+  the lines the progress bar left above itself are erased when the host is
+  done, since the report says the same. **Scripts that read the human
+  report must be adapted.** `--output json` and `ndjson`, the exit codes
+  and the reports of `apply`, `status` and `diff` are unchanged.
+
 - **`[suid]` and `[filesystem]`: the permission scans start at system
   directories, no longer at `/`.** The default of `[suid] scan_paths`
   changes from `["/"]` to `["/etc", "/usr", "/opt", "/var", "/srv",
