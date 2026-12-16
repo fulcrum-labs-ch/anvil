@@ -185,7 +185,7 @@ $ anvil check -c fresh-vps-cis.toml --only fail2ban
 203.0.113.10   1 module checked in 1s
 
 1 needs changes
-  fail2ban   /etc/fail2ban/jail.d/99-anvil.conf content, mode, or owner differs
+  ~ fail2ban   /etc/fail2ban/jail.d/99-anvil.conf content, mode, or owner differs
 
 See the file changes: anvil diff -c 'fresh-vps-cis.toml' --only fail2ban
 $ anvil diff -c fresh-vps-cis.toml --only fail2ban

@@ -121,15 +121,15 @@ entries, what needs you first:
 203.0.113.10   15 modules checked in 4s
 
 1 failed
-  auditd           probe failed: auditctl: command not found; apply changes kernel first, which may fix it
+  ! auditd           probe failed: auditctl: command not found; apply changes kernel first, which may fix it
 
 2 need changes
-  kernel           /etc/sysctl.d/99-anvil-kernel.conf content, mode, or owner differs
-  fail2ban         /etc/fail2ban/jail.d/99-anvil.conf content, mode, or owner differs
-                   ensure fail2ban service active
+  ~ kernel           /etc/sysctl.d/99-anvil-kernel.conf content, mode, or owner differs
+  ~ fail2ban         /etc/fail2ban/jail.d/99-anvil.conf content, mode, or owner differs
+                     ensure fail2ban service active
 
 1 to add
-  docker           /etc/docker/daemon.json missing
+  + docker           /etc/docker/daemon.json missing
 
 11 ok
   sudo, sshd, ssh_crypto, kernel_modules, process, suid, filesystem, journald,
@@ -156,6 +156,18 @@ module's name (`filesystem: …`) is shown without it, since the row names
 the module; JSON keeps the text as the probe printed it. The first 20 notes of a module are
 kept, each cut to 200 characters. If there were more, one further line says
 how many (`and N more`).
+
+A row that is not ok starts with a marker, so its meaning does not depend
+on colour: `!` failed, `~` change, `+` add, `-` no longer in the config.
+
+When stdout is a terminal, the report is in colour, in the manner of a
+Terraform plan: the host bold, a section's title and its module names red
+(failed), yellow (change, no longer in the config), green (add, ok) or cyan
+(notes), the times of `-v` dim and the suggested command bold. Reasons
+keep the terminal's own colour. There is no colour when stdout is a pipe or
+a file, when `TERM` is unset or `dumb`, or when `NO_COLOR` is set to
+anything but the empty string (<https://no-color.org>); `--output json` and
+`ndjson` never have any. There is no `--color` flag.
 
 The last line is one `anvil diff` command for all changing modules that
 have managed files. It can be run as printed: it names the config as you
@@ -213,8 +225,10 @@ and marks it when it ends:
 With several hosts at once (`--parallel`), a module is one whole line when
 its probe ends, and `connect` is two: `10.0.0.9: connect ...` when it
 starts, the whole line when it ends. Nothing of this is printed with
-`--output json` or `ndjson`, or when stderr is not a terminal. `NO_COLOR`
-changes nothing: no colour is used. `status` and the plan an interactive
+`--output json` or `ndjson`, or when stderr is not a terminal. The word a
+step ends in is coloured like the report (`ok` and `add` green, `change`
+yellow, `unknown` and `failed` red) under the same rule, applied to
+stderr: not with `TERM=dumb`, and not when `NO_COLOR` is set. `status` and the plan an interactive
 `apply` shows first print the same; the report of `status` itself still
 says `aligned` and `drifted`.
 
@@ -225,7 +239,7 @@ says `aligned` and `drifted`.
 10.0.0.9   2 modules checked in 60s (connect 1.9s)
 
 1 needs changes
-  filesystem   56.9s   world-writable bit on files
+  ~ filesystem   56.9s   world-writable bit on files
 
 1 ok
   sshd          1.3s

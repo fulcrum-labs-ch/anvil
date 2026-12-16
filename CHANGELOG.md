@@ -126,8 +126,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
   needs a change; `-v` adds the times, a row per `ok` module and the
   `installs …` lines; `-vv` is accepted and reads as `-v`. At a terminal
   the lines the progress bar left above itself are erased when the host is
-  done, since the report says the same. **Scripts that read the human
-  report must be adapted.** `--output json` and `ndjson`, the exit codes
+  done, since the report says the same. A row that is not ok starts with a
+  marker (`!` failed, `~` change, `+` add, `-` no longer in the config).
+  At a terminal the report and the words of the progress lines are in
+  colour (red failed, yellow change, green add and ok); never in a pipe or
+  a file, with `TERM=dumb`, or when `NO_COLOR` is set and not empty. A
+  note is shown without its module's name in front. **Scripts that read the
+  human report must be adapted.** `--output json` and `ndjson`, the exit codes
   and the reports of `apply`, `status` and `diff` are unchanged.
 
 - **`[suid]` and `[filesystem]`: the permission scans start at system

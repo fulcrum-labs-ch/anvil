@@ -1151,8 +1151,8 @@ fn check_times_each_probe_and_is_silent_without_a_terminal() {
     let (head, rows) = plain.split_once('\n').unwrap_or_else(|| panic!("{plain}"));
     assert_eq!(head, "10.0.0.9   1 module checked in Ts");
     assert!(
-        rows.starts_with("\n2 failed\n  registry   could not read the registry: ")
-            && rows.contains("\n  sshd       probe failed: "),
+        rows.starts_with("\n2 failed\n  ! registry   could not read the registry: ")
+            && rows.contains("\n  ! sshd       probe failed: "),
         "{plain}"
     );
     let out = unread("timing-unread-v", &["-v"]);
@@ -1163,10 +1163,11 @@ fn check_times_each_probe_and_is_silent_without_a_terminal() {
     let timeless: String = text
         .lines()
         .map(|l| match l.strip_prefix("  ") {
-            // A row: the name's column, eight columns of time, the text.
+            // A row: the marker and the name's column, eight columns of
+            // time, the text.
             Some(_) => {
-                assert!(l[10..18].trim_start().ends_with('s'), "{text}");
-                format!("{}{}\n", &l[..10], &l[18..])
+                assert!(l[12..20].trim_start().ends_with('s'), "{text}");
+                format!("{}{}\n", &l[..12], &l[20..])
             }
             None => format!("{}\n", l.split_once(" (connect ").map_or(l, |l| l.0)),
         })
@@ -1243,14 +1244,21 @@ fn check_reports_each_host_at_the_level_of_detail_asked_for() {
     // config has several hosts the suggested diff names the one it is for.
     let cfg = fleet_cfg();
     let run = |t: &str, args: &[&str]| {
+        // No terminal: no colour, though TERM and NO_COLOR would allow it.
         let out = Command::new(bin())
             .env("PATH", fake_ssh(t, "echo 'DRIFTED: forced'\nexit 0"))
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
             .arg("check")
             .args(args)
             .arg("-c")
             .arg(&cfg)
             .output()
             .unwrap();
+        assert!(
+            !out.stdout.contains(&0x1b) && !out.stderr.contains(&0x1b),
+            "{t}: an escape byte without a terminal"
+        );
         (
             out.status.code(),
             untimed(&String::from_utf8_lossy(&out.stdout)),
@@ -1266,7 +1274,7 @@ fn check_reports_each_host_at_the_level_of_detail_asked_for() {
         } else {
             String::new()
         };
-        format!("{host}   1 module checked in Ts\n\n1 to add\n  sshd   forced\n{hint}")
+        format!("{host}   1 module checked in Ts\n\n1 to add\n  + sshd   forced\n{hint}")
     };
     let (code, out, err) = run("levels-default", &[]);
     assert_eq!(code, Some(3), "{err}");
@@ -1290,7 +1298,7 @@ fn check_reports_each_host_at_the_level_of_detail_asked_for() {
         .unwrap_or_else(|| panic!("{verbose}"));
     assert_eq!(head, "alpha   1 module checked in Ts");
     let (_, rest) = rest
-        .split_once("s)\n\n1 to add\n  sshd  ")
+        .split_once("s)\n\n1 to add\n  + sshd  ")
         .unwrap_or_else(|| panic!("{verbose}"));
     let (took, rest) = rest
         .split_once("s   forced\n")
@@ -1371,17 +1379,17 @@ fn check_prints_the_plan_add_versus_change_from_the_registry() {
             assert_eq!(out.status.code(), Some(3), "{want}: drift exits 3");
             let stdout = String::from_utf8_lossy(&out.stdout);
             if output == "human" {
-                let title = if want == "add" {
-                    "1 to add"
+                let (title, mark) = if want == "add" {
+                    ("1 to add", '+')
                 } else {
-                    "1 needs changes"
+                    ("1 needs changes", '~')
                 };
                 // The diff hint inspects the same config; the config has
                 // one host, so it names none.
                 assert_eq!(
                     untimed(&stdout),
                     format!(
-                        "10.0.0.9   1 module checked in Ts\n\n{title}\n  sshd   forced\n\n\
+                        "10.0.0.9   1 module checked in Ts\n\n{title}\n  {mark} sshd   forced\n\n\
                          See the file changes: anvil diff -c '{}' --only sshd\n",
                         cfg.display()
                     ),
@@ -4148,7 +4156,7 @@ fn every_connecting_command_lists_what_left_the_config() {
         let (_, out, _) = run_left(&format!("left-{cmd}"), &cfg, &ids, &[cmd]);
         // check: a section of its report, up to the blank line after it.
         let (title, indent, gap) = match cmd {
-            "check" => ("\n5 no longer in the config\n", "  ", "  "),
+            "check" => ("\n5 no longer in the config\n", "  - ", "  "),
             _ => ("  no longer in the config:\n", "    ", ""),
         };
         let block = out
@@ -4285,7 +4293,7 @@ fn an_empty_plan_still_reads_the_registry() {
             "{cmd}\n{out}"
         );
         let row = match cmd {
-            "check" => "\n1 no longer in the config\n  itsaplan   app ",
+            "check" => "\n1 no longer in the config\n  - itsaplan   app ",
             _ => "    itsaplan       app ",
         };
         assert!(out.contains(row), "{cmd}\n{out}");
@@ -5079,6 +5087,9 @@ fn anvil_at_a_terminal(
     .env("ANVIL_CFG", cfg)
     .env("PATH", path)
     .env("FAKE_REGISTRY", "body")
+    // No colour, so that the words are pinned as they read; a test of the
+    // colours passes an empty NO_COLOR.
+    .env("NO_COLOR", "1")
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped());
     for (k, v) in env {
@@ -5106,10 +5117,13 @@ fn anvil_at_a_terminal(
 #[test]
 fn check_at_a_terminal_erases_the_lines_its_report_repeats() {
     let cfg = one_host_cfg(&tmpdir(), "check-tty.toml");
-    let run = |t: &str, term: &str| {
+    let run_with = |t: &str, term: &str, no_color: &str| {
         let path = registry_shim(t, "echo 'DRIFTED: forced'", REC_OK, REC_OK, "echo 'OK: x'");
-        anvil_at_a_terminal("check", &path, &cfg, "", "", &[("TERM", term)])
+        let env = [("TERM", term), ("NO_COLOR", no_color)];
+        anvil_at_a_terminal("check", &path, &cfg, "", "", &env)
     };
+    // NO_COLOR at a terminal: no colour, in the report or the progress.
+    let run = |t: &str, term: &str| run_with(t, term, "1");
     let Some((code, text)) = run("check-tty", "xterm") else {
         return;
     };
@@ -5127,7 +5141,7 @@ fn check_at_a_terminal_erases_the_lines_its_report_repeats() {
     assert!(text[..report].ends_with("\r\x1b[1A\x1b[J"), "{text}");
     assert_eq!(text.matches("\x1b[1A").count(), 1, "{text}");
     assert!(
-        text[report..].contains("\r\n\r\n1 to add\r\n  sshd   forced\r\n")
+        text[report..].contains("\r\n\r\n1 to add\r\n  + sshd   forced\r\n")
             && !text[report..].contains('\x1b'),
         "{text}"
     );
@@ -5138,7 +5152,22 @@ fn check_at_a_terminal_erases_the_lines_its_report_repeats() {
         text.contains("10.0.0.9: sshd ... add (") && !text.contains('\x1b'),
         "{text}"
     );
-    assert!(text.contains("1 to add\r\n  sshd   forced\r\n"), "{text}");
+    assert!(text.contains("1 to add\r\n  + sshd   forced\r\n"), "{text}");
+    // A terminal that takes colour, and an empty NO_COLOR: the progress
+    // word, the host, the title, the marker with the name, the command.
+    let (code, text) = run_with("check-tty-colour", "xterm", "").unwrap();
+    assert_eq!(code, Some(3), "{text}");
+    for coloured in [
+        "10.0.0.9: sshd ... \x1b[32madd\x1b[0m (",
+        "\x1b[1m10.0.0.9\x1b[0m   1 module checked in ",
+        "\x1b[1;32m1 to add\x1b[0m\r\n  \x1b[32m+ sshd\x1b[0m   forced\r\n",
+        "See the file changes: \x1b[1manvil diff -c '",
+    ] {
+        assert!(text.contains(coloured), "{coloured:?} not in {text:?}");
+    }
+    // TERM=dumb outranks it.
+    let (_, text) = run_with("check-tty-dumb-colour", "dumb", "").unwrap();
+    assert!(!text.contains('\x1b'), "{text:?}");
 }
 
 #[test]
@@ -5744,7 +5773,7 @@ fn every_connecting_command_lists_an_item_the_config_dropped() {
         let (title, row) = match cmd {
             "check" => (
                 "\n2 no longer in the config\n",
-                "  containers compose:old   app ",
+                "  - containers compose:old   app ",
             ),
             _ => ("no longer in the config:", "containers compose:old app"),
         };
