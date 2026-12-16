@@ -14,7 +14,7 @@
 //!   any address outside [`TAILNET_RANGES`].
 //! - `client_auth` sites ask for client certificates signed by the embedded
 //!   CA; a request without one (or not in `allowed_fingerprints`) gets 403
-//!   unless its path is in `open_paths`.
+//!   unless its path is in `open_paths` or it is a CORS preflight.
 //! - `tls = "tailscale"` sites get their cert from tailscaled, which a
 //!   drop-in permits for the caddy user (`TS_PERMIT_CERT_UID`).
 //! - `tls = "dns"` sites need a DNS-provider module the packaged Caddy lacks:
@@ -455,6 +455,10 @@ impl CaddyModule {
         } else {
             m.push_str(&format!("\t\tnot vars {CLIENT_FP} {}\n", allowed.join(" ")));
         }
+        // CORS preflights come without the certificate (browsers send none),
+        // carry no credentials and only fetch the CORS headers: let them pass,
+        // or a cross-origin page (an admin console) can never call the site.
+        m.push_str("\t\tnot {\n\t\t\tmethod OPTIONS\n\t\t\theader Access-Control-Request-Method *\n\t\t}\n");
         m.push_str("\t}\n");
         m
     }
@@ -2227,6 +2231,32 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
             NO_CERT_FINGERPRINT,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn cors_preflights_pass_the_gate_without_a_cert() {
+        // Browsers send a CORS preflight without the client certificate; a 403
+        // there blocks every cross-origin call (a console on another origin).
+        // The real request after it still needs the certificate.
+        let preflight = "\t\tnot {\n\t\t\tmethod OPTIONS\n\
+                         \t\t\theader Access-Control-Request-Method *\n\t\t}\n\t}\n";
+        for (open, fps) in [
+            (&["/health"][..], &[][..]),
+            (&[][..], &[FP][..]),
+            (&["/x"][..], &[FP][..]),
+        ] {
+            let b = site_block(&module(gated(open, fps)).caddyfile(), "git.example.com");
+            assert!(b.contains(preflight), "{b}");
+        }
+        // No allowed certificate at all stays closed, preflights included.
+        let shut = |c: &mut CaddySection| {
+            gated(&["/health"], &[])(c);
+            if let Some(a) = c.sites[0].client_auth.as_mut() {
+                a.allowed_fingerprints = Some(vec![]);
+            }
+        };
+        let b = site_block(&module(shut).caddyfile(), "git.example.com");
+        assert!(!b.contains("method OPTIONS"), "{b}");
     }
 
     #[test]

@@ -187,6 +187,12 @@ allowed_fingerprints = ["sha256:…alice-laptop", "sha256:…bob-laptop"]
 `anvil diff`, then `anvil apply`. Add each new device's fingerprint the
 same way.
 
+CORS preflights (`OPTIONS` with `Access-Control-Request-Method`) pass the
+gate without a certificate: browsers never send one on a preflight, and the
+console calls the API from another origin. The request that follows still
+needs the certificate. On a site without `open_paths` the handshake itself
+requires a certificate, so a console must not call such a site cross-origin.
+
 In FerrisKey, for the gate to hold:
 
 - Direct access grants (password grant) **off** on every client.
