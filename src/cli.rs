@@ -337,9 +337,13 @@ pub struct CheckArgs {
     /// Config file to read (TOML).
     #[arg(short, long, default_value = DEFAULT_CONFIG)]
     pub config: PathBuf,
-    /// Also show the time each module's probe took.
-    #[arg(short, long)]
-    pub verbose: bool,
+    /// Also one row per ok module, the time each probe took and what a
+    /// module installs. `-vv` is accepted and shows the same.
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+    /// Only the summary line and what failed or needs changes.
+    #[arg(short, long, conflicts_with = "verbose")]
+    pub quiet: bool,
     /// Output format: human, json, or ndjson (one object per line).
     #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
     pub output: OutputFormat,
@@ -1604,6 +1608,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             args.timeout,
             Some(&in_config),
             progress_at(args.output, args.parallel, hosts.len()),
+            false,
         );
         let installs = installs_of(&modules);
         let diffable = diffable(&modules);
@@ -1661,7 +1666,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
         .count();
     if let Some(plans) = &plans {
         for ((host, left), rows) in hosts.iter().zip(&lefts).zip(plans) {
-            eprint!("{}", plan_text(&host.address, Some(left), rows, None));
+            eprint!("{}", plan_text(&host.address, Some(left), rows));
         }
     }
     let removable_apps: usize = pending.iter().map(|(_, a)| a.len()).sum();
@@ -2262,33 +2267,21 @@ fn left_text(left: &std::result::Result<Vec<Left>, String>) -> String {
     s
 }
 
-/// One host's plan as `check` prints it and an interactive `apply` shows it
-/// before its question (#52): what left the config, then one row per module.
+/// One host's plan as an interactive `apply` shows it before its question
+/// (#52): what left the config, then one row per module. `check` prints
+/// the same rows as a report ([`check_text`]).
 fn plan_text(
     host: &str,
     left: Option<&std::result::Result<Vec<Left>, String>>,
     rows: &[PlanRow],
-    connect: Option<Duration>,
 ) -> String {
     let mut s = format!("== host {host} ==\n");
-    // The time the connection and the registry read took (`check -v`).
-    if let Some(took) = connect {
-        let status = connect_status(left.is_none_or(|l| l.is_ok()));
-        s.push_str(&format!(
-            "  {:<14} {status} ({})\n",
-            "connect",
-            fmt_secs(took)
-        ));
-    }
     if let Some(l) = left {
         s.push_str(&left_text(l));
     }
     for row in rows {
-        let took = row
-            .took
-            .map_or(String::new(), |t| format!(" ({})", fmt_secs(t)));
-        s.push_str(&format!("  {:<14} {}{took}\n", row.module, row.action));
-        for d in &row.details {
+        s.push_str(&format!("  {:<14} {}\n", row.module, row.action));
+        for d in row.details() {
             s.push_str(&format!("      - {d}\n"));
         }
     }
@@ -2313,8 +2306,10 @@ fn unprobed_row(id: &str) -> PlanRow {
     PlanRow {
         module: id.to_string(),
         action: "apply",
-        details: vec!["not probed (--no-check)".into()],
-        took: None,
+        reasons: vec!["not probed (--no-check)".into()],
+        notes: Vec::new(),
+        installs: Vec::new(),
+        hint: None,
     }
 }
 
@@ -2429,6 +2424,9 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         args.timeout,
         Some(&InConfig::of(&plan, &args.config)),
         progress_at(args.output, args.parallel, hosts.len()),
+        // The report says again what the lines above the live line said;
+        // piped elsewhere, it does not show here and they stay.
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
     );
     nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
@@ -2454,28 +2452,39 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
     let plans: Vec<Vec<PlanRow>> = results
         .iter()
         .map(|h| {
-            let mut rows = plan_rows(
+            plan_rows(
                 &h.modules,
                 h.recorded.as_ref(),
                 &installs,
                 &diffable,
                 &diff_target(&args.config, &h.host),
-            );
-            if args.verbose {
-                for (row, took) in rows.iter_mut().zip(&h.times) {
-                    row.took = Some(*took);
-                }
-            }
-            rows
+            )
         })
         .collect();
 
     if args.output == OutputFormat::Human {
-        for (h, rows) in results.iter().zip(&plans) {
-            // What apply would do with each module (#52).
-            let connect = h.connect.filter(|_| args.verbose);
-            print!("{}", plan_text(&h.host, h.left.as_ref(), rows, connect));
-        }
+        let detail = detail(args.quiet, args.verbose);
+        // A config with one host needs no `--host` in the suggested diff.
+        let several = cfg.hosts().len() > 1;
+        let reports: Vec<(HostReport, Option<String>)> = results
+            .iter()
+            .zip(&plans)
+            .map(|(h, rows)| {
+                let report = HostReport {
+                    host: &h.host,
+                    left: h.left.as_ref(),
+                    rows,
+                    times: &h.times,
+                    connect: h.connect,
+                };
+                let host = several.then_some(h.host.as_str());
+                (report, diff_hint(&args.config, rows, host))
+            })
+            .collect();
+        // What apply would do with each module (#52).
+        // Colour only for a person at a terminal: a pipe or a file gets none.
+        let colour = std::io::IsTerminal::is_terminal(&std::io::stdout()) && colour_env();
+        print!("{}", check_report(&reports, detail, colour));
     } else {
         let docs: Vec<serde_json::Value> = results
             .iter()
@@ -2514,10 +2523,27 @@ struct PlanRow {
     module: String,
     /// `add`, `change`, `ok` or `unknown`; `apply` for one not probed.
     action: &'static str,
-    /// Lines shown under the row: the probe's reasons, then hints.
-    details: Vec<String>,
-    /// The time its probe took, when it is to be shown (`check -v`).
-    took: Option<Duration>,
+    /// Why: the probe's reasons, or how it failed.
+    reasons: Vec<String>,
+    /// What the probe left out (its `NOTE:` lines), made inert.
+    notes: Vec<String>,
+    /// What the module installs: a fact, no finding.
+    installs: Vec<String>,
+    /// For a changing module with files `diff` can show: where to see them.
+    hint: Option<String>,
+}
+
+impl PlanRow {
+    /// The lines the plan of `apply` shows under the row.
+    fn details(&self) -> Vec<String> {
+        let mut d = self.reasons.clone();
+        d.extend(self.notes.iter().map(|n| format!("note: {n}")));
+        if !self.installs.is_empty() {
+            d.push(format!("installs {}", self.installs.join(", ")));
+        }
+        d.extend(self.hint.clone());
+        d
+    }
 }
 
 /// The plan's word for one probe outcome, also in the progress lines:
@@ -2554,7 +2580,7 @@ fn plan_rows(
         .iter()
         .map(|(id, outcome)| {
             let action = plan_action(id, outcome, recorded);
-            let mut details = match outcome {
+            let reasons = match outcome {
                 ProbeOutcome::Aligned(_) => Vec::new(),
                 ProbeOutcome::Drifted(reasons, _) => {
                     reasons.iter().map(|r| inert(r, 200)).collect()
@@ -2567,30 +2593,363 @@ fn plan_rows(
                     vec![format!("probe failed: {}{after}", inert(e, 200))]
                 }
             };
-            // What the probe left out: host text, shown also under `ok`.
-            details.extend(
-                outcome
-                    .notes()
-                    .iter()
-                    .map(|n| format!("note: {}", inert(n, NOTE_CHARS))),
-            );
-            if let Some(i) = installs.get(*id) {
-                details.push(format!("installs {}", i.join(", ")));
-            }
+            let mut hint = None;
             if matches!(action, "add" | "change") {
                 changing = Some(id);
                 if diffable.contains(id) {
-                    details.push(format!("file contents: anvil diff --only {id}{target}"));
+                    hint = Some(format!("file contents: anvil diff --only {id}{target}"));
                 }
             }
             PlanRow {
                 module: id.to_string(),
                 action,
-                details,
-                took: None,
+                reasons,
+                // What the probe left out: host text, shown also under `ok`.
+                notes: outcome
+                    .notes()
+                    .iter()
+                    .map(|n| inert(n, NOTE_CHARS))
+                    .collect(),
+                installs: installs.get(*id).cloned().unwrap_or_default(),
+                hint,
             }
         })
         .collect()
+}
+
+/// How much of its report `check` prints: `-q`, the default, `-v`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Detail {
+    Quiet,
+    Normal,
+    Verbose,
+}
+
+/// `-vv` reads as `-v`: a probe's result keeps the texts of its
+/// `DRIFTED:` lines only, so there is no state of every item to show.
+fn detail(quiet: bool, verbose: u8) -> Detail {
+    match (quiet, verbose) {
+        (true, _) => Detail::Quiet,
+        (false, 0) => Detail::Normal,
+        (false, _) => Detail::Verbose,
+    }
+}
+
+/// The widest line of the report's list of ok modules.
+const REPORT_COLUMNS: usize = 79;
+
+/// `n` of something, in its singular (`one`) or plural (`many`) wording.
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Whether a terminal that is being written to gets colour: not one that
+/// cannot take it (no `TERM`, or `dumb`), and not when `NO_COLOR` is set
+/// to anything but the empty string (https://no-color.org).
+fn colour_ok(term: Option<&str>, no_color: Option<&str>) -> bool {
+    !matches!(term, None | Some("" | "dumb")) && no_color.is_none_or(str::is_empty)
+}
+
+/// [`colour_ok`] for this process.
+fn colour_env() -> bool {
+    let var = |name| std::env::var(name).ok();
+    colour_ok(var("TERM").as_deref(), var("NO_COLOR").as_deref())
+}
+
+/// `text` in an SGR style (`1;31`: bold red) when `on`, else as it is. Only
+/// the 8 basic colours, bold and dim: readable in every terminal theme.
+fn paint(on: bool, sgr: &str, text: &str) -> String {
+    if on {
+        format!("\x1b[{sgr}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+const RED: &str = "31";
+const GREEN: &str = "32";
+const YELLOW: &str = "33";
+const CYAN: &str = "36";
+const BOLD: &str = "1";
+const DIM: &str = "2";
+
+/// The colour of a step's or plan row's word.
+fn word_colour(word: &str) -> &'static str {
+    match word {
+        "ok" | "add" => GREEN,
+        "change" => YELLOW,
+        _ => RED,
+    }
+}
+
+/// `items` separated by commas, in lines of `width` characters at most,
+/// each indented by two spaces; with `on`, every item in `colour`.
+fn wrap_list(items: &[&str], width: usize, on: bool, colour: &str) -> String {
+    // A line and the characters of it that show.
+    let mut lines: Vec<(String, usize)> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let comma = if i + 1 < items.len() { "," } else { "" };
+        let len = item.chars().count() + comma.len();
+        let shown = format!("{}{comma}", paint(on, colour, item));
+        match lines.last_mut() {
+            Some((l, n)) if *n + len < width => {
+                l.push_str(&format!(" {shown}"));
+                *n += 1 + len;
+            }
+            _ => lines.push((format!("  {shown}"), 2 + len)),
+        }
+    }
+    lines.iter().map(|(l, _)| format!("{l}\n")).collect()
+}
+
+/// A kind of report row: the marker in front of its name (none for a row
+/// that changes nothing) and its colour. The marker says the same without
+/// colour.
+type Kind = (&'static str, &'static str);
+const FAILED: Kind = ("!", RED);
+const CHANGE: Kind = ("~", YELLOW);
+const ADD: Kind = ("+", GREEN);
+const LEFT: Kind = ("-", YELLOW);
+const OK: Kind = ("", GREEN);
+const NOTE: Kind = ("", CYAN);
+
+/// A row's marker and name, and the columns they take with a name column
+/// `w` wide: the same with and without a marker, so that the texts of all
+/// sections start in one column.
+fn row_name((mark, _): Kind, name: &str, w: usize) -> (String, usize) {
+    let lead = if mark.is_empty() {
+        name.to_string()
+    } else {
+        format!("{mark} {name}")
+    };
+    (lead, w + 2)
+}
+
+/// One row of a report section: a name in a column `w` wide, its time when
+/// there is one to show, then `lines`, the first beside the name.
+fn report_row(
+    w: usize,
+    kind: Kind,
+    name: &str,
+    took: Option<Duration>,
+    lines: &[String],
+    on: bool,
+) -> String {
+    let (lead, cell) = row_name(kind, name, w);
+    let mut head = format!("  {}", paint(on, kind.1, &lead));
+    let mut width = 2 + lead.chars().count();
+    if took.is_some() || !lines.is_empty() {
+        head.push_str(&" ".repeat((2 + cell).saturating_sub(width)));
+        width = width.max(2 + cell);
+    }
+    if let Some(t) = took {
+        let time = format!("  {:>6}", fmt_secs(t));
+        width += time.chars().count();
+        head.push_str(&paint(on, DIM, &time));
+    }
+    if lines.is_empty() {
+        return format!("{head}\n");
+    }
+    let pad = " ".repeat(width);
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{}   {l}\n", if i == 0 { &head } else { &pad }))
+        .collect()
+}
+
+/// The command of the one hint under a host's report: the `diff` that shows
+/// the files of every changing module, runnable as printed. `host` only when
+/// the config has several; `config` as the operator gave it.
+fn diff_hint(config: &Path, rows: &[PlanRow], host: Option<&str>) -> Option<String> {
+    let ids: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.hint.is_some())
+        .map(|r| r.module.as_str())
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let host = host.map_or(String::new(), |h| {
+        format!(" --host {}", crate::escape::shell_escape(h))
+    });
+    // Module ids are letters, digits, `_`, `-` and `:`: nothing to escape.
+    Some(format!(
+        "anvil diff -c {} --only {}{host}",
+        crate::escape::shell_escape(&config.to_string_lossy()),
+        ids.join(",")
+    ))
+}
+
+/// What `check` found on one host, for [`check_text`]. `times` are the
+/// probes' times, in the order of `rows`.
+struct HostReport<'a> {
+    host: &'a str,
+    left: Option<&'a std::result::Result<Vec<Left>, String>>,
+    rows: &'a [PlanRow],
+    times: &'a [Duration],
+    connect: Option<Duration>,
+}
+
+/// One host's report as `check` prints it: a summary line, then a section
+/// for each kind of result that occurred, what needs the operator first.
+/// `hint` is the command of [`diff_hint`]. With `on`, in colour.
+fn check_text(h: &HostReport, detail: Detail, hint: Option<String>, on: bool) -> String {
+    let verbose = detail == Detail::Verbose;
+    let quiet = detail == Detail::Quiet;
+    // `-q` keeps of what left the config only what makes the exit code 3.
+    let lefts: Vec<&Left> = match h.left {
+        Some(Ok(l)) => l.iter().filter(|e| !quiet || left_drifts(e)).collect(),
+        _ => Vec::new(),
+    };
+    let unread = match h.left {
+        Some(Err(e)) => Some(e),
+        _ => None,
+    };
+    let w = h
+        .rows
+        .iter()
+        .map(|r| r.module.as_str())
+        .chain(lefts.iter().map(|e| e.module.as_str()))
+        .chain(unread.map(|_| "registry"))
+        .map(|name| name.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let total = h.connect.unwrap_or_default() + h.times.iter().sum::<Duration>();
+    let mut s = format!(
+        "{}   {} checked in {}s",
+        paint(on, BOLD, h.host),
+        counted(h.rows.len(), "module", "modules"),
+        total.as_secs()
+    );
+    // The time the connection and the registry read took.
+    if let Some(c) = h.connect.filter(|_| verbose) {
+        s.push_str(&format!(" (connect {})", fmt_secs(c)));
+    }
+    s.push('\n');
+
+    let with = |action: &str, kind: Kind| -> Vec<String> {
+        h.rows
+            .iter()
+            .zip(h.times)
+            .filter(|(r, _)| r.action == action)
+            .map(|(r, t)| {
+                let mut lines = r.reasons.clone();
+                if verbose && !r.installs.is_empty() {
+                    lines.push(format!("installs {}", r.installs.join(", ")));
+                }
+                report_row(w, kind, &r.module, verbose.then_some(*t), &lines, on)
+            })
+            .collect()
+    };
+    // A title in bold and its rows' colour; the notes' title is not bold.
+    let mut section = |title: String, kind: Kind, rows: &[String]| {
+        if !rows.is_empty() {
+            let style = match kind.1 {
+                CYAN => CYAN.to_string(),
+                colour => format!("{BOLD};{colour}"),
+            };
+            s.push_str(&format!(
+                "\n{}\n{}",
+                paint(on, &style, &title),
+                rows.concat()
+            ));
+        }
+    };
+
+    let mut failed: Vec<String> = unread
+        .iter()
+        .map(|e| {
+            let line = format!("could not read the registry: {}", inert(e, 200));
+            let took = h.connect.filter(|_| verbose);
+            report_row(w, FAILED, "registry", took, &[line], on)
+        })
+        .collect();
+    failed.extend(with("unknown", FAILED));
+    section(format!("{} failed", failed.len()), FAILED, &failed);
+    let change = with("change", CHANGE);
+    section(
+        counted(change.len(), "needs changes", "need changes"),
+        CHANGE,
+        &change,
+    );
+    // Not recorded on this host: the next apply is the module's first here.
+    let add = with("add", ADD);
+    section(format!("{} to add", add.len()), ADD, &add);
+    let left: Vec<String> = lefts
+        .iter()
+        .map(|e| {
+            let (lead, cell) = row_name(LEFT, &e.module, w);
+            let fill = " ".repeat(cell.saturating_sub(lead.chars().count()));
+            format!(
+                "  {}{fill}   {:<11} {}\n  {:<cell$}   {:<11} {}\n",
+                paint(on, LEFT.1, &lead),
+                e.class,
+                e.origin,
+                "",
+                "",
+                e.todo
+            )
+        })
+        .collect();
+    section(
+        format!("{} no longer in the config", left.len()),
+        LEFT,
+        &left,
+    );
+    if quiet {
+        return s;
+    }
+
+    let ok = if verbose {
+        with("ok", OK)
+    } else {
+        let ids: Vec<&str> = h
+            .rows
+            .iter()
+            .filter(|r| r.action == "ok")
+            .map(|r| r.module.as_str())
+            .collect();
+        // One entry: a section is its title and its rows.
+        Vec::from_iter((!ids.is_empty()).then(|| wrap_list(&ids, REPORT_COLUMNS, on, OK.1)))
+    };
+    let oks = h.rows.iter().filter(|r| r.action == "ok").count();
+    section(format!("{oks} ok"), OK, &ok);
+    let noted: Vec<String> = h
+        .rows
+        .iter()
+        .filter(|r| !r.notes.is_empty())
+        .map(|r| {
+            // A module's note names the module first; the row does already.
+            let own = format!("{}: ", r.module);
+            let notes: Vec<String> = r
+                .notes
+                .iter()
+                .map(|n| n.strip_prefix(&own).unwrap_or(n).to_string())
+                .collect();
+            report_row(w, NOTE, &r.module, None, &notes, on)
+        })
+        .collect();
+    let notes = h.rows.iter().map(|r| r.notes.len()).sum();
+    section(counted(notes, "note", "notes"), NOTE, &noted);
+    if let Some(hint) = hint {
+        s.push_str(&format!(
+            "\nSee the file changes: {}\n",
+            paint(on, BOLD, &hint)
+        ));
+    }
+    s
+}
+
+/// The whole report of `check`: one block per host with its hint, a blank
+/// line between two.
+fn check_report(hosts: &[(HostReport, Option<String>)], detail: Detail, on: bool) -> String {
+    let blocks: Vec<String> = hosts
+        .iter()
+        .map(|(h, hint)| check_text(h, detail, hint.clone(), on))
+        .collect();
+    blocks.join("\n")
 }
 
 /// `check` exit code: a probe failure (1) outranks drift (3), so callers can
@@ -2888,6 +3247,13 @@ struct Steps<'a> {
     /// the live line holds this lock, so two writes never mix.
     now: Mutex<(usize, String, Instant)>,
     say: &'a (dyn Fn(&str) + Sync),
+    /// Whether the lines left above the live line go with it when the host
+    /// is done: the report that follows says the same again.
+    clean: bool,
+    /// The lines left above the live line.
+    kept: AtomicUsize,
+    /// Whether the word a step ends in is coloured.
+    colour: bool,
 }
 
 impl<'a> Steps<'a> {
@@ -2905,6 +3271,9 @@ impl<'a> Steps<'a> {
             began,
             now: Mutex::new((0, String::new(), began)),
             say,
+            clean: false,
+            kept: AtomicUsize::new(0),
+            colour: false,
         }
     }
 
@@ -2947,13 +3316,15 @@ impl<'a> Steps<'a> {
         let result = run();
         let took = began.elapsed();
         let word = word(&result);
-        let end = format!("{word} ({})\n", fmt_secs(took));
+        let shown = paint(self.colour, word_colour(word), word);
+        let end = format!("{shown} ({})\n", fmt_secs(took));
         match self.mode {
             Some(Progress::Bar) => {
                 if let Ok(mut now) = self.now.lock() {
                     now.0 += 1;
                 }
                 if word != "ok" {
+                    self.kept.fetch_add(1, Ordering::Relaxed);
                     self.draw(&(start + &end));
                 }
             }
@@ -2983,8 +3354,19 @@ impl<'a> Steps<'a> {
             drop(stop);
             result
         });
-        (self.say)(ERASE);
+        let kept = self.kept.load(Ordering::Relaxed);
+        (self.say)(&erase_with(if self.clean { kept } else { 0 }));
         result
+    }
+}
+
+/// Erases the live line and the `lines` left above it.
+// shortcut: a line left above that is wider than the terminal wraps, and
+// its upper rows stay; read the real width once that must work.
+fn erase_with(lines: usize) -> String {
+    match lines {
+        0 => ERASE.to_string(),
+        n => format!("\r\x1b[{n}A\x1b[J"),
     }
 }
 
@@ -3046,6 +3428,7 @@ fn probe_fleet(
     timeout: Option<u64>,
     plan: Option<&InConfig>,
     progress: Option<Progress>,
+    clean: bool,
 ) -> Vec<HostStatus> {
     let probes: Vec<(&'static str, String, bool)> = mods
         .iter()
@@ -3057,7 +3440,11 @@ fn probe_fleet(
     let timeout = timeout.map(Duration::from_secs);
     fanout(hosts, parallel, |host| {
         let total = plan.iter().count() + probes.len();
-        let steps = Steps::new(&host.address, progress, total, &to_stderr);
+        let mut steps = Steps::new(&host.address, progress, total, &to_stderr);
+        steps.clean = clean;
+        // Progress is shown only at a terminal, in the human format.
+        steps.colour = progress.is_some() && colour_env();
+        let steps = steps;
         steps.run(|| {
             let (registry, connect) = plan
                 .map(|c| connect_step(&steps, || read_registry(host, c, timeout)))
@@ -3098,6 +3485,7 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
         args.timeout,
         Some(&InConfig::of(&plan, &args.config)),
         progress_at(args.output, args.parallel, hosts.len()),
+        false,
     );
     nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
@@ -4550,7 +4938,15 @@ fn cmd_report(args: ReportArgs) -> Result<i32> {
     let mut failures = 0;
     if args.check {
         let hosts = args.host_filter.select(&cfg.hosts())?;
-        let results = probe_fleet(&hosts, &selected(&plan, &[]), 1, args.timeout, None, None);
+        let results = probe_fleet(
+            &hosts,
+            &selected(&plan, &[]),
+            1,
+            args.timeout,
+            None,
+            None,
+            false,
+        );
         for (i, m) in plan.modules.iter().enumerate() {
             let outcomes = || results.iter().map(|h| &h.modules[i].1);
             let state = if outcomes().any(|o| matches!(o, ProbeOutcome::Failed(_))) {
@@ -5895,7 +6291,7 @@ mod tests {
             " -c c.toml --host h",
         )
         .into_iter()
-        .map(|r| (r.module, r.action, r.details))
+        .map(|r| (r.module.clone(), r.action, r.details()))
         .collect()
     }
 
@@ -5938,25 +6334,27 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_reads_the_same_in_check_and_apply() {
+    fn the_plan_apply_shows_reads_as_before() {
         let rows = vec![
             PlanRow {
                 module: "sshd".into(),
                 action: "change",
-                details: vec!["a".into(), "b".into()],
-                took: None,
+                reasons: vec!["a".into(), "b".into()],
+                notes: Vec::new(),
+                installs: Vec::new(),
+                hint: None,
             },
             super::unprobed_row("kernel"),
         ];
         let left: std::result::Result<Vec<Left>, String> = Err("no\u{7}pe".into());
         assert_eq!(
-            super::plan_text("h1", Some(&left), &rows, None),
+            super::plan_text("h1", Some(&left), &rows),
             "== host h1 ==\n  registry       failed: could not read the registry: no?pe\n  \
              sshd           change\n      - a\n      - b\n  kernel         apply\n      \
              - not probed (--no-check)\n"
         );
         assert_eq!(
-            super::plan_text("h1", None, &[], None),
+            super::plan_text("h1", None, &[]),
             "== host h1 ==\n  (no implemented modules selected)\n"
         );
         let one = Ok(lc(&[], &[listed("kernel")], ""));
@@ -5973,29 +6371,539 @@ mod tests {
         );
     }
 
+    fn prow(module: &str, action: &'static str, reasons: &[&str]) -> PlanRow {
+        PlanRow {
+            module: module.into(),
+            action,
+            reasons: reasons.iter().map(|r| r.to_string()).collect(),
+            notes: Vec::new(),
+            installs: Vec::new(),
+            hint: None,
+        }
+    }
+
+    fn ms(n: &[u64]) -> Vec<Duration> {
+        n.iter().map(|n| Duration::from_millis(*n)).collect()
+    }
+
     #[test]
-    fn a_plan_row_shows_its_probe_time_when_it_has_one() {
-        let mut row = super::unprobed_row("filesystem");
-        row.details.clear();
-        row.took = Some(Duration::from_millis(56_940));
+    fn check_reports_a_host_with_nothing_to_change() {
+        use super::Detail::{Normal, Quiet, Verbose};
+        let rows = [prow("sshd", "ok", &[]), prow("kernel", "ok", &[])];
+        let times = ms(&[1_250, 300]);
+        let left = Ok(Vec::new());
+        let h = super::HostReport {
+            host: "h1",
+            left: Some(&left),
+            rows: &rows,
+            times: &times,
+            connect: Some(Duration::from_millis(1_940)),
+        };
         assert_eq!(
-            super::plan_text("h1", None, &[row], None),
-            "== host h1 ==\n  filesystem     apply (56.9s)\n"
-        );
-        // The connection's time, when it is to be shown: above everything.
-        let took = Some(Duration::from_millis(1_940));
-        assert_eq!(
-            super::plan_text("h1", Some(&Ok(Vec::new())), &[], took),
-            "== host h1 ==\n  connect        ok (1.9s)\n  (no implemented modules selected)\n"
+            super::check_text(&h, Normal, None, false),
+            "h1   2 modules checked in 3s\n\n2 ok\n  sshd, kernel\n"
         );
         assert_eq!(
-            super::plan_text("h1", Some(&Err("no".into())), &[], took),
-            "== host h1 ==\n  connect        failed (1.9s)\n  registry       failed: could \
-             not read the registry: no\n  (no implemented modules selected)\n"
+            super::check_text(&h, Quiet, None, false),
+            "h1   2 modules checked in 3s\n"
         );
+        assert_eq!(
+            super::check_text(&h, Verbose, None, false),
+            "h1   2 modules checked in 3s (connect 1.9s)\n\n2 ok\n  sshd        1.2s\n  kernel      0.3s\n"
+        );
+        // No module selected, and no registry read: the summary alone.
+        let none = super::HostReport {
+            host: "h1",
+            left: None,
+            rows: &[],
+            times: &[],
+            connect: None,
+        };
+        for detail in [Quiet, Normal, Verbose] {
+            assert_eq!(
+                super::check_text(&none, detail, None, false),
+                "h1   0 modules checked in 0s\n"
+            );
+        }
         assert_eq!(super::fmt_secs(Duration::from_millis(1250)), "1.2s");
         assert_eq!(super::fmt_secs(Duration::ZERO), "0.0s");
         assert_eq!(super::secs_ms(Duration::from_micros(56_912_345)), 56.912);
+    }
+
+    #[test]
+    fn check_reports_only_failures() {
+        use super::Detail::{Normal, Quiet, Verbose};
+        let rows = [prow("sshd", "unknown", &["probe failed: boom"])];
+        let times = ms(&[100]);
+        let left: std::result::Result<Vec<Left>, String> = Err("no\u{7}pe".into());
+        let h = super::HostReport {
+            host: "h1",
+            left: Some(&left),
+            rows: &rows,
+            times: &times,
+            connect: Some(Duration::from_millis(1_940)),
+        };
+        let plain = "h1   1 module checked in 2s\n\n2 failed\n  \
+                     ! registry   could not read the registry: no?pe\n  \
+                     ! sshd       probe failed: boom\n";
+        assert_eq!(super::check_text(&h, Normal, None, false), plain);
+        assert_eq!(super::check_text(&h, Quiet, None, false), plain);
+        // -v: the registry row carries the time of the step that read it.
+        assert_eq!(
+            super::check_text(&h, Verbose, None, false),
+            "h1   1 module checked in 2s (connect 1.9s)\n\n2 failed\n  \
+             ! registry    1.9s   could not read the registry: no?pe\n  \
+             ! sshd        0.1s   probe failed: boom\n"
+        );
+    }
+
+    #[test]
+    fn check_reports_every_section_at_each_level_of_detail() {
+        use super::Detail::{Normal, Quiet, Verbose};
+        let mut rows = vec![
+            prow(
+                "caddy",
+                "change",
+                &["caddy runs the Caddyfile on disk", "second reason"],
+            ),
+            prow("docker", "add", &["not installed"]),
+            prow(
+                "vector",
+                "unknown",
+                &["probe failed: x; apply changes docker first, which may fix it"],
+            ),
+            prow("filesystem", "ok", &[]),
+            prow("github_runner", "ok", &[]),
+            prow("sshd", "ok", &[]),
+        ];
+        rows[0].installs = vec!["Caddy".into(), "xcaddy".into()];
+        // As modules print them: the module's name first. Another module's
+        // name, or the same name without the colon and space, is text.
+        rows[3].notes = vec![
+            "filesystem: 1 home(s) not checked".into(),
+            "and 1 more".into(),
+        ];
+        rows[4].installs = vec!["Docker (rootless)".into()];
+        rows[5].notes = vec!["filesystem: n".into(), "sshd:x".into()];
+        let times = ms(&[400, 200, 100, 56_940, 1_000, 0]);
+        let mut left = lc(&[], &[listed("itsaplan"), listed("kernel")], "");
+        assert_eq!((left[0].action, left[1].action), ("remove", "keep"));
+        for (e, todo) in left.iter_mut().zip(["to remove it: A", "left in place: B"]) {
+            (e.origin, e.todo) = ("applied then".into(), todo.into());
+        }
+        let left = Ok(left);
+        let h = super::HostReport {
+            host: "h1",
+            left: Some(&left),
+            rows: &rows,
+            times: &times,
+            connect: Some(Duration::from_millis(1_500)),
+        };
+        let hint = || Some("anvil diff -c 'c.toml' --only caddy".to_string());
+
+        assert_eq!(
+            super::check_text(&h, Normal, hint(), false),
+            "\
+h1   6 modules checked in 60s
+
+1 failed
+  ! vector          probe failed: x; apply changes docker first, which may fix it
+
+1 needs changes
+  ~ caddy           caddy runs the Caddyfile on disk
+                    second reason
+
+1 to add
+  + docker          not installed
+
+2 no longer in the config
+  - itsaplan        app         applied then
+                                to remove it: A
+  - kernel          hardening   applied then
+                                left in place: B
+
+3 ok
+  filesystem, github_runner, sshd
+
+4 notes
+  filesystem        1 home(s) not checked
+                    and 1 more
+  sshd              filesystem: n
+                    sshd:x
+
+See the file changes: anvil diff -c 'c.toml' --only caddy
+"
+        );
+        // -q: what failed or needs a change, and of what left the config
+        // only what makes the exit code 3. No hint.
+        assert_eq!(
+            super::check_text(&h, Quiet, hint(), false),
+            "\
+h1   6 modules checked in 60s
+
+1 failed
+  ! vector          probe failed: x; apply changes docker first, which may fix it
+
+1 needs changes
+  ~ caddy           caddy runs the Caddyfile on disk
+                    second reason
+
+1 to add
+  + docker          not installed
+
+1 no longer in the config
+  - itsaplan        app         applied then
+                                to remove it: A
+"
+        );
+        // -v: every module a row with its time, and what it installs.
+        assert_eq!(
+            super::check_text(&h, Verbose, hint(), false),
+            "\
+h1   6 modules checked in 60s (connect 1.5s)
+
+1 failed
+  ! vector           0.1s   probe failed: x; apply changes docker first, which may fix it
+
+1 needs changes
+  ~ caddy            0.4s   caddy runs the Caddyfile on disk
+                            second reason
+                            installs Caddy, xcaddy
+
+1 to add
+  + docker           0.2s   not installed
+
+2 no longer in the config
+  - itsaplan        app         applied then
+                                to remove it: A
+  - kernel          hardening   applied then
+                                left in place: B
+
+3 ok
+  filesystem        56.9s
+  github_runner      1.0s   installs Docker (rootless)
+  sshd               0.0s
+
+4 notes
+  filesystem        1 home(s) not checked
+                    and 1 more
+  sshd              filesystem: n
+                    sshd:x
+
+See the file changes: anvil diff -c 'c.toml' --only caddy
+"
+        );
+
+        // Two that need changes, one note: the titles count.
+        let mut two = vec![
+            prow("sshd", "change", &["a"]),
+            prow("kernel", "change", &["b"]),
+        ];
+        two[1].notes = vec!["n".into()];
+        let h = super::HostReport {
+            host: "h1",
+            left: None,
+            rows: &two,
+            times: &ms(&[0, 0]),
+            connect: None,
+        };
+        assert_eq!(
+            super::check_text(&h, Verbose, None, false),
+            "h1   2 modules checked in 0s\n\n2 need changes\n  ~ sshd      0.0s   a\n  \
+             ~ kernel    0.0s   b\n\n1 note\n  kernel     n\n"
+        );
+    }
+
+    #[test]
+    fn check_reports_several_hosts_one_block_each() {
+        let rows = [prow("sshd", "ok", &[])];
+        let times = ms(&[0]);
+        let host = |host| super::HostReport {
+            host,
+            left: None,
+            rows: &rows,
+            times: &times,
+            connect: None,
+        };
+        let hint = Some("x".to_string());
+        assert_eq!(
+            super::check_report(
+                &[(host("h1"), hint), (host("h2"), None)],
+                super::Detail::Normal,
+                false
+            ),
+            "h1   1 module checked in 0s\n\n1 ok\n  sshd\n\nSee the file changes: x\n\n\
+             h2   1 module checked in 0s\n\n1 ok\n  sshd\n"
+        );
+        assert_eq!(super::check_report(&[], super::Detail::Normal, false), "");
+    }
+
+    #[test]
+    fn the_list_of_ok_modules_wraps_before_the_width() {
+        // Exactly the width fits; one character more starts a line.
+        assert_eq!(
+            super::wrap_list(&["aaaa", "bbbb", "c"], 13, false, "32"),
+            "  aaaa, bbbb,\n  c\n"
+        );
+        assert_eq!(
+            super::wrap_list(&["aaaa", "bbbb", "c"], 12, false, "32"),
+            "  aaaa,\n  bbbb, c\n"
+        );
+        // The last item has no comma: it fits where one with a comma would not.
+        assert_eq!(
+            super::wrap_list(&["aaaa", "bbbb"], 12, false, "32"),
+            "  aaaa, bbbb\n"
+        );
+        assert_eq!(super::wrap_list(&["a"], 12, false, "32"), "  a\n");
+        assert_eq!(super::wrap_list(&[], 12, false, "32"), "");
+        // A report's list: under 80 columns.
+        let ids = [
+            "users",
+            "packages",
+            "sshd",
+            "ssh_crypto",
+            "kernel",
+            "kernel_modules",
+            "filesystem",
+            "process",
+            "sudo",
+            "pam",
+            "auditd",
+            "journald",
+            "cron",
+            "suid",
+            "firewall",
+            "fail2ban",
+            "updates",
+        ];
+        let rows: Vec<PlanRow> = ids.iter().map(|id| prow(id, "ok", &[])).collect();
+        let times = vec![Duration::ZERO; rows.len()];
+        let h = super::HostReport {
+            host: "h1",
+            left: None,
+            rows: &rows,
+            times: &times,
+            connect: None,
+        };
+        assert_eq!(
+            super::check_text(&h, super::Detail::Normal, None, false),
+            "h1   17 modules checked in 0s\n\n17 ok\n  \
+             users, packages, sshd, ssh_crypto, kernel, kernel_modules, filesystem,\n  \
+             process, sudo, pam, auditd, journald, cron, suid, firewall, fail2ban, updates\n"
+        );
+    }
+
+    #[test]
+    fn one_hint_names_every_changing_module_with_files() {
+        let mut rows = vec![
+            prow("caddy", "change", &["a"]),
+            prow("docker", "add", &["b"]),
+            prow("vector", "add", &["c"]),
+            prow("sshd", "ok", &[]),
+        ];
+        rows[0].hint = Some("x".into());
+        rows[2].hint = Some("x".into());
+        // One host in the config: the command needs no --host.
+        assert_eq!(
+            super::diff_hint(Path::new("harden.toml"), &rows, None).as_deref(),
+            Some("anvil diff -c 'harden.toml' --only caddy,vector")
+        );
+        assert_eq!(
+            super::diff_hint(Path::new("harden.toml"), &rows, Some("203.0.113.10")).as_deref(),
+            Some(
+                "anvil diff -c 'harden.toml' --only caddy,vector \
+                 --host '203.0.113.10'"
+            )
+        );
+        // A path and a host the shell would split or expand: quoted.
+        assert_eq!(
+            super::diff_hint(Path::new("my c's.toml"), &rows[..1], Some("h'1")).as_deref(),
+            Some(
+                "anvil diff -c 'my c'\\''s.toml' --only caddy \
+                 --host 'h'\\''1'"
+            )
+        );
+        // Nothing with files changes: no hint.
+        assert_eq!(
+            super::diff_hint(Path::new("c.toml"), &rows[3..], None),
+            None
+        );
+        assert_eq!(
+            super::diff_hint(Path::new("c.toml"), &rows[1..2], None),
+            None
+        );
+    }
+
+    /// `text` without its SGR sequences.
+    fn uncoloured(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((before, after)) = rest.split_once("\x1b[") {
+            out.push_str(before);
+            rest = after.split_once('m').expect(text).1;
+        }
+        out + rest
+    }
+
+    #[test]
+    fn check_reports_in_colour_only_when_asked() {
+        use super::Detail::{Normal, Quiet, Verbose};
+        let mut rows = vec![
+            prow("sshd", "change", &["a", "b"]),
+            prow("docker", "add", &["c"]),
+            prow("vector", "unknown", &["probe failed: x"]),
+            prow("kernel", "ok", &[]),
+        ];
+        rows[3].notes = vec!["kernel: n".into()];
+        let times = ms(&[0, 0, 100, 0]);
+        let mut left = lc(&[], &[listed("itsaplan")], "");
+        (left[0].origin, left[0].todo) = ("applied then".into(), "to remove it: A".into());
+        let left = Ok(left);
+        let h = super::HostReport {
+            host: "h1",
+            left: Some(&left),
+            rows: &rows,
+            times: &times,
+            connect: None,
+        };
+        let hint = || Some("anvil diff -c 'c.toml' --only sshd".to_string());
+        // Bold host; a title bold in its section's colour (the notes' plain
+        // cyan); marker and name in that colour; reasons as they are; the
+        // command of the hint bold.
+        assert_eq!(
+            super::check_text(&h, Normal, hint(), true),
+            "\x1b[1mh1\x1b[0m   4 modules checked in 0s\n\
+             \n\x1b[1;31m1 failed\x1b[0m\n  \x1b[31m! vector\x1b[0m     probe failed: x\n\
+             \n\x1b[1;33m1 needs changes\x1b[0m\n  \x1b[33m~ sshd\x1b[0m       a\n               b\n\
+             \n\x1b[1;32m1 to add\x1b[0m\n  \x1b[32m+ docker\x1b[0m     c\n\
+             \n\x1b[1;33m1 no longer in the config\x1b[0m\n  \x1b[33m- itsaplan\x1b[0m   app         applied then\n                           to remove it: A\n\
+             \n\x1b[1;32m1 ok\x1b[0m\n  \x1b[32mkernel\x1b[0m\n\
+             \n\x1b[36m1 note\x1b[0m\n  \x1b[36mkernel\x1b[0m       n\n\
+             \nSee the file changes: \x1b[1manvil diff -c 'c.toml' --only sshd\x1b[0m\n"
+        );
+        // -v: the times are dim.
+        let verbose = super::check_text(&h, Verbose, None, true);
+        assert!(
+            verbose
+                .contains("  \x1b[31m! vector\x1b[0m  \x1b[2m    0.1s\x1b[0m   probe failed: x\n"),
+            "{verbose:?}"
+        );
+        assert!(
+            verbose.contains(
+                "\n\x1b[1;32m1 ok\x1b[0m\n  \x1b[32mkernel\x1b[0m    \x1b[2m    0.0s\x1b[0m\n"
+            ),
+            "{verbose:?}"
+        );
+        // Without colour there is no escape byte, and the text is the same.
+        for detail in [Quiet, Normal, Verbose] {
+            let plain = super::check_text(&h, detail, hint(), false);
+            assert!(!plain.contains('\x1b'), "{plain:?}");
+            assert_eq!(
+                uncoloured(&super::check_text(&h, detail, hint(), true)),
+                plain
+            );
+        }
+        // Several hosts: every block coloured or none.
+        let two = |on| {
+            let host = |host| super::HostReport {
+                host,
+                left: None,
+                rows: &rows[3..],
+                times: &times[3..],
+                connect: None,
+            };
+            super::check_report(&[(host("h1"), None), (host("h2"), None)], Quiet, on)
+        };
+        assert_eq!(
+            two(true),
+            "\x1b[1mh1\x1b[0m   1 module checked in 0s\n\n\x1b[1mh2\x1b[0m   1 module checked in 0s\n"
+        );
+        assert!(!two(false).contains('\x1b'));
+        // The list of ok modules wraps by what shows, not by its bytes.
+        assert_eq!(
+            super::wrap_list(&["aaaa", "bbbb", "c"], 13, true, "32"),
+            "  \x1b[32maaaa\x1b[0m, \x1b[32mbbbb\x1b[0m,\n  \x1b[32mc\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn colour_needs_a_capable_terminal_and_no_no_color() {
+        assert!(super::colour_ok(Some("xterm-256color"), None));
+        // NO_COLOR counts when it is set and not empty, whatever its value.
+        assert!(super::colour_ok(Some("xterm"), Some("")));
+        assert!(!super::colour_ok(Some("xterm"), Some("1")));
+        assert!(!super::colour_ok(Some("xterm"), Some("0")));
+        for term in [None, Some(""), Some("dumb")] {
+            assert!(!super::colour_ok(term, None), "{term:?}");
+        }
+        assert_eq!(super::paint(true, "1;31", "x"), "\x1b[1;31mx\x1b[0m");
+        assert_eq!(super::paint(false, "1;31", "x"), "x");
+        let colours = ["ok", "add", "change", "unknown", "failed"].map(super::word_colour);
+        assert_eq!(colours, ["32", "32", "33", "31", "31"]);
+    }
+
+    #[test]
+    fn a_step_ends_in_a_coloured_word_only_when_asked() {
+        use super::Progress::{Bar, Whole};
+        let lines = |mode, colour: bool, word: &'static str| {
+            let said = Said::default();
+            let say = |s: &str| said.lock().unwrap().push(s.to_string());
+            let mut steps = super::Steps::new("h1", Some(mode), 1, &say);
+            steps.colour = colour;
+            steps.step("m", || (), |_| word);
+            without_times(&said_of(&said)).concat()
+        };
+        assert_eq!(
+            lines(Whole, true, "change"),
+            "h1: m ... \x1b[33mchange\x1b[0m (T)\n"
+        );
+        assert_eq!(
+            lines(Whole, true, "ok"),
+            "h1: m ... \x1b[32mok\x1b[0m (T)\n"
+        );
+        assert_eq!(lines(Whole, false, "change"), "h1: m ... change (T)\n");
+        // The line the live line leaves above itself.
+        assert!(
+            lines(Bar, true, "unknown").contains("\r\x1b[2Kh1: m ... \x1b[31munknown\x1b[0m (T)\n"),
+            "{:?}",
+            lines(Bar, true, "unknown")
+        );
+        assert!(lines(Bar, false, "unknown").contains("h1: m ... unknown (T)\n"));
+    }
+
+    #[test]
+    fn verbosity_maps_to_three_levels_of_detail() {
+        use super::Detail::{Normal, Quiet, Verbose};
+        assert_eq!(super::detail(true, 0), Quiet);
+        assert_eq!(super::detail(false, 0), Normal);
+        assert_eq!(super::detail(false, 1), Verbose);
+        // -vv shows what -v shows.
+        assert_eq!(super::detail(false, 2), Verbose);
+    }
+
+    #[test]
+    fn the_lines_above_the_live_line_go_with_it_only_when_asked() {
+        use super::Progress::Bar;
+        assert_eq!(super::erase_with(0), "\r\x1b[2K");
+        assert_eq!(super::erase_with(1), "\r\x1b[1A\x1b[J");
+        assert_eq!(super::erase_with(12), "\r\x1b[12A\x1b[J");
+        let last = |clean: bool, words: &[&'static str]| {
+            let said = Said::default();
+            let say = |s: &str| said.lock().unwrap().push(s.to_string());
+            let mut steps = super::Steps::new("h1", Some(Bar), words.len(), &say);
+            steps.clean = clean;
+            steps.run(|| {
+                for w in words {
+                    steps.step("m", || (), |_| *w);
+                }
+            });
+            said_of(&said).pop().unwrap()
+        };
+        // check: the report repeats them, so they are erased with the line.
+        assert_eq!(last(true, &["ok", "change", "unknown"]), "\r\x1b[2A\x1b[J");
+        assert_eq!(last(true, &["ok", "ok"]), "\r\x1b[2K");
+        // Elsewhere they stay.
+        assert_eq!(last(false, &["change"]), "\r\x1b[2K");
     }
 
     #[test]

@@ -21,7 +21,7 @@ files and settings with `rollback`.
 
 <p align="center"><a href="examples/fresh-vps.toml"><img src="docs/config.svg" alt="fresh-vps.toml: a host, an admin user with sudo and an SSH key, then the sshd, firewall and updates sections" width="720"></a></p>
 
-<p align="center"><img src="docs/terminal.svg" alt="anvil apply changes four modules; anvil check then reports them aligned" width="720"></p>
+<p align="center"><img src="docs/terminal.svg" alt="anvil apply changes four modules; anvil check then reports them ok" width="720"></p>
 
 **Status:** 0.1, well tested, young in the field. Start with a disposable host
 or a provider snapshot, and read `diff` first.
@@ -97,7 +97,7 @@ key path, then check the result:
 
 ```bash
 ssh -i ~/.ssh/id_ed25519 <admin>@203.0.113.10 'sudo -n true && echo sudo ok'
-anvil check -c harden.toml       # everything should be aligned
+anvil check -c harden.toml       # everything should be ok
 ```
 
 The [full tutorial](docs/01_tutorial.md) explains each step and its expected
