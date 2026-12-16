@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 /// CLI-boundary result: every command handler funnels its errors here and
@@ -1603,12 +1603,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
             args.parallel,
             args.timeout,
             Some(&in_config),
-            progress_mode(
-                args.output,
-                stderr_is_terminal(),
-                args.parallel,
-                hosts.len(),
-            ),
+            progress_at(args.output, args.parallel, hosts.len()),
         );
         let installs = installs_of(&modules);
         let diffable = diffable(&modules);
@@ -2433,12 +2428,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         args.parallel,
         args.timeout,
         Some(&InConfig::of(&plan, &args.config)),
-        progress_mode(
-            args.output,
-            stderr_is_terminal(),
-            args.parallel,
-            hosts.len(),
-        ),
+        progress_at(args.output, args.parallel, hosts.len()),
     );
     nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
@@ -2530,6 +2520,22 @@ struct PlanRow {
     took: Option<Duration>,
 }
 
+/// The plan's word for one probe outcome, also in the progress lines:
+/// `ok`, `unknown` for a failed probe, and for a drifted module `add` when
+/// the host's registry was read and does not hold it, else `change`.
+fn plan_action(
+    id: &str,
+    outcome: &ProbeOutcome,
+    recorded: Option<&BTreeSet<String>>,
+) -> &'static str {
+    match outcome {
+        ProbeOutcome::Aligned(_) => "ok",
+        ProbeOutcome::Drifted(..) if recorded.is_some_and(|r| !r.contains(id)) => "add",
+        ProbeOutcome::Drifted(..) => "change",
+        ProbeOutcome::Failed(_) => "unknown",
+    }
+}
+
 /// The plan for the modules in the selection, from their probe outcomes.
 /// `recorded` is the host's registry (`None` when it could not be read): a
 /// drifted module it does not hold is `add`, one it holds `change`.
@@ -2547,22 +2553,18 @@ fn plan_rows(
     modules
         .iter()
         .map(|(id, outcome)| {
-            let (action, mut details) = match outcome {
-                ProbeOutcome::Aligned(_) => ("ok", Vec::new()),
+            let action = plan_action(id, outcome, recorded);
+            let mut details = match outcome {
+                ProbeOutcome::Aligned(_) => Vec::new(),
                 ProbeOutcome::Drifted(reasons, _) => {
-                    let added = recorded.is_some_and(|r| !r.contains(*id));
-                    let reasons = reasons.iter().map(|r| inert(r, 200)).collect();
-                    (if added { "add" } else { "change" }, reasons)
+                    reasons.iter().map(|r| inert(r, 200)).collect()
                 }
                 ProbeOutcome::Failed(e) => {
                     // Its probe may depend on a module that apply changes first.
                     let after = changing.map_or(String::new(), |c| {
                         format!("; apply changes {c} first, which may fix it")
                     });
-                    (
-                        "unknown",
-                        vec![format!("probe failed: {}{after}", inert(e, 200))],
-                    )
+                    vec![format!("probe failed: {}{after}", inert(e, 200))]
                 }
             };
             // What the probe left out: host text, shown also under `ok`.
@@ -2715,7 +2717,7 @@ impl ProbeOutcome {
         }
     }
 
-    /// The `status` word, as the JSON and the progress lines say it.
+    /// The `status` word, as the JSON says it.
     fn status(&self) -> &'static str {
         match self {
             ProbeOutcome::Aligned(_) => "aligned",
@@ -2780,22 +2782,44 @@ struct HostStatus {
     connect: Option<Duration>,
 }
 
-/// Whether the probes report progress on stderr (#110), and how. `None`:
-/// not at all, because the format is for machines or stderr is no terminal.
-/// `Some(true)`: hosts run one at a time, so a module is named when its
-/// probe starts and marked on the same line when it ends. `Some(false)`:
-/// hosts run at once, so each module is one whole line when it ends.
+/// How the probes report progress on stderr (#110).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Progress {
+    /// One live line per host, redrawn in place. A step that did not end
+    /// ok leaves a line above it.
+    Bar,
+    /// A terminal that cannot redraw a line: a step is named when it starts
+    /// and marked on the same line when it ends.
+    Named,
+    /// Hosts run at once: each step is one whole line when it ends.
+    Whole,
+}
+
+/// Whether the probes report progress on stderr, and how. `None`: not at
+/// all, because the format is for machines or stderr is no terminal.
+/// `term` is `$TERM`: without one, or with `dumb`, no line is redrawn.
 fn progress_mode(
     format: OutputFormat,
     stderr_tty: bool,
     parallel: u32,
     hosts: usize,
-) -> Option<bool> {
-    (format == OutputFormat::Human && stderr_tty).then_some(parallel == 1 || hosts <= 1)
+    term: Option<&str>,
+) -> Option<Progress> {
+    let how = if parallel != 1 && hosts > 1 {
+        Progress::Whole
+    } else if matches!(term, None | Some("" | "dumb")) {
+        Progress::Named
+    } else {
+        Progress::Bar
+    };
+    (format == OutputFormat::Human && stderr_tty).then_some(how)
 }
 
-fn stderr_is_terminal() -> bool {
-    std::io::IsTerminal::is_terminal(&std::io::stderr())
+/// [`progress_mode`] for this process.
+fn progress_at(format: OutputFormat, parallel: u32, hosts: usize) -> Option<Progress> {
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let term = std::env::var("TERM").ok();
+    progress_mode(format, tty, parallel, hosts, term.as_deref())
 }
 
 /// One write per text: stderr is unbuffered, so it shows at once.
@@ -2813,27 +2837,155 @@ fn secs_ms(d: Duration) -> f64 {
     d.as_millis() as f64 / 1000.0
 }
 
-/// One timed step. With `progress` (see [`progress_mode`]), `say` gets
-/// `start` when it begins and its status and time when it ends; with hosts
-/// at once, both as one line at the end.
-fn timed_step<T>(
-    start: String,
-    run: impl FnOnce() -> T,
-    status: impl FnOnce(&T) -> &'static str,
-    progress: Option<bool>,
-    say: &dyn Fn(&str),
-) -> (T, Duration) {
-    if progress == Some(true) {
-        say(&start);
+/// Back to the first column, and the line there erased.
+const ERASE: &str = "\r\x1b[2K";
+/// How often the live line is redrawn while a step runs.
+const TICK: Duration = Duration::from_millis(200);
+// shortcut: std cannot ask the terminal for its width, so the live line stays
+// under 80 columns; read the real width once a narrower terminal must work
+// (a line that wraps is erased only in its last row).
+const BAR_COLUMNS: usize = 79;
+
+/// The live line: the host, a bar, the steps done of all, the step running
+/// now with its time, and the time since the first step. Never more than
+/// `width` characters: the bar gives way first, then the end is cut.
+fn bar_line(
+    host: &str,
+    done: usize,
+    total: usize,
+    step: &str,
+    step_elapsed: Duration,
+    total_elapsed: Duration,
+    width: usize,
+) -> String {
+    let done = done.min(total);
+    let tail = format!(
+        "  {done}/{total}  {step}  {}  (total {}s)",
+        fmt_secs(step_elapsed),
+        total_elapsed.as_secs()
+    );
+    // The bar's cells, without its two spaces and two brackets.
+    let cells = width
+        .saturating_sub(host.chars().count() + tail.chars().count() + 4)
+        .min(20);
+    let bar = if cells < 4 {
+        String::new()
+    } else {
+        let filled = (cells * done).checked_div(total).unwrap_or(0);
+        format!("  [{}{}]", "#".repeat(filled), "-".repeat(cells - filled))
+    };
+    format!("{host}{bar}{tail}").chars().take(width).collect()
+}
+
+/// One host's timed steps (the connection, then each probe), reported
+/// through `say` as `mode` says (see [`progress_mode`]).
+struct Steps<'a> {
+    host: &'a str,
+    mode: Option<Progress>,
+    total: usize,
+    began: Instant,
+    /// Steps done, the step running now and when it started. Whoever writes
+    /// the live line holds this lock, so two writes never mix.
+    now: Mutex<(usize, String, Instant)>,
+    say: &'a (dyn Fn(&str) + Sync),
+}
+
+impl<'a> Steps<'a> {
+    fn new(
+        host: &'a str,
+        mode: Option<Progress>,
+        total: usize,
+        say: &'a (dyn Fn(&str) + Sync),
+    ) -> Self {
+        let began = Instant::now();
+        Steps {
+            host,
+            mode,
+            total,
+            began,
+            now: Mutex::new((0, String::new(), began)),
+            say,
+        }
     }
-    let began = Instant::now();
-    let result = run();
-    let took = began.elapsed();
-    if let Some(live) = progress {
-        let done = format!("{} ({})\n", status(&result), fmt_secs(took));
-        say(&if live { done } else { start + &done });
+
+    /// The live line again, below `above` (a line that stays), in one write.
+    fn draw(&self, above: &str) {
+        if let Ok(now) = self.now.lock() {
+            let bar = bar_line(
+                self.host,
+                now.0,
+                self.total,
+                &now.1,
+                now.2.elapsed(),
+                self.began.elapsed(),
+                BAR_COLUMNS,
+            );
+            (self.say)(&format!("{ERASE}{above}{bar}"));
+        }
     }
-    (result, took)
+
+    /// One timed step. `word` is how it ended: `ok` leaves no line above
+    /// the live line, any other word does.
+    fn step<T>(
+        &self,
+        name: &str,
+        run: impl FnOnce() -> T,
+        word: impl FnOnce(&T) -> &'static str,
+    ) -> (T, Duration) {
+        let start = format!("{}: {name} ... ", self.host);
+        match self.mode {
+            Some(Progress::Bar) => {
+                if let Ok(mut now) = self.now.lock() {
+                    (now.1, now.2) = (name.to_string(), Instant::now());
+                }
+                self.draw("");
+            }
+            Some(Progress::Named) => (self.say)(&start),
+            Some(Progress::Whole) | None => {}
+        }
+        let began = Instant::now();
+        let result = run();
+        let took = began.elapsed();
+        let word = word(&result);
+        let end = format!("{word} ({})\n", fmt_secs(took));
+        match self.mode {
+            Some(Progress::Bar) => {
+                if let Ok(mut now) = self.now.lock() {
+                    now.0 += 1;
+                }
+                if word != "ok" {
+                    self.draw(&(start + &end));
+                }
+            }
+            Some(Progress::Named) => (self.say)(&end),
+            Some(Progress::Whole) => (self.say)(&(start + &end)),
+            None => {}
+        }
+        (result, took)
+    }
+
+    /// Run the host's steps. With the live line, a thread redraws it while
+    /// they run, so a slow step shows its time moving; it is erased after.
+    fn run<T>(&self, steps: impl FnOnce() -> T) -> T {
+        if self.mode != Some(Progress::Bar) {
+            return steps();
+        }
+        let (stop, ticks) = mpsc::channel::<()>();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // A pattern, not a comparison: no mutant of it can spin.
+                while let Err(mpsc::RecvTimeoutError::Timeout) = ticks.recv_timeout(TICK) {
+                    self.draw("");
+                }
+            });
+            let result = steps();
+            // Ends the thread at once, before the scope waits for it.
+            drop(stop);
+            result
+        });
+        (self.say)(ERASE);
+        result
+    }
 }
 
 /// How the step before the first module ended, in the progress line and the
@@ -2851,42 +3003,31 @@ fn connect_status(ok: bool) -> &'static str {
 /// a hang: with hosts at once in a line of its own, since the line that
 /// marks it comes only when it ends.
 fn connect_step<T, E>(
-    host: &str,
+    steps: &Steps,
     run: impl FnOnce() -> std::result::Result<T, E>,
-    progress: Option<bool>,
-    say: &dyn Fn(&str),
 ) -> (std::result::Result<T, E>, Duration) {
-    if progress == Some(false) {
-        say(&format!("{host}: connect ...\n"));
+    if steps.mode == Some(Progress::Whole) {
+        (steps.say)(&format!("{}: connect ...\n", steps.host));
     }
-    timed_step(
-        format!("{host}: connect ... "),
-        run,
-        |r| connect_status(r.is_ok()),
-        progress,
-        say,
-    )
+    steps.step("connect", run, |r| connect_status(r.is_ok()))
 }
 
 /// Probe one host's modules in order, one `run` each, timing every one.
-/// With `progress` (see [`progress_mode`]), `say` gets the text to show as
-/// it happens.
+/// Each is a step of `steps`, ended in the plan's word (see
+/// [`plan_action`]; `recorded` is the host's registry).
 fn probe_modules(
-    host: &str,
+    steps: &Steps,
     probes: &[(&'static str, String, bool)],
+    recorded: Option<&BTreeSet<String>>,
     run: impl Fn(&str, bool) -> crate::error::Result<ssh::RemoteOutput>,
-    progress: Option<bool>,
-    say: &dyn Fn(&str),
 ) -> (Vec<(&'static str, ProbeOutcome)>, Vec<Duration>) {
     probes
         .iter()
         .map(|(id, script, local)| {
-            let (outcome, took) = timed_step(
-                format!("{host}: {id} ... "),
+            let (outcome, took) = steps.step(
+                id,
                 || ProbeOutcome::from_run(run(script, *local)),
-                ProbeOutcome::status,
-                progress,
-                say,
+                |o| plan_action(id, o, recorded),
             );
             ((*id, outcome), took)
         })
@@ -2904,7 +3045,7 @@ fn probe_fleet(
     parallel: u32,
     timeout: Option<u64>,
     plan: Option<&InConfig>,
-    progress: Option<bool>,
+    progress: Option<Progress>,
 ) -> Vec<HostStatus> {
     let probes: Vec<(&'static str, String, bool)> = mods
         .iter()
@@ -2913,35 +3054,31 @@ fn probe_fleet(
             (m.id(), decl.render_probe(), decl.runs_locally)
         })
         .collect();
+    let timeout = timeout.map(Duration::from_secs);
     fanout(hosts, parallel, |host| {
-        let (registry, connect) = plan
-            .map(|c| {
-                connect_step(
-                    &host.address,
-                    || read_registry(host, c, timeout.map(Duration::from_secs)),
-                    progress,
-                    &to_stderr,
-                )
-            })
-            .unzip();
-        let (modules, times) = probe_modules(
-            &host.address,
-            &probes,
-            |script, local| exec_script(host, script, local, timeout.map(Duration::from_secs)),
-            progress,
-            &to_stderr,
-        );
-        HostStatus {
-            host: host.address.clone(),
-            recorded: registry
+        let total = plan.iter().count() + probes.len();
+        let steps = Steps::new(&host.address, progress, total, &to_stderr);
+        steps.run(|| {
+            let (registry, connect) = plan
+                .map(|c| connect_step(&steps, || read_registry(host, c, timeout)))
+                .unzip();
+            let recorded = registry
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
-                .map(|(_, ids)| ids.clone()),
-            left: registry.map(|r| r.map(|(left, _)| left)),
-            modules,
-            times,
-            connect,
-        }
+                .map(|(_, ids)| ids.clone());
+            let (modules, times) =
+                probe_modules(&steps, &probes, recorded.as_ref(), |script, local| {
+                    exec_script(host, script, local, timeout)
+                });
+            HostStatus {
+                host: host.address.clone(),
+                recorded,
+                left: registry.map(|r| r.map(|(left, _)| left)),
+                modules,
+                times,
+                connect,
+            }
+        })
     })
 }
 
@@ -2960,12 +3097,7 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
         args.parallel,
         args.timeout,
         Some(&InConfig::of(&plan, &args.config)),
-        progress_mode(
-            args.output,
-            stderr_is_terminal(),
-            args.parallel,
-            hosts.len(),
-        ),
+        progress_at(args.output, args.parallel, hosts.len()),
     );
     nothing_to_do(&plan, results.iter().filter_map(|h| h.left.as_ref()))?;
 
@@ -5868,34 +6000,120 @@ mod tests {
 
     #[test]
     fn progress_is_for_people_at_a_terminal() {
-        use super::progress_mode as mode;
-        // One host at a time: a module is named while its probe runs.
-        assert_eq!(mode(OutputFormat::Human, true, 1, 3), Some(true));
-        assert_eq!(mode(OutputFormat::Human, true, 0, 1), Some(true));
-        assert_eq!(mode(OutputFormat::Human, true, 4, 0), Some(true));
+        use super::Progress::{Bar, Named, Whole};
+        let mode = |format, tty, parallel, hosts| {
+            super::progress_mode(format, tty, parallel, hosts, Some("xterm-256color"))
+        };
+        // One host at a time: one live line, redrawn in place.
+        assert_eq!(mode(OutputFormat::Human, true, 1, 3), Some(Bar));
+        assert_eq!(mode(OutputFormat::Human, true, 0, 1), Some(Bar));
+        assert_eq!(mode(OutputFormat::Human, true, 4, 0), Some(Bar));
         // Hosts at once: whole lines only.
-        assert_eq!(mode(OutputFormat::Human, true, 0, 2), Some(false));
-        assert_eq!(mode(OutputFormat::Human, true, 2, 2), Some(false));
+        assert_eq!(mode(OutputFormat::Human, true, 0, 2), Some(Whole));
+        assert_eq!(mode(OutputFormat::Human, true, 2, 2), Some(Whole));
         // No terminal, or a machine reads: nothing.
         assert_eq!(mode(OutputFormat::Human, false, 1, 1), None);
         assert_eq!(mode(OutputFormat::Json, true, 1, 1), None);
         assert_eq!(mode(OutputFormat::Ndjson, true, 1, 1), None);
+        // A terminal that cannot redraw a line: a module is named while its
+        // probe runs. It changes nothing else.
+        for term in [Some("dumb"), Some(""), None] {
+            let mode = |format, tty, parallel, hosts| {
+                super::progress_mode(format, tty, parallel, hosts, term)
+            };
+            assert_eq!(mode(OutputFormat::Human, true, 1, 3), Some(Named));
+            assert_eq!(mode(OutputFormat::Human, true, 0, 1), Some(Named));
+            assert_eq!(mode(OutputFormat::Human, true, 0, 2), Some(Whole));
+            assert_eq!(mode(OutputFormat::Human, false, 1, 1), None);
+            assert_eq!(mode(OutputFormat::Json, true, 1, 1), None);
+        }
+    }
+
+    #[test]
+    fn the_live_line_is_exact_and_never_wider_than_asked() {
+        use super::bar_line;
+        let ms = Duration::from_millis;
+        assert_eq!(
+            bar_line("203.0.113.10", 12, 27, "filesystem", ms(3210), ms(9400), 79),
+            "203.0.113.10  [########------------]  12/27  filesystem  3.2s  (total 9s)"
+        );
+        let line = |done, total, width| bar_line("h", done, total, "sshd", ms(0), ms(0), width);
+        // Nothing done, half, all; more than all is all.
+        assert_eq!(
+            bar_line("h", 0, 2, "connect", ms(0), ms(0), 79),
+            "h  [--------------------]  0/2  connect  0.0s  (total 0s)"
+        );
+        assert_eq!(
+            line(1, 2, 79),
+            "h  [##########----------]  1/2  sshd  0.0s  (total 0s)"
+        );
+        let full = "h  [####################]  2/2  sshd  0.0s  (total 0s)";
+        assert_eq!(line(2, 2, 79), full);
+        assert_eq!(line(5, 2, 79), full);
+        // No steps at all, and no step yet: an empty bar.
+        assert_eq!(
+            bar_line("h", 0, 0, "", ms(0), ms(0), 79),
+            "h  [--------------------]  0/0    0.0s  (total 0s)"
+        );
+        // Long times stay seconds.
+        assert_eq!(
+            bar_line("h", 1, 2, "suid", ms(61_940), ms(125_999), 79),
+            "h  [##########----------]  1/2  suid  61.9s  (total 125s)"
+        );
+        // A narrow terminal: the bar gives way first, then the end is cut.
+        assert_eq!(
+            line(1, 2, 44),
+            "h  [#####-----]  1/2  sshd  0.0s  (total 0s)"
+        );
+        assert_eq!(line(1, 2, 38), "h  [##--]  1/2  sshd  0.0s  (total 0s)");
+        assert_eq!(line(1, 2, 37), "h  1/2  sshd  0.0s  (total 0s)");
+        assert_eq!(line(1, 2, 10), "h  1/2  ss");
+        assert_eq!(line(1, 2, 0), "");
+        // Cut by characters, not bytes.
+        assert_eq!(bar_line("hé", 1, 2, "ü", ms(0), ms(0), 4), "hé  ");
+        let long = "a-host-name-that-is-long.example.internal";
+        for width in 0..120 {
+            let got = bar_line(long, 3, 27, "plugin::a-long-name", ms(0), ms(0), width);
+            assert!(got.chars().count() <= width, "{width}: {got}");
+        }
+    }
+
+    /// What a test's steps said, in order.
+    type Said = std::sync::Mutex<Vec<String>>;
+
+    fn said_of(said: &Said) -> Vec<String> {
+        said.lock().unwrap().clone()
+    }
+
+    /// Every time (`0.0s`, `12s`) becomes `T`: the value is the clock's.
+    fn without_times(said: &[String]) -> Vec<String> {
+        let word = |w: &str| {
+            let (open, w) = w.strip_prefix('(').map_or(("", w), |w| ("(", w));
+            match w.split_once('s') {
+                Some((n, rest)) if n.parse::<f64>().is_ok() => format!("{open}T{rest}"),
+                _ => format!("{open}{w}"),
+            }
+        };
+        said.iter()
+            .map(|s| s.split(' ').map(word).collect::<Vec<_>>().join(" "))
+            .collect()
     }
 
     #[test]
     fn probes_are_timed_and_reported_one_by_one() {
+        use super::Progress::{Bar, Named, Whole};
         let probes = vec![
             ("sshd", "echo ok".to_string(), false),
             ("kernel", "echo drift".to_string(), false),
             ("hetzner", "boom".to_string(), true),
         ];
         let calls = std::cell::RefCell::new(Vec::new());
-        let said = std::cell::RefCell::new(Vec::new());
+        let said = Said::default();
         let run = |script: &str, local: bool| {
             // What was shown before this probe started.
             calls
                 .borrow_mut()
-                .push((script.to_string(), local, said.borrow().len()));
+                .push((script.to_string(), local, said_of(&said).len()));
             std::thread::sleep(Duration::from_millis(5));
             match script {
                 "boom" => Err(AnvilError::Ssh("no".into())),
@@ -5911,7 +6129,8 @@ mod tests {
                 }),
             }
         };
-        let say = |s: &str| said.borrow_mut().push(s.to_string());
+        let say = |s: &str| said.lock().unwrap().push(s.to_string());
+        let steps = |mode| super::Steps::new("h1", mode, probes.len(), &say);
         // A time in the shape `N.Ns` becomes `T`: the value is the clock's.
         let shape = |said: &[String]| -> Vec<String> {
             said.iter()
@@ -5925,9 +6144,13 @@ mod tests {
                 })
                 .collect()
         };
+        let holds_kernel = BTreeSet::from(["kernel".to_string()]);
 
-        // One host at a time: named at the start, marked at the end.
-        let (modules, times) = super::probe_modules("h1", &probes, run, Some(true), &say);
+        // A terminal that cannot redraw: named at the start, marked at the
+        // end, in the plan's words (the host holds kernel: change).
+        let (modules, times) =
+            super::probe_modules(&steps(Some(Named)), &probes, Some(&holds_kernel), run);
+        // The JSON keeps its own words.
         let got: Vec<_> = modules.iter().map(|(id, o)| (*id, o.status())).collect();
         assert_eq!(
             got,
@@ -5943,14 +6166,14 @@ mod tests {
             "{times:?}"
         );
         assert_eq!(
-            shape(&said.borrow()),
+            shape(&said_of(&said)),
             [
                 "h1: sshd ... ",
-                "aligned (T)\n",
+                "ok (T)\n",
                 "h1: kernel ... ",
-                "drifted (T)\n",
+                "change (T)\n",
                 "h1: hetzner ... ",
-                "failed (T)\n"
+                "unknown (T)\n"
             ]
         );
         assert_eq!(
@@ -5962,32 +6185,57 @@ mod tests {
             ]
         );
 
-        // Hosts at once: one whole line per module, when it ends.
-        said.borrow_mut().clear();
-        super::probe_modules("h1", &probes, run, Some(false), &say);
+        // Hosts at once: one whole line per module, when it ends (the host
+        // does not hold kernel: add).
+        said.lock().unwrap().clear();
+        super::probe_modules(&steps(Some(Whole)), &probes, Some(&BTreeSet::new()), run);
         assert_eq!(
-            shape(&said.borrow()),
+            shape(&said_of(&said)),
             [
-                "h1: sshd ... aligned (T)\n",
-                "h1: kernel ... drifted (T)\n",
-                "h1: hetzner ... failed (T)\n"
+                "h1: sshd ... ok (T)\n",
+                "h1: kernel ... add (T)\n",
+                "h1: hetzner ... unknown (T)\n"
             ]
         );
 
+        // The live line: drawn when a step starts; a step that did not end
+        // ok leaves its line above it, in one write with the line redrawn.
+        // An ok step leaves nothing.
+        said.lock().unwrap().clear();
+        calls.borrow_mut().clear();
+        let (_, times) = super::probe_modules(&steps(Some(Bar)), &probes, None, run);
+        assert_eq!(times.len(), 3);
+        assert_eq!(
+            without_times(&said_of(&said)),
+            [
+                "\r\x1b[2Kh1  [--------------------]  0/3  sshd  T  (total T)",
+                "\r\x1b[2Kh1  [######--------------]  1/3  kernel  T  (total T)",
+                "\r\x1b[2Kh1: kernel ... change (T)\n\
+                 h1  [#############-------]  2/3  kernel  T  (total T)",
+                "\r\x1b[2Kh1  [#############-------]  2/3  hetzner  T  (total T)",
+                "\r\x1b[2Kh1: hetzner ... unknown (T)\n\
+                 h1  [####################]  3/3  hetzner  T  (total T)",
+            ]
+        );
+        let shown: Vec<usize> = calls.borrow().iter().map(|c| c.2).collect();
+        assert_eq!(shown, [1, 2, 4]);
+
         // No progress: nothing is said, the times are still taken.
-        said.borrow_mut().clear();
-        let (_, times) = super::probe_modules("h1", &probes, run, None, &say);
-        assert!(said.borrow().is_empty());
+        said.lock().unwrap().clear();
+        let (_, times) = super::probe_modules(&steps(None), &probes, None, run);
+        assert!(said_of(&said).is_empty());
         assert_eq!(times.len(), 3);
     }
 
     #[test]
     fn the_connection_is_named_at_once_and_marked_with_its_time() {
-        let said = std::cell::RefCell::new(Vec::new());
-        let say = |s: &str| said.borrow_mut().push(s.to_string());
+        use super::Progress::{Bar, Named, Whole};
+        let said = Said::default();
+        let say = |s: &str| said.lock().unwrap().push(s.to_string());
+        let steps = |mode| super::Steps::new("h1", mode, 1, &say);
         // What was shown before the step started, then its result.
         let run = |r: std::result::Result<u8, String>| {
-            let n = said.borrow().len();
+            let n = said_of(&said).len();
             std::thread::sleep(Duration::from_millis(5));
             r.map(|v| (v, n))
         };
@@ -5998,28 +6246,88 @@ mod tests {
             format!("{head} (T)\n")
         };
 
-        // One host at a time: one line, begun before the step runs.
-        let (got, took) = super::connect_step("h1", || run(Ok(7)), Some(true), &say);
+        // A terminal that cannot redraw: one line, begun before the step runs.
+        let (got, took) = super::connect_step(&steps(Some(Named)), || run(Ok(7)));
         assert_eq!(got, Ok((7, 1)));
         assert!(took >= Duration::from_millis(5), "{took:?}");
-        assert_eq!(said.borrow()[0], "h1: connect ... ");
-        assert_eq!(time(&said.borrow()[1]), "ok (T)\n");
-        assert_eq!(said.borrow().len(), 2);
+        assert_eq!(said_of(&said)[0], "h1: connect ... ");
+        assert_eq!(time(&said_of(&said)[1]), "ok (T)\n");
+        assert_eq!(said_of(&said).len(), 2);
 
         // Hosts at once: a whole line at the start, another at the end.
-        said.borrow_mut().clear();
-        let (got, _) = super::connect_step("h1", || run(Err("no".into())), Some(false), &say);
+        said.lock().unwrap().clear();
+        let (got, _) = super::connect_step(&steps(Some(Whole)), || run(Err("no".into())));
         assert_eq!(got, Err("no".into()));
-        assert_eq!(said.borrow()[0], "h1: connect ...\n");
-        assert_eq!(time(&said.borrow()[1]), "h1: connect ... failed (T)\n");
-        assert_eq!(said.borrow().len(), 2);
+        assert_eq!(said_of(&said)[0], "h1: connect ...\n");
+        assert_eq!(time(&said_of(&said)[1]), "h1: connect ... failed (T)\n");
+        assert_eq!(said_of(&said).len(), 2);
+
+        // The live line: drawn before the step runs; ok leaves nothing.
+        said.lock().unwrap().clear();
+        let (got, took) = super::connect_step(&steps(Some(Bar)), || run(Ok(7)));
+        assert_eq!(got, Ok((7, 1)));
+        assert!(took >= Duration::from_millis(5), "{took:?}");
+        assert_eq!(
+            without_times(&said_of(&said)),
+            ["\r\x1b[2Kh1  [--------------------]  0/1  connect  T  (total T)"]
+        );
+        // A failed connection leaves its line above the live line.
+        said.lock().unwrap().clear();
+        let (got, _) = super::connect_step(&steps(Some(Bar)), || run(Err("no".into())));
+        assert_eq!(got, Err("no".into()));
+        assert_eq!(
+            without_times(&said_of(&said))[1..],
+            ["\r\x1b[2Kh1: connect ... failed (T)\n\
+              h1  [####################]  1/1  connect  T  (total T)"]
+        );
 
         // No progress: nothing is said, the time is still taken.
-        said.borrow_mut().clear();
-        let (got, took) = super::connect_step("h1", || run(Ok(7)), None, &say);
+        said.lock().unwrap().clear();
+        let (got, took) = super::connect_step(&steps(None), || run(Ok(7)));
         assert_eq!(got, Ok((7, 0)));
         assert!(took >= Duration::from_millis(5), "{took:?}");
-        assert!(said.borrow().is_empty());
+        assert!(said_of(&said).is_empty());
+    }
+
+    #[test]
+    fn the_live_line_ticks_while_a_step_runs_and_is_erased_after() {
+        use super::Progress::{Bar, Named};
+        let said = Said::default();
+        let say = |s: &str| said.lock().unwrap().push(s.to_string());
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(650));
+            7
+        };
+
+        let steps = super::Steps::new("h1", Some(Bar), 1, &say);
+        let got = steps.run(|| steps.step("slow", slow, |_| "ok").0);
+        assert_eq!(got, 7);
+        let frames = said_of(&said);
+        // Drawn at once, then about five times a second with the step's
+        // time moving, and erased once, last.
+        let frame = "\r\x1b[2Kh1  [--------------------]  0/1  slow  ";
+        let (erase, drawn) = frames.split_last().unwrap();
+        assert_eq!(erase, "\r\x1b[2K");
+        // Which frames a tick adds is the scheduler's; these two are not:
+        // the step's start, and the step running with its time moved.
+        let moved = |f: &&String| f.starts_with(frame) && !f.contains("slow  0.0s");
+        assert!(
+            drawn.iter().any(|f| f.starts_with(&format!("{frame}0.0s"))),
+            "{frames:?}"
+        );
+        assert!(drawn.iter().any(|f| moved(&f)), "{frames:?}");
+        for f in drawn {
+            assert!(f.starts_with("\r\x1b[2Kh1  [") && f != erase, "{frames:?}");
+        }
+
+        // Lines need no thread and nothing to erase.
+        said.lock().unwrap().clear();
+        let steps = super::Steps::new("h1", Some(Named), 1, &say);
+        assert_eq!(steps.run(|| steps.step("slow", slow, |_| "ok").0), 7);
+        assert_eq!(
+            without_times(&said_of(&said)),
+            ["h1: slow ... ", "ok (T)\n"]
+        );
     }
 
     #[test]

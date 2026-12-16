@@ -4968,6 +4968,7 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
         ("plan-tty-n", drifted, "", "n"),
         ("plan-tty-empty", drifted, "", ""),
         ("plan-tty-ok", "echo 'OK: x'", "", "n"),
+        ("plan-tty-ok-dumb", "echo 'OK: x'", "", "n"),
         ("plan-tty-yes", drifted, "--yes", "n"),
         ("plan-tty-nocheck", drifted, "--no-check", "y"),
         ("plan-tty-nocheck-n", drifted, "--no-check", "n"),
@@ -4982,7 +4983,13 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
                 let cfg = &cfg;
                 s.spawn(move || {
                     let path = registry_shim(t, probe, REC_OK, REC_OK, "echo 'CHANGED: x'");
-                    let r = apply_at_a_terminal(&path, cfg, args, answer, &[]);
+                    // A terminal that can redraw a line, but for one case.
+                    let term = if t.ends_with("-dumb") {
+                        "dumb"
+                    } else {
+                        "xterm"
+                    };
+                    let r = apply_at_a_terminal(&path, cfg, args, answer, &[("TERM", term)]);
                     r.map(|(code, text)| (code, text, shim_log(t)))
                 })
             })
@@ -5011,6 +5018,14 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("anvil: nothing applied"), "{text}");
     assert_eq!(log, "list\nprobe\n", "a no changes nothing");
+    // A step that does not end ok leaves one line above the live line, in
+    // the plan's word; the ok step before it (connect) left none.
+    assert_eq!(
+        text.matches("\r\x1b[2K10.0.0.9: sshd ... add (").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(text.matches(" ... ").count(), 1, "{text}");
     // Anything but an explicit yes is a no.
     let (_, _, log) = run("plan-tty-empty", drifted, "", "").unwrap();
     assert_eq!(log, "list\nprobe\n");
@@ -5022,20 +5037,45 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
         !text.contains("[y/N]") && text.contains("  sshd           ok"),
         "{text}"
     );
-    // #110: at a terminal the plan's probe is named and marked, before the plan.
+    // #110: at a terminal the plan's probes move one live line, before the
+    // plan: the connection and the registry read first, then each module.
+    let erase = "\r\x1b[2K";
+    let frame = |rest: &str| format!("{erase}10.0.0.9  [{rest}");
+    let connect = text
+        .find(&frame("--------------------]  0/2  connect  "))
+        .unwrap_or_else(|| panic!("{text}"));
     let progress = text
-        .find("10.0.0.9: sshd ... aligned (")
+        .find(&frame("##########----------]  1/2  sshd  "))
+        .unwrap_or_else(|| panic!("{text}"));
+    let plan = text.find("== host 10.0.0.9 ==").unwrap();
+    assert!(connect < progress && progress < plan, "{text}");
+    // The connection is one step: none of its frames after a module's.
+    assert!(text.rfind("  connect  ").unwrap() < progress, "{text}");
+    // Steps that end ok leave no line. The live line is erased right before
+    // the plan and never drawn again.
+    assert!(!text[..plan].contains(" ... "), "{text}");
+    assert!(
+        text[..plan].ends_with(erase) && !text[plan..].contains(erase),
+        "{text}"
+    );
+    // A terminal that cannot redraw a line (TERM=dumb) gets lines: each
+    // step named and marked, once, in the plan's words, before the plan.
+    let (code, text, _) = run("plan-tty-ok-dumb", "echo 'OK: x'", "", "n").unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    let progress = text
+        .find("10.0.0.9: sshd ... ok (")
         .unwrap_or_else(|| panic!("{text}"));
     assert!(
         progress < text.find("== host 10.0.0.9 ==").unwrap(),
         "{text}"
     );
-    // Before the first module: the connection and the registry read.
     let connect = text
         .find("10.0.0.9: connect ... ok (")
         .unwrap_or_else(|| panic!("{text}"));
     assert!(connect < progress, "{text}");
     assert_eq!(text.matches("connect ... ").count(), 1, "{text}");
+    assert_eq!(text.matches("sshd ... ").count(), 1, "{text}");
+    assert!(!text.contains("\x1b["), "{text}");
     // Plan probe + apply probe + flush re-probe (#90.12).
     assert_eq!(log, "list\nprobe\nprobe\nprobe\nrecord\n");
 
@@ -5066,6 +5106,13 @@ fn apply_at_a_terminal_shows_the_plan_and_asks_only_when_it_changes_something() 
         text.contains("  sshd           unknown") && text.contains("[y/N]"),
         "{text}"
     );
+    // Its line stays above the live line, in the plan's word.
+    assert_eq!(
+        text.matches("\r\x1b[2K10.0.0.9: sshd ... unknown (")
+            .count(),
+        1,
+        "{text}"
+    );
 
     // The plan is a forecast: a module that drifted after it is converged,
     // and the report says so.
@@ -5090,10 +5137,23 @@ fn apply_at_a_terminal_asks_once_for_all_hosts_and_yes_never_removes() {
         REC_OK,
         "echo 'CHANGED: x'",
     );
-    let Some((code, text)) = apply_at_a_terminal(&path, &fleet, "--parallel 0", "y", &[]) else {
+    let term = [("TERM", "xterm")];
+    let Some((code, text)) = apply_at_a_terminal(&path, &fleet, "--parallel 0", "y", &term) else {
         return;
     };
     assert_eq!(code, Some(0), "{text}");
+    // Hosts at once get whole lines, not live lines that would overwrite
+    // each other: every step once, connect also when it starts.
+    assert!(!text.contains("\x1b["), "{text}");
+    for host in ["alpha", "beta"] {
+        for line in ["connect ...\r\n", "connect ... ok (", "sshd ... add ("] {
+            assert_eq!(
+                text.matches(&format!("{host}: {line}")).count(),
+                1,
+                "{text}"
+            );
+        }
+    }
     assert_eq!(text.matches("[y/N]").count(), 1, "{text}");
     let hosts = fleet_hosts(&fleet);
     let question = text
@@ -5153,12 +5213,17 @@ fn apply_at_a_terminal_asks_once_for_all_hosts_and_yes_never_removes() {
     );
     // A machine format still gets a document when the answer is no.
     let (code, text) =
-        apply_at_a_terminal(&shim("plan-tty-json-n"), &cfg, "--output json", "n", &[]).unwrap();
+        apply_at_a_terminal(&shim("plan-tty-json-n"), &cfg, "--output json", "n", &term).unwrap();
     assert_eq!(code, Some(0), "{text}");
     assert!(text.trim_end().ends_with("[]"), "{text}");
-    // #110: no progress in a machine format, terminal or not.
+    // #110: no progress in a machine format, terminal or not: no lines and
+    // no live line.
     assert!(
         !text.contains("sshd ... ") && !text.contains("connect ..."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("\x1b[") && !text.contains("  [#") && !text.contains("  [-"),
         "{text}"
     );
 }

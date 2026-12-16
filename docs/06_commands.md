@@ -123,23 +123,45 @@ there were more, one further line says how many (`and N more`).
 Modules that left the config are listed above the plan, as described below.
 
 Each module is probed in its own call, in plan order. When stderr is a
-terminal and the output is `human`, each module is named on stderr when its
-probe starts and marked when it ends, so a long scan does not look frozen.
-The first line is the step before the probes, shown at once: `connect`
-opens the SSH connection and reads the registry of applied modules, and is
-marked `ok` or `failed`:
+terminal and the output is `human`, one live line on stderr shows how far
+the host is. It is redrawn in place about five times a second, so a long
+scan does not look frozen:
+
+```text
+10.0.0.9  [########------------]  12/27  filesystem  3.2s  (total 9s)
+```
+
+It shows the host, a bar, the steps done of all steps, the step running
+now, how long that step has been running and the time since the first
+step. The first step is `connect`: it opens the SSH connection and reads
+the registry of applied modules. A step that ends `ok` leaves nothing. Any
+other step leaves a line above the live line, in the words of the plan
+(`add`, `change` or `unknown`; `failed` for `connect`):
+
+```text
+10.0.0.9: caddy ... change (0.6s)
+```
+
+When the host is done the live line is erased; those lines stay. The live
+line is at most 79 columns wide and is not fitted to a narrower terminal.
+
+Two cases get lines instead of the live line. A terminal that cannot
+redraw a line (`TERM=dumb`, or no `TERM`) names each step when it starts
+and marks it when it ends:
 
 ```text
 10.0.0.9: connect ... ok (1.9s)
-10.0.0.9: sshd ... aligned (1.3s)
-10.0.0.9: filesystem ... drifted (56.9s)
+10.0.0.9: sshd ... ok (1.3s)
+10.0.0.9: filesystem ... change (56.9s)
 ```
 
 With several hosts at once (`--parallel`), a module is one whole line when
 its probe ends, and `connect` is two: `10.0.0.9: connect ...` when it
 starts, the whole line when it ends. Nothing of this is printed with
-`--output json` or `ndjson`, or when stderr is not a terminal. `status`
-and the plan an interactive `apply` shows first print the same lines.
+`--output json` or `ndjson`, or when stderr is not a terminal. `NO_COLOR`
+changes nothing: no colour is used. `status` and the plan an interactive
+`apply` shows first print the same; the report of `status` itself still
+says `aligned` and `drifted`.
 
 `-v`/`--verbose` adds the time each probe took to its row of the plan, and
 above the rows the `connect` step with its time:

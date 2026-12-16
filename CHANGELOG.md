@@ -200,18 +200,23 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
-- `check`, `status` and the plan an interactive `apply` shows first name
-  each module on stderr when its probe starts and mark it when it ends
-  (`10.0.0.9: filesystem ... drifted (56.9s)`), so a long scan no longer
-  looks frozen. Only when stderr is a terminal and the output is `human`:
-  pipes, `--output json` and `ndjson` get the same bytes as before.
+- `check`, `status` and the plan an interactive `apply` shows first show
+  one live line per host on stderr while they probe, redrawn in place:
+  `10.0.0.9  [########------------]  12/27  filesystem  3.2s  (total 9s)`
+  (the steps done of all, the step running now and its time, the time since
+  the start). The time moves while a step runs, so a long scan no longer
+  looks frozen. A step that does not end `ok` leaves a line above it in the
+  plan's words (`10.0.0.9: caddy ... change (0.6s)`), and the live line is
+  erased when the host is done. Only when stderr is a terminal and the
+  output is `human`: pipes, `--output json` and `ndjson` get the same bytes
+  as before. With `TERM=dumb` or several hosts at once (`--parallel`) each
+  step is a line instead (`10.0.0.9: sshd ... ok (1.3s)`).
   `check -v` adds each probe's time to its row of the plan, and the JSON of
   `check` carries it per module as `probe_seconds` (#110).
 
-- The same commands say at once that they are connecting: before the first
-  module, `<host>: connect ... ok (1.9s)` covers the SSH connection and the
-  registry read, which took a second or two in silence. Under the same
-  condition as the module lines. `check -v` shows the step and its time
+- The first step is `connect`, shown at once: it covers the SSH connection
+  and the registry read, which took a second or two in silence, and ends
+  `ok` or `failed`. `check -v` shows the step and its time
   above the rows, and the JSON of `check` carries it per host as
   `connect_seconds` (#110).
 
