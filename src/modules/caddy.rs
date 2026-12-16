@@ -2216,7 +2216,8 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
                  \t\tnot {{\n\
                  \t\t\tvars_regexp {{http.request.tls.client.fingerprint}} .\n\
                  \t\t\tnot vars {{http.request.tls.client.fingerprint}} {NO_CERT_FINGERPRINT}\n\
-                 \t\t}}\n\t}}\n"
+                 \t\t}}\n\
+                 \t\tnot {{\n\t\t\tmethod OPTIONS\n\t\t\theader Access-Control-Request-Method *\n\t\t}}\n\t}}\n"
             )),
             "{b}"
         );
