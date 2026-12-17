@@ -248,7 +248,8 @@ These constraints are **hard edges** that no `order_override` or
   Postgres, RustFS and the four release images pinned to `version`; web and
   api published on 127.0.0.1 only, for two `[caddy]` sites. The first
   account to register becomes admin, so those sites must carry `allow` or
-  `basic_auth` until `owner_registered = true`. Secrets go to the 0600 `.env`. Docker hosts only. Rollback returns it to its pre-anvil state
+  `basic_auth` until `owner_registered = true`, unless `admin_email`/`admin_password`
+  let anvil register that account itself right after the first start. Secrets go to the 0600 `.env`. Docker hosts only. Rollback returns it to its pre-anvil state
   (project down, or a pre-existing compose file restored), keeps the
   volumes and does not undo migrations. `[containers.compose.itsaplan]` is reserved.
 - **vector** — Vector config `/etc/vector/vector.toml` + unit, shipping

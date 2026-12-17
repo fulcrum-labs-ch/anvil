@@ -1862,7 +1862,33 @@ fn validate_itsaplan(
             )));
         }
     }
-    if !i.owner_registered {
+    match (&i.admin_email, &i.admin_password) {
+        (None, None) => {}
+        (Some(e), Some(p)) => {
+            let addr_ok = e.len() <= 254
+                && !e.chars().any(|c| c.is_whitespace() || c.is_control())
+                && e.split_once('@').is_some_and(|(l, d)| {
+                    !l.is_empty() && !d.contains('@') && d.contains('.') && is_hostname(d)
+                });
+            if !addr_ok {
+                return Err(invalid("itsaplan.admin_email", e, "an email address"));
+            }
+            if !(8..=128).contains(&p.chars().count()) || p.chars().any(char::is_control) {
+                return Err(AnvilError::Validation(
+                    "itsaplan.admin_password must be 8 to 128 characters without control \
+                     characters (pass it as ${ENV})"
+                        .into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(AnvilError::Validation(
+                "[itsaplan]: set both admin_email and admin_password, or neither".into(),
+            ))
+        }
+    }
+    // An owner anvil registers claims the instance as well as one by hand.
+    if !i.owner_registered && i.admin_email.is_none() {
         // Parsed, not string-matched: Caddy reads `:03100` as port 3100.
         let fronts = |up: &str| {
             up.rsplit_once(':')
@@ -5548,6 +5574,49 @@ mod tests {
         host_plus(ok).validate().expect("no caddy");
         let claimed = open_api.replacen("[caddy]", "owner_registered = true\n[caddy]", 1);
         host_plus(&claimed).validate().expect("owner registered");
+        // anvil registering the owner itself claims the instance too.
+        let admin = "admin_email = \"me@example.com\"\nadmin_password = \"12345678\"\n";
+        let seeded = open_api.replacen("[caddy]", &format!("{admin}[caddy]"), 1);
+        host_plus(&seeded).validate().expect("admin seeded");
+    }
+
+    #[test]
+    fn itsaplan_admin_fields_come_together_and_are_checked() {
+        let ok = "[itsaplan]\ndomain = \"plan.example.com\"\napi_domain = \"api.example.com\"\n\
+                  postgres_password = \"pppp\"\nbetter_auth_secret = \"bbbb\"\napp_encryption_key = \"kkkk\"\n\
+                  s3_access_key_id = \"abc\"\ns3_secret_access_key = \"12345678\"\n";
+        let with = |extra: &str| host_plus(&format!("{ok}{extra}")).validate();
+        with("admin_email = \"me@example.com\"\nadmin_password = \"12345678\"\n").expect("both");
+        for (extra, needle) in [
+            (
+                "admin_email = \"me@example.com\"\n",
+                "admin_email and admin_password",
+            ),
+            (
+                "admin_password = \"12345678\"\n",
+                "admin_email and admin_password",
+            ),
+            (
+                "admin_email = \"me\"\nadmin_password = \"12345678\"\n",
+                "itsaplan.admin_email",
+            ),
+            (
+                "admin_email = \"m e@x.com\"\nadmin_password = \"12345678\"\n",
+                "itsaplan.admin_email",
+            ),
+            (
+                "admin_email = \"me@example.com\"\nadmin_password = \"1234567\"\n",
+                "8 to 128",
+            ),
+        ] {
+            let err = with(extra).expect_err(extra).to_string();
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        for bad in ["@x.com", "a@b@x.com", "me@localhost", "me@-x.com"] {
+            let extra = format!("admin_email = \"{bad}\"\nadmin_password = \"12345678\"\n");
+            let err = with(&extra).expect_err(bad).to_string();
+            assert!(err.contains("itsaplan.admin_email"), "{bad}: {err}");
+        }
     }
 
     #[test]
