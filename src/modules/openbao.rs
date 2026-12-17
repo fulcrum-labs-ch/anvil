@@ -11,6 +11,8 @@
 //!   every interface, so OpenBao is only ever started by the guarded reload,
 //!   after ours is written and `bao operator validate-config` passed; a revert,
 //!   a rollback or the section's removal leaves it stopped and disabled.
+//! - An audit device in the config logs every request to the journal
+//!   (OpenBao 2.7 no longer enables audit devices over the API).
 //! - A restart seals OpenBao: it happens only when the config or package
 //!   changed this run, or the service is not running, and says so.
 //! - `bao operator init`, unsealing and PKI setup stay manual (runbook).
@@ -141,6 +143,13 @@ impl OpenbaoModule {
              \x20 tls_disable = true\n\
              \x20 x_forwarded_for_authorized_addrs   = \"127.0.0.1/32\"\n\
              \x20 x_forwarded_for_reject_not_present = false\n\
+             }}\n\
+             \n\
+             # Every request, secrets HMAC'd, to the unit's journal (journalctl -u openbao).\n\
+             audit \"file\" \"journal\" {{\n\
+             \x20 options {{\n\
+             \x20   file_path = \"stdout\"\n\
+             \x20 }}\n\
              }}\n",
             ui = self.cfg.ui,
             api = self.cfg.api_addr,
@@ -313,6 +322,19 @@ mod tests {
         assert!(module(|c| c.ui = false)
             .config_content()
             .contains("ui = false\n"));
+    }
+
+    #[test]
+    fn every_request_is_audited_to_the_journal() {
+        // OpenBao 2.7 refuses audit devices over the API; only the config
+        // can enable one. stdout lands in the unit's journal.
+        let h = module(|_| {}).config_content();
+        assert!(
+            h.contains(
+                "audit \"file\" \"journal\" {\n  options {\n    file_path = \"stdout\"\n  }\n}\n"
+            ),
+            "{h}"
+        );
     }
 
     #[test]

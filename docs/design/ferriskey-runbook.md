@@ -40,6 +40,10 @@ never to the host or an anvil config. **Every restart seals OpenBao**
 (anvil reports it when it restarts it): unseal again with three keys. A
 sealed OpenBao blocks only new certificates; Caddy keeps accepting issued ones.
 
+Every request is audited to the journal (`journalctl -u openbao`), with
+secret values HMAC'd: OpenBao 2.7 enables audit devices only from its config,
+which anvil writes.
+
 Snapshots, kept off the host: `bao operator raft snapshot save openbao.snap`
 (restore: `bao operator raft snapshot restore` against the active node).
 
@@ -132,8 +136,32 @@ bao write auth/oidc/role/device user_claim=sub policies=device-sign ttl=1h \
 OpenBao fetches discovery and JWKS from FerrisKey's open paths, so the gate
 does not block it. If FerrisKey is down, login 1 still works: no loop.
 
-Once every user has enrolled TOTP, revoke the root token: `bao token revoke <root token>`. Make a new one
-with `bao operator generate-root` and the unseal keys when needed.
+Before revoking the root token, give one login that does not depend on
+FerrisKey the right to start a new one. OpenBao 2.7 refuses the old
+unauthenticated `sys/generate-root` endpoints; `sys/generate-root-token`
+needs a token with this policy, and still the unseal keys to finish:
+
+```bash
+bao policy write root-recovery - <<'EOF'
+path "sys/generate-root-token/attempt" { capabilities = ["create", "read", "update", "delete", "sudo"] }
+path "sys/generate-root-token/update" { capabilities = ["create", "update", "sudo"] }
+EOF
+bao write auth/userpass/users/alice/policies policies=device-sign,root-recovery
+```
+
+Then, logged in as that user: `POST sys/generate-root-token/attempt`
+(answer: `data.nonce`, `data.otp`), `POST sys/generate-root-token/update`
+with `{"key": …, "nonce": …}` once per unseal key, and XOR the base64-decoded
+`data.encoded_token` with the OTP. Test this once. Revoke each token with
+itself, so no extra rights are needed: first the one the test made, then
+the root token (`BAO_TOKEN=<token> bao token revoke -self`).
+
+Without any such login, the last resort is the host: set
+`disable_unauthed_generate_root_endpoints = false` on the listener, restart,
+unseal, then drive the legacy endpoints with no token (`PUT
+sys/generate-root/attempt`, then `PUT sys/generate-root/update` with each
+key and the nonce; decode as above). Set the flag back, restart and unseal
+again: the listener reads it only at startup.
 
 ## 5. Enroll a device
 
