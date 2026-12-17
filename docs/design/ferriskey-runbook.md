@@ -152,12 +152,16 @@ bao write auth/userpass/users/alice/policies policies=device-sign,root-recovery
 Then, logged in as that user: `POST sys/generate-root-token/attempt`
 (answer: `data.nonce`, `data.otp`), `POST sys/generate-root-token/update`
 with `{"key": …, "nonce": …}` once per unseal key, and XOR the base64-decoded
-`data.encoded_token` with the OTP. Test this once, revoke the token it made,
-then revoke the root token: `bao token revoke <root token>`.
+`data.encoded_token` with the OTP. Test this once. Revoke each token with
+itself, so no extra rights are needed: first the one the test made, then
+the root token (`BAO_TOKEN=<token> bao token revoke -self`).
 
 Without any such login, the last resort is the host: set
 `disable_unauthed_generate_root_endpoints = false` on the listener, restart,
-unseal, `bao operator generate-root`, and set it back.
+unseal, then drive the legacy endpoints with no token (`PUT
+sys/generate-root/attempt`, then `PUT sys/generate-root/update` with each
+key and the nonce; decode as above). Set the flag back, restart and unseal
+again: the listener reads it only at startup.
 
 ## 5. Enroll a device
 
