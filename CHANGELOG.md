@@ -222,10 +222,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 - `[itsaplan]`: `admin_email` and `admin_password` let anvil register the
   instance owner itself, through It's a Plan's own sign-up, right after the
-  first start. One apply claims the instance: no `allow` on the `[caddy]`
-  sites and no `owner_registered` step. Registered once, only while no
-  account exists, and never reset; the apply fails if the sign-up is refused
-  or another account owns the instance. The password stays out of every
+  first start, and every run checks that this address owns the instance (a
+  refused sign-up or another owner fails the apply). A tailnet-only `[caddy]`
+  site may then stay open, so one apply claims the instance; a public site
+  still needs `allow`/`basic_auth` until `owner_registered`. Registered only
+  while no account exists, never reset. The password stays out of every
   shown script and out of the rollback the host keeps.
 
 - `check`, `status` and the plan an interactive `apply` shows first show

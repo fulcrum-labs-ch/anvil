@@ -249,12 +249,21 @@ impl ItsaplanModule {
         )
     }
 
-    /// True once any account exists: whoever registered first owns the
-    /// instance, by hand or through anvil, and is never registered again.
-    fn admin_exists() -> String {
+    /// True once any account exists: the sign-up runs only before that.
+    fn any_account() -> String {
         format!(
             "[ \"$({} 2>/dev/null)\" -gt 0 ] 2>/dev/null",
             Self::psql("select count(*) from \"user\"")
+        )
+    }
+
+    /// True when `email` owns the instance (role `god`). Probed on every
+    /// run, so an owner someone else claimed never passes as converged.
+    fn owns(email: &str) -> String {
+        format!(
+            "[ \"$({} 2>/dev/null)\" = {} ]",
+            Self::psql("select lower(email) from \"user\" where role = 'god'"),
+            shell_escape(&email.to_lowercase())
         )
     }
 
@@ -265,21 +274,19 @@ impl ItsaplanModule {
         let port = self.cfg.api_port;
         let e = shell_escape(email);
         format!(
-            "{{ {exists} || {{ __ip_i=0; until curl -fsS -o /dev/null http://127.0.0.1:{port}/ || \
+            "{{ {any} || {{ __ip_i=0; until curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:{port}/ || \
              [ \"$__ip_i\" -ge 60 ]; do __ip_i=$((__ip_i + 1)); sleep 3; done; \
-             __ip_code=$(printf '%s' {body} | curl -sS -o /dev/null -w '%{{http_code}}' -X POST \
+             __ip_code=$(printf '%s' {body} | curl -sS --max-time 30 -o /dev/null -w '%{{http_code}}' -X POST \
              -H 'Content-Type: application/json' -H {origin} --data-binary @- \
              http://127.0.0.1:{port}/api/auth/sign-up/email) || __ip_code=000; \
-             if [ \"$__ip_code\" != 200 ]; then \
-             printf '{MARK_FAILED} itsaplan admin %s: sign-up answered HTTP %s\\n' {e} \"$__ip_code\"; false; \
-             elif [ \"$({god} 2>/dev/null)\" != {lower} ]; then \
-             printf '{MARK_FAILED} itsaplan admin %s: the instance owner is another account\\n' {e}; false; \
-             fi; }}; }}",
-            exists = Self::admin_exists(),
+             [ \"$__ip_code\" = 200 ] || {{ \
+             printf '{MARK_FAILED} itsaplan admin %s: sign-up answered HTTP %s\\n' {e} \"$__ip_code\"; false; }}; }}; }} && \
+             {{ {owns} || {{ \
+             printf '{MARK_FAILED} itsaplan admin %s: the instance owner is another account\\n' {e}; false; }}; }}",
+            any = Self::any_account(),
             body = shell_escape(&admin_body(email, pass)),
             origin = shell_escape(&format!("Origin: https://{}", self.cfg.domain)),
-            god = Self::psql("select lower(email) from \"user\" where role = 'god'"),
-            lower = shell_escape(&email.to_lowercase()),
+            owns = Self::owns(email),
         )
     }
 
@@ -343,8 +350,8 @@ impl Module for ItsaplanModule {
             // carries the password.
             decl = decl
                 .command(ManagedCommand::new(
-                    format!("itsaplan admin account {e}"),
-                    Self::admin_exists(),
+                    format!("itsaplan owner {e}"),
+                    Self::owns(e),
                     ": # registered by the guarded reload once the api answers",
                 ))
                 .secret(p)
@@ -571,15 +578,32 @@ mod tests {
         let cmd = d
             .commands
             .iter()
-            .find(|c| c.describe == "itsaplan admin account Owner@Example.com")
+            .find(|c| c.describe == "itsaplan owner Owner@Example.com")
             .expect("admin command");
-        // Any account counts: an owner who registered by hand is left alone.
-        assert!(cmd.detect.contains(
-            "exec -T postgres psql -U itsaplan -d itsaplan -tAc 'select count(*) from \"user\"'"
-        ));
-        let boot = d.apply_only_reload.clone().unwrap();
+        // Every probe proves the configured address owns the instance.
         assert!(
-            boot.starts_with(&format!("{{ {} || {{", cmd.detect)),
+            cmd.detect.contains(
+                "exec -T postgres psql -U itsaplan -d itsaplan -tAc 'select lower(email) from \"user\" where role = '\\''god'\\'''"
+            ),
+            "{}",
+            cmd.detect
+        );
+        assert!(
+            cmd.detect.ends_with(" = 'owner@example.com' ]"),
+            "{}",
+            cmd.detect
+        );
+        let boot = d.apply_only_reload.clone().unwrap();
+        // Signs up only while no account exists, then always checks the owner.
+        let any = ItsaplanModule::any_account();
+        assert!(any.contains("'select count(*) from \"user\"'"), "{any}");
+        assert!(boot.starts_with(&format!("{{ {any} || {{")), "{boot}");
+        assert!(
+            boot.contains(&format!("&& {{ {} || {{", cmd.detect)),
+            "{boot}"
+        );
+        assert!(
+            boot.contains("curl -fsS --max-time 5 ") && boot.contains("curl -sS --max-time 30 "),
             "{boot}"
         );
         assert!(boot.contains("http://127.0.0.1:3100/api/auth/sign-up/email"));
@@ -628,10 +652,18 @@ mod tests {
 
     #[test]
     fn bootstrap_registers_once_and_proves_the_account_owns_the_instance() {
-        // An account exists: nothing is posted.
-        let (ok, out) = bootstrap("1", "200", "");
+        // The owner exists: nothing is posted.
+        let (ok, out) = bootstrap("1", "200", "owner@example.com");
         assert!(ok, "{out}");
         assert!(!out.contains("sign-up"), "{out}");
+        // Someone else claimed it: nothing is posted, and the apply fails.
+        let (ok, out) = bootstrap("1", "200", "other@example.com");
+        assert!(!ok);
+        assert!(!out.contains("sign-up"), "{out}");
+        assert!(
+            out.contains("the instance owner is another account"),
+            "{out}"
+        );
         // None yet: one sign-up, password on stdin only, owner checked.
         let (ok, out) = bootstrap("0", "200", "owner@example.com");
         assert!(ok, "{out}");

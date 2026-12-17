@@ -1868,12 +1868,19 @@ fn validate_itsaplan(
             let addr_ok = e.len() <= 254
                 && !e.chars().any(|c| c.is_whitespace() || c.is_control())
                 && e.split_once('@').is_some_and(|(l, d)| {
-                    !l.is_empty() && !d.contains('@') && d.contains('.') && is_hostname(d)
+                    !l.is_empty()
+                        && !l.starts_with('.')
+                        && !l.ends_with('.')
+                        && !l.contains("..")
+                        && !d.contains('@')
+                        && d.contains('.')
+                        && is_hostname(d)
                 });
             if !addr_ok {
                 return Err(invalid("itsaplan.admin_email", e, "an email address"));
             }
-            if !(8..=128).contains(&p.chars().count()) || p.chars().any(char::is_control) {
+            // Better Auth counts JavaScript string length: UTF-16 units.
+            if !(8..=128).contains(&p.encode_utf16().count()) || p.chars().any(char::is_control) {
                 return Err(AnvilError::Validation(
                     "itsaplan.admin_password must be 8 to 128 characters without control \
                      characters (pass it as ${ENV})"
@@ -1887,23 +1894,31 @@ fn validate_itsaplan(
             ))
         }
     }
-    // An owner anvil registers claims the instance as well as one by hand.
-    if !i.owner_registered && i.admin_email.is_none() {
+    if !i.owner_registered {
         // Parsed, not string-matched: Caddy reads `:03100` as port 3100.
         let fronts = |up: &str| {
             up.rsplit_once(':')
                 .and_then(|(_, p)| p.parse::<u16>().ok())
                 .is_some_and(|p| p == i.web_port || p == i.api_port)
         };
+        // With admin_email, anvil registers the owner seconds after the start:
+        // a tailnet-only site may be open, a public one could lose that race.
         let open = caddy
             .into_iter()
-            .flat_map(|c| &c.sites)
-            .find(|s| fronts(&s.upstream) && s.allow.is_empty() && s.basic_auth.is_none());
-        if let Some(s) = open {
+            .flat_map(|c| c.sites.iter().map(move |s| (c, s)))
+            .find(|(c, s)| {
+                let tailnet = crate::modules::caddy::site_listen(c, s) == "tailnet";
+                fronts(&s.upstream)
+                    && s.allow.is_empty()
+                    && s.basic_auth.is_none()
+                    && !(i.admin_email.is_some() && tailnet)
+            });
+        if let Some((_, s)) = open {
             return Err(AnvilError::Validation(format!(
                 "[[caddy.site]] {} fronts [itsaplan] for everyone, and the first account to \
                  register becomes instance admin: give the site `allow` (or `basic_auth`) \
-                 until you have registered, then set itsaplan.owner_registered = true",
+                 until you have registered, then set itsaplan.owner_registered = true \
+                 (with itsaplan.admin_email, a tailnet-only site may stay open)",
                 s.domain
             )));
         }
@@ -5574,10 +5589,27 @@ mod tests {
         host_plus(ok).validate().expect("no caddy");
         let claimed = open_api.replacen("[caddy]", "owner_registered = true\n[caddy]", 1);
         host_plus(&claimed).validate().expect("owner registered");
-        // anvil registering the owner itself claims the instance too.
+        // anvil registering the owner itself: a tailnet-only site may be
+        // open, a public one still loses the race to a stranger.
         let admin = "admin_email = \"me@example.com\"\nadmin_password = \"12345678\"\n";
         let seeded = open_api.replacen("[caddy]", &format!("{admin}[caddy]"), 1);
-        host_plus(&seeded).validate().expect("admin seeded");
+        let err = host_plus(&seeded).validate().expect_err("public site");
+        assert!(
+            err.to_string().contains("tailnet-only site may stay open"),
+            "{err}"
+        );
+        let seeded = seeded.replace(
+            "upstream = \"127.0.0.1:3100\"\n",
+            "upstream = \"127.0.0.1:3100\"\ntls = \"dns\"\ndns_provider = \"infomaniak\"\ndns_token = \"tok-1234\"\n",
+        );
+        let tailnet = seeded.replace("tls = ", "listen = \"tailnet\"\ntls = ");
+        host_plus(&format!("[tailscale]\n[firewall]\n{tailnet}"))
+            .validate()
+            .expect("admin seeded, tailnet site");
+        let caddy_wide = seeded.replacen("[caddy]\n", "[caddy]\nlisten = \"tailnet\"\n", 1);
+        host_plus(&format!("[tailscale]\n[firewall]\n{caddy_wide}"))
+            .validate()
+            .expect("admin seeded, tailnet caddy");
     }
 
     #[test]
@@ -5612,11 +5644,29 @@ mod tests {
             let err = with(extra).expect_err(extra).to_string();
             assert!(err.contains(needle), "{extra}: {err}");
         }
-        for bad in ["@x.com", "a@b@x.com", "me@localhost", "me@-x.com"] {
+        for bad in [
+            "@x.com",
+            "a@b@x.com",
+            "me@localhost",
+            "me@-x.com",
+            "..a@x.com",
+            "a..b@x.com",
+            ".a@x.com",
+            "a.@x.com",
+        ] {
             let extra = format!("admin_email = \"{bad}\"\nadmin_password = \"12345678\"\n");
             let err = with(&extra).expect_err(bad).to_string();
             assert!(err.contains("itsaplan.admin_email"), "{bad}: {err}");
         }
+        // Length in UTF-16 units, as Better Auth counts it.
+        let pw = |p: &str| {
+            with(&format!(
+                "admin_email = \"me@x.com\"\nadmin_password = \"{p}\"\n"
+            ))
+        };
+        pw(&"😀".repeat(4)).expect("8 units");
+        pw(&"😀".repeat(64)).expect("128 units");
+        assert!(pw(&"😀".repeat(65)).is_err(), "130 units");
     }
 
     #[test]

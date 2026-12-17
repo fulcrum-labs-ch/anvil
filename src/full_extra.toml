@@ -183,17 +183,18 @@ tls = "tailscale"                          # "acme" (default) | "tailscale" | "d
 [[caddy.site]]
 domain = "plan.example.com"
 upstream = "127.0.0.1:3101"
-# allow = ["203.0.113.0/24"]               # not needed: anvil registers the owner (itsaplan.admin_email)
+allow = ["203.0.113.0/24"]                 # public sites: you only, until itsaplan.owner_registered
 
 [[caddy.site]]
 domain = "plan-api.example.com"
 upstream = "127.0.0.1:3100"
+allow = ["203.0.113.0/24"]                 # (tailnet-only sites may be open with admin_email)
 
 # It's a Plan (itsaplan.dev) under Docker Compose; web/api on 127.0.0.1 behind
 # the two [caddy] sites above. The first account to register becomes the
-# admin: anvil registers admin_email right after the first start. Without it,
-# keep both sites behind `allow`/`basic_auth` until you have registered by
-# hand, then set owner_registered = true.
+# admin: anvil registers admin_email right after the first start, and a
+# tailnet-only site may then stay open. A public site keeps `allow`/`basic_auth`
+# until the owner exists, then set owner_registered = true.
 [itsaplan]
 domain = "plan.example.com"
 api_domain = "plan-api.example.com"

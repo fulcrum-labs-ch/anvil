@@ -279,7 +279,8 @@ Each section deserializes to a spec; every spec also accepts an `order_override`
   (`1.13.0`) and must match `MAJOR.MINOR.PATCH`. The ports (defaults
   3100/3101) are two different non-zero ports. `postgres_password` must be
   URL-safe — it is embedded in `DATABASE_URL`. Unless `owner_registered` is
-  `true` or the admin fields are set (anvil then registers the owner), validation refuses a `[caddy]` site in front of either port without
+  `true`, or the admin fields are set (anvil then registers the owner) and the
+  site listens on the tailnet only, validation refuses a `[caddy]` site in front of either port without
   `allow` or `basic_auth`: the first account to register becomes instance
   admin. Refused on a Podman host.
 - R46. `[vector]` — `greptimedb_host`, `greptimedb_grpc_port`/`_http_port`(u16),

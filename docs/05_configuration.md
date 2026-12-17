@@ -984,10 +984,14 @@ instance admin; email, SSO, the Telegram bot and the registration mode
 **Claiming the instance.** The simplest way: set `admin_email` and
 `admin_password`. Right after the first start anvil registers that account
 through It's a Plan's own sign-up (the first account becomes admin), then
-checks it owns the instance; one apply, no `allow` needed. It registers only
-while no account exists, so an owner who registered by hand is left alone,
-and it never resets the password. The apply fails if the sign-up is refused
-or another account owns the instance.
+checks it owns the instance. It registers only while no account exists and
+never resets the password. Every `check` and `apply` then verifies that this
+address is the owner: a refused sign-up, or an instance someone else owns
+(registered by hand, or a stranger first), fails the apply. To adopt an owner
+who registered by hand, set `admin_email` to that address. A site that
+listens on the tailnet only may then stay open (one apply, no `allow`); a
+public site keeps `allow` or `basic_auth` until `owner_registered = true`,
+because a stranger could sign up in the seconds before anvil does.
 
 Without them, until `owner_registered = true`, anvil refuses any
 `[[caddy.site]]` whose upstream is the web or api port without `allow` or
@@ -1025,8 +1029,8 @@ allow = ["203.0.113.7/32"]   # you, until owner_registered = true
 | `api_port` / `web_port` | `3100` / `3101` on 127.0.0.1 (not 3000: Forgejo's default) |
 | `postgres_password`, `better_auth_secret`, `app_encryption_key` (≥ 4 chars, so displayed scripts can mask them), `s3_access_key_id` (≥ 3), `s3_secret_access_key` (≥ 8) | required — pass each as `${ENV}` (`openssl rand -hex 32`; `postgres_password` must be URL-safe, it goes into `DATABASE_URL`); written only to the 0600 `.env`. Never change `app_encryption_key` |
 
-| `owner_registered` | `false` — set once you have registered the first (admin) account; until then every `[caddy]` site in front of the stack needs `allow` or `basic_auth` (not needed with `admin_email`) |
-| `admin_email` / `admin_password` | unset — both or neither: anvil registers this account as the owner right after the first start (an address; 8–128 characters, pass it as `${ENV}`). Registered once, never reset |
+| `owner_registered` | `false` — set once you have registered the first (admin) account; until then every `[caddy]` site in front of the stack needs `allow` or `basic_auth` (with `admin_email`: public sites only) |
+| `admin_email` / `admin_password` | unset — both or neither: anvil registers this account as the owner right after the first start and checks on every run that it is the owner (an address; 8–128 characters, pass it as `${ENV}`). Registered once, never reset. Lets a tailnet-only site stay open |
 
 With `[apps_resources]`, every container gets `cgroup_parent: apps.slice`.
 Telemetry is off. Rollback returns the project to how it was before anvil
