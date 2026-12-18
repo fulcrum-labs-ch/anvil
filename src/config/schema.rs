@@ -1272,6 +1272,9 @@ pub struct CaddySection {
     pub https_port: u16,
     #[serde(default = "t")]
     pub hsts: bool,
+    /// `false`: HTTP/1.1 and HTTP/2 only, and no 443/udp rule.
+    #[serde(default = "t")]
+    pub http3: bool,
     /// `public` (ports open to all) or `tailnet` (ports on `tailscale0` only).
     #[serde(default = "CaddySection::d_listen")]
     pub listen: String,

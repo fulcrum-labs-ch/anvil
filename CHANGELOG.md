@@ -225,6 +225,10 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[caddy]`: `http3 = false` serves HTTP/1.1 and HTTP/2 only and removes
+  the `443/udp` rule. Behind a provider firewall that drops UDP, browsers
+  otherwise try HTTP/3 first and hang until they fall back.
+
 - `[itsaplan]`: `admin_email` and `admin_password` let anvil register the
   instance owner itself, through It's a Plan's own sign-up, right after the
   first start, and every run checks that this address owns the instance (a

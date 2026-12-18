@@ -2386,6 +2386,7 @@ mod tests {
             http_port: 80,
             https_port: 443,
             hsts: true,
+            http3: true,
             listen: "public".into(),
             sites: vec![crate::config::schema::CaddySite {
                 domain: d.into(),
