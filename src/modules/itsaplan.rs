@@ -9,12 +9,15 @@
 //! the version are validated at load and sit in the static, diffable
 //! compose file; the five secrets live only in the `.env` (never diffed).
 //! Rollback takes the project down; its named volumes (database,
-//! attachments, pre-migration dumps) are kept.
+//! attachments, pre-migration dumps) are kept. With `admin_email` set,
+//! apply registers that owner once, through the api's sign-up, while no
+//! account exists.
 
 use crate::config::schema::{ComposeProject, ContainersSection, ItsaplanSection};
-use crate::engine::Declaration;
+use crate::engine::{Declaration, ManagedCommand, MARK_FAILED};
+use crate::escape::shell_escape;
 
-use super::containers::ContainersModule;
+use super::containers::{compose_path, ContainersModule};
 use super::Module;
 
 /// Compose project name (upstream's `name:`, so its volumes keep their names).
@@ -237,6 +240,56 @@ impl ItsaplanModule {
         )
     }
 
+    /// A query in the project's postgres as the app's role (socket, no password).
+    fn psql(sql: &str) -> String {
+        format!(
+            "docker compose -p {NAME} -f {} exec -T postgres psql -U itsaplan -d itsaplan -tAc {}",
+            shell_escape(&compose_path(NAME)),
+            shell_escape(sql)
+        )
+    }
+
+    /// True once any account exists: the sign-up runs only before that.
+    fn any_account() -> String {
+        format!(
+            "[ \"$({} 2>/dev/null)\" -gt 0 ] 2>/dev/null",
+            Self::psql("select count(*) from \"user\"")
+        )
+    }
+
+    /// True when `email` owns the instance (role `god`). Probed on every
+    /// run, so an owner someone else claimed never passes as converged.
+    fn owns(email: &str) -> String {
+        format!(
+            "[ \"$({} 2>/dev/null)\" = {} ]",
+            Self::psql("select lower(email) from \"user\" where role = 'god'"),
+            shell_escape(&email.to_lowercase())
+        )
+    }
+
+    /// Register the owner once, through the api's own sign-up (the first
+    /// account becomes `god`), then prove it owns the instance. The body
+    /// goes on curl's stdin from printf (a builtin), never argv.
+    fn admin_bootstrap(&self, email: &str, pass: &str) -> String {
+        let port = self.cfg.api_port;
+        let e = shell_escape(email);
+        format!(
+            "{{ {any} || {{ __ip_i=0; until curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:{port}/ || \
+             [ \"$__ip_i\" -ge 60 ]; do __ip_i=$((__ip_i + 1)); sleep 3; done; \
+             __ip_code=$(printf '%s' {body} | curl -sS --max-time 30 -o /dev/null -w '%{{http_code}}' -X POST \
+             -H 'Content-Type: application/json' -H {origin} --data-binary @- \
+             http://127.0.0.1:{port}/api/auth/sign-up/email) || __ip_code=000; \
+             [ \"$__ip_code\" = 200 ] || {{ \
+             printf '{MARK_FAILED} itsaplan admin %s: sign-up answered HTTP %s\\n' {e} \"$__ip_code\"; false; }}; }}; }} && \
+             {{ {owns} || {{ \
+             printf '{MARK_FAILED} itsaplan admin %s: the instance owner is another account\\n' {e}; false; }}; }}",
+            any = Self::any_account(),
+            body = shell_escape(&admin_body(email, pass)),
+            origin = shell_escape(&format!("Origin: https://{}", self.cfg.domain)),
+            owns = Self::owns(email),
+        )
+    }
+
     /// The project's `.env`: the secrets only.
     fn env(&self) -> std::collections::BTreeMap<String, String> {
         let c = &self.cfg;
@@ -292,8 +345,27 @@ impl Module for ItsaplanModule {
         if let Some(g) = decl.reload.as_mut() {
             g.describe = "itsaplan compose project".into();
         }
+        if let (Some(e), Some(p)) = (&c.admin_email, &c.admin_password) {
+            // Apply only: the rollback, which the host keeps (#39), never
+            // carries the password.
+            decl = decl
+                .command(ManagedCommand::new(
+                    format!("itsaplan owner {e}"),
+                    Self::owns(e),
+                    ": # registered by the guarded reload once the api answers",
+                ))
+                .secret(p)
+                .secret(admin_body(e, p))
+                .apply_only_reload(self.admin_bootstrap(e, p));
+        }
         decl
     }
+}
+
+/// The sign-up body; the display name is the address's local part.
+fn admin_body(email: &str, pass: &str) -> String {
+    let name = email.split('@').next().unwrap_or(email);
+    serde_json::json!({ "email": email, "password": pass, "name": name }).to_string()
 }
 
 #[cfg(test)]
@@ -483,5 +555,142 @@ mod tests {
         let g = d.reload.as_ref().unwrap();
         assert!(g.validate.contains("may publish a port beyond 127.0.0.1"));
         assert!(d.render_apply().contains("POSTGRES_PASSWORD"));
+    }
+
+    fn with_admin() -> ItsaplanModule {
+        let mut m = module();
+        m.cfg.admin_email = Some("Owner@Example.com".into());
+        m.cfg.admin_password = Some("p\"a\\ ss'w0rd".into());
+        m
+    }
+
+    #[test]
+    fn without_an_admin_nothing_registers_an_account() {
+        let d = module().declaration();
+        assert_eq!(d.apply_only_reload, None);
+        assert!(d.commands.iter().all(|c| !c.describe.contains("admin")));
+        assert!(!d.render_apply().contains("sign-up"));
+    }
+
+    #[test]
+    fn the_admin_is_registered_in_apply_only_and_the_password_never_shows() {
+        let d = with_admin().declaration();
+        let cmd = d
+            .commands
+            .iter()
+            .find(|c| c.describe == "itsaplan owner Owner@Example.com")
+            .expect("admin command");
+        // Every probe proves the configured address owns the instance.
+        assert!(
+            cmd.detect.contains(
+                "exec -T postgres psql -U itsaplan -d itsaplan -tAc 'select lower(email) from \"user\" where role = '\\''god'\\'''"
+            ),
+            "{}",
+            cmd.detect
+        );
+        assert!(
+            cmd.detect.ends_with(" = 'owner@example.com' ]"),
+            "{}",
+            cmd.detect
+        );
+        let boot = d.apply_only_reload.clone().unwrap();
+        // Signs up only while no account exists, then always checks the owner.
+        let any = ItsaplanModule::any_account();
+        assert!(any.contains("'select count(*) from \"user\"'"), "{any}");
+        assert!(boot.starts_with(&format!("{{ {any} || {{")), "{boot}");
+        assert!(
+            boot.contains(&format!("&& {{ {} || {{", cmd.detect)),
+            "{boot}"
+        );
+        assert!(
+            boot.contains("curl -fsS --max-time 5 ") && boot.contains("curl -sS --max-time 30 "),
+            "{boot}"
+        );
+        assert!(boot.contains("http://127.0.0.1:3100/api/auth/sign-up/email"));
+        assert!(boot.contains("-H 'Origin: https://plan.example.com'"));
+        // The password is only ever printf's (builtin) argument.
+        assert_eq!(boot.matches("w0rd").count(), 1, "{boot}");
+        assert!(boot.contains(&format!(
+            "printf '%s' {} | curl ",
+            shell_escape(&admin_body("Owner@Example.com", "p\"a\\ ss'w0rd"))
+        )));
+        // Rollback (kept on the host, #39) and every shown script carry none of it.
+        assert!(!d.render_rollback().contains("w0rd"));
+        assert!(!d.redact(&d.render_apply()).contains("w0rd"));
+        assert!(!d.redact(&d.render_probe()).contains("w0rd"));
+    }
+
+    /// Runs the bootstrap with docker, curl and sleep stubbed: N accounts
+    /// exist, the sign-up answers CODE, G is the owner's address after it.
+    fn bootstrap(n: &str, code: &str, god: &str) -> (bool, String) {
+        let m = with_admin();
+        let (e, p) = (
+            m.cfg.admin_email.clone().unwrap(),
+            m.cfg.admin_password.clone().unwrap(),
+        );
+        let script = format!(
+            "T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT\n\
+             docker() {{ case \"$*\" in *count*) printf '%s\\n' \"$N\";; *god*) printf '%s\\n' \"$G\";; esac; }}\n\
+             curl() {{ echo \"$*\" >> \"$T/argv\"; case \"$*\" in *sign-up*) cat > \"$T/body\"; printf '%s' \"$CODE\";; esac; }}\n\
+             sleep() {{ :; }}\n\
+             N={} CODE={} G={} rc=0\n\
+             {} || rc=$?\n\
+             echo \"rc=$rc\"; cat \"$T/body\" 2>/dev/null; echo; echo ARGV; cat \"$T/argv\" 2>/dev/null",
+            shell_escape(n),
+            shell_escape(code),
+            shell_escape(god),
+            m.admin_bootstrap(&e, &p),
+        );
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.starts_with("rc=0\n"), out)
+    }
+
+    #[test]
+    fn bootstrap_registers_once_and_proves_the_account_owns_the_instance() {
+        // The owner exists: nothing is posted.
+        let (ok, out) = bootstrap("1", "200", "owner@example.com");
+        assert!(ok, "{out}");
+        assert!(!out.contains("sign-up"), "{out}");
+        // Someone else claimed it: nothing is posted, and the apply fails.
+        let (ok, out) = bootstrap("1", "200", "other@example.com");
+        assert!(!ok);
+        assert!(!out.contains("sign-up"), "{out}");
+        assert!(
+            out.contains("the instance owner is another account"),
+            "{out}"
+        );
+        // None yet: one sign-up, password on stdin only, owner checked.
+        let (ok, out) = bootstrap("0", "200", "owner@example.com");
+        assert!(ok, "{out}");
+        assert!(
+            out.contains(&admin_body("Owner@Example.com", "p\"a\\ ss'w0rd")),
+            "{out}"
+        );
+        let argv = out.split_once("\nARGV\n").unwrap().1;
+        assert!(
+            argv.contains("-X POST") && argv.contains("/api/auth/sign-up/email"),
+            "{argv}"
+        );
+        assert!(!argv.contains("w0rd"), "{argv}");
+        // Refused, or someone else owns it: FAILED, so the apply fails.
+        let (ok, out) = bootstrap("0", "403", "");
+        assert!(!ok);
+        assert!(
+            out.contains("FAILED: itsaplan admin Owner@Example.com: sign-up answered HTTP 403"),
+            "{out}"
+        );
+        let (ok, out) = bootstrap("0", "200", "other@example.com");
+        assert!(!ok);
+        assert!(
+            out.contains(
+                "FAILED: itsaplan admin Owner@Example.com: the instance owner is another account"
+            ),
+            "{out}"
+        );
     }
 }

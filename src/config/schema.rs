@@ -1736,6 +1736,13 @@ pub struct ItsaplanSection {
     /// `basic_auth`; set it once you have registered.
     #[serde(default)]
     pub owner_registered: bool,
+    /// The instance owner anvil registers itself, right after the first
+    /// start, so nobody else can claim it (and the sites may be open). Set
+    /// both or neither; registered once, never reset.
+    #[serde(default)]
+    pub admin_email: Option<String>,
+    #[serde(default)]
+    pub admin_password: Option<String>,
     #[serde(default)]
     pub order_override: OrderOverride,
 }

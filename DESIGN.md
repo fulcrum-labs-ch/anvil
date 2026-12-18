@@ -272,13 +272,15 @@ Each section deserializes to a spec; every spec also accepts an `order_override`
 - R45a. `[itsaplan]` — `domain`, `api_domain`, `version`,
   `api_port`/`web_port`(u16), `postgres_password`, `better_auth_secret`,
   `app_encryption_key`, `s3_access_key_id`, `s3_secret_access_key`,
-  `owner_registered`(bool). `domain` and `api_domain` are two different DNS
+  `owner_registered`(bool), `admin_email`/`admin_password` (both or neither;
+  an address and 8–128 characters). `domain` and `api_domain` are two different DNS
   hostnames sharing a parent domain that is not a public suffix (it becomes
   the session cookie's domain). `version` defaults to a pinned release
   (`1.13.0`) and must match `MAJOR.MINOR.PATCH`. The ports (defaults
   3100/3101) are two different non-zero ports. `postgres_password` must be
-  URL-safe — it is embedded in `DATABASE_URL`. Until `owner_registered` is
-  `true`, validation refuses a `[caddy]` site in front of either port without
+  URL-safe — it is embedded in `DATABASE_URL`. Unless `owner_registered` is
+  `true`, or the admin fields are set (anvil then registers the owner) and the
+  site listens on the tailnet only, validation refuses a `[caddy]` site in front of either port without
   `allow` or `basic_auth`: the first account to register becomes instance
   admin. Refused on a Podman host.
 - R46. `[vector]` — `greptimedb_host`, `greptimedb_grpc_port`/`_http_port`(u16),
