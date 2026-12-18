@@ -243,7 +243,9 @@ impl ItsaplanModule {
     /// A query in the project's postgres as the app's role (socket, no password).
     fn psql(sql: &str) -> String {
         format!(
-            "docker compose -p {NAME} -f {} exec -T postgres psql -U itsaplan -d itsaplan -tAc {}",
+            // `</dev/null`: compose exec forwards stdin even with -T, and the
+            // scripts arrive on `bash -s`'s stdin.
+            "docker compose -p {NAME} -f {} exec -T postgres psql -U itsaplan -d itsaplan -tAc {} </dev/null",
             shell_escape(&compose_path(NAME)),
             shell_escape(sql)
         )
@@ -648,6 +650,38 @@ mod tests {
             .unwrap();
         let out = String::from_utf8_lossy(&out.stdout).into_owned();
         (out.starts_with("rc=0\n"), out)
+    }
+
+    /// The probe goes to the host on `bash -s`'s stdin. `docker compose exec`
+    /// forwards stdin even with `-T`: unguarded, the owner query swallows
+    /// the rest of the probe, the file checks never run and a drifted
+    /// compose file passes as aligned.
+    #[test]
+    fn the_owner_query_leaves_the_rest_of_the_probe_on_stdin() {
+        // Like the real one: only `exec` reads stdin.
+        let stub = "docker() { case \"$*\" in *exec*) cat >/dev/null; printf '%s\\n' owner@example.com;; esac; }\n";
+        let mut child = std::process::Command::new("bash")
+            .arg("-s")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let probe = with_admin().declaration().render_probe();
+        std::io::Write::write_all(
+            child.stdin.as_mut().unwrap(),
+            format!("{stub}{probe}").as_bytes(),
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.contains("OK: itsaplan owner Owner@Example.com"),
+            "{out}"
+        );
+        assert!(
+            out.contains("/etc/anvil/compose/itsaplan/compose.yaml"),
+            "the file checks after the owner query never ran:\n{out}"
+        );
     }
 
     #[test]
