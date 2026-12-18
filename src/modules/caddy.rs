@@ -7,7 +7,7 @@
 //! - `/etc/caddy/Caddyfile` is static managed content (so `diff` shows it); it
 //!   holds no secrets. Basic-auth hashes live in per-site snippets computed on
 //!   the host (`0640 root:caddy`), imported by path.
-//! - ufw gets 80/tcp, 443/tcp and 443/udp (HTTP/3) when ufw is installed;
+//! - ufw gets 80/tcp, 443/tcp and 443/udp (HTTP/3; not with `http3 = false`) when ufw is installed;
 //!   with every site on the tailnet (`listen = "tailnet"`, per site or for
 //!   all) it allows only 443 tcp/udp, on `tailscale0`. A tailnet site beside
 //!   a public one shares the public ports, so Caddy answers it with 403 for
@@ -353,6 +353,9 @@ impl CaddyModule {
         if c.https_port != 443 {
             s.push_str(&format!("\thttps_port {}\n", c.https_port));
         }
+        if !c.http3 {
+            s.push_str("\tservers {\n\t\tprotocols h1 h2\n\t}\n");
+        }
         match c.ca.as_str() {
             "staging" => s.push_str(&format!("\tacme_ca {LE_STAGING}\n")),
             "internal" => s.push_str("\tlocal_certs\n\tskip_install_trust\n"),
@@ -647,7 +650,7 @@ impl CaddyModule {
     /// Tailnet: no ACME site is allowed there, so HTTP stays shut.
     /// Switching between the two deletes the other mode's rules.
     fn ufw_commands(&self) -> Vec<ManagedCommand> {
-        let (add, stale) = self.ufw_rules();
+        let (add, stale) = (self.ufw_rules().0, self.stale_rules());
         let mode = if opens_public_ports(&self.cfg) {
             "a site is public"
         } else {
@@ -834,7 +837,7 @@ impl CaddyModule {
                 shell_escape(&format!("firewall {rule} (caddy)"))
             ));
         }
-        for (rule, comment) in self.ufw_rules().1 {
+        for (rule, comment) in self.stale_rules() {
             if self.firewall_allows.contains(&rule) {
                 continue;
             }
@@ -908,29 +911,51 @@ impl CaddyModule {
     /// then the other mode's, which are stale.
     fn ufw_rules(&self) -> (Vec<UfwRule>, Vec<UfwRule>) {
         let c = &self.cfg;
-        let public = [
+        let public: Vec<UfwRule> = [
             (c.http_port, "tcp"),
             (c.https_port, "tcp"),
             (c.https_port, "udp"),
         ]
-        .map(|(port, proto)| (format!("allow {port}/{proto}"), ""));
+        .into_iter()
+        .filter(|(_, proto)| c.http3 || *proto == "tcp")
+        .map(|(port, proto)| (format!("allow {port}/{proto}"), ""))
+        .collect();
         // The comment keeps tailscale's rollback (which re-opens every bare
         // `… proto tcp` tailscale0 rule as world-open SSH) off these ports,
         // and marks the rule as caddy's for the delete below.
-        let tailnet = ["tcp", "udp"].map(|proto| {
-            (
-                format!(
-                    "allow in on tailscale0 to any port {} proto {proto}",
-                    c.https_port
-                ),
-                " comment 'anvil caddy'",
-            )
-        });
+        let tailnet: Vec<UfwRule> = ["tcp", "udp"]
+            .into_iter()
+            .filter(|proto| c.http3 || *proto == "tcp")
+            .map(|proto| {
+                (
+                    format!(
+                        "allow in on tailscale0 to any port {} proto {proto}",
+                        c.https_port
+                    ),
+                    " comment 'anvil caddy'",
+                )
+            })
+            .collect();
         if opens_public_ports(c) {
-            (public.to_vec(), tailnet.to_vec())
+            (public, tailnet)
         } else {
-            (tailnet.to_vec(), public.to_vec())
+            (tailnet, public)
         }
+    }
+
+    /// The other mode's rules, and with `http3 = false` the udp rules of
+    /// both modes that an earlier apply opened.
+    fn stale_rules(&self) -> Vec<UfwRule> {
+        let mut v = self.ufw_rules().1;
+        if !self.cfg.http3 {
+            let p = self.cfg.https_port;
+            v.push((format!("allow {p}/udp"), ""));
+            v.push((
+                format!("allow in on tailscale0 to any port {p} proto udp"),
+                " comment 'anvil caddy'",
+            ));
+        }
+        v
     }
 
     /// Restart tailscaled when its drop-in changed (or always in rollback,
@@ -1240,6 +1265,7 @@ mod tests {
             http_port: 80,
             https_port: 443,
             hsts: true,
+            http3: true,
             listen: "public".into(),
             sites: vec![site("git.example.com", "127.0.0.1:3000")],
             order_override: Default::default(),
@@ -1369,6 +1395,49 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             format!("basic_auth {{\n\tops {HASH}\n}}\n")
+        );
+    }
+
+    #[test]
+    fn http3_off_serves_h1_and_h2_and_closes_the_udp_rules() {
+        // Default: Caddy's own protocols, nothing spelled out.
+        assert!(!module(|_| {}).caddyfile().contains("protocols"));
+        let m = module(|c| c.http3 = false);
+        assert!(
+            m.caddyfile()
+                .contains("\tservers {\n\t\tprotocols h1 h2\n\t}\n"),
+            "{}",
+            m.caddyfile()
+        );
+        let d = m.declaration();
+        assert_eq!(d.owns, ["ufw:allow 80/tcp", "ufw:allow 443/tcp"]);
+        // The udp rules an earlier apply opened go, in either mode.
+        let apply = d.render_apply();
+        for rule in [
+            "allow 443/udp",
+            "allow in on tailscale0 to any port 443 proto udp",
+        ] {
+            assert!(
+                d.commands
+                    .iter()
+                    .any(|c| c.describe
+                        == format!("firewall remove {rule} (caddy, a site is public)")),
+                "{rule}"
+            );
+            // Public: removed after the guarded reload, with the stale mode's.
+            assert!(
+                apply.contains(&format!("then ufw delete {rule} >/dev/null")),
+                "{rule}"
+            );
+        }
+        let t = module(|c| {
+            tailnet(c);
+            c.http3 = false;
+        })
+        .declaration();
+        assert_eq!(
+            t.owns,
+            ["ufw:allow in on tailscale0 to any port 443 proto tcp"]
         );
     }
 
