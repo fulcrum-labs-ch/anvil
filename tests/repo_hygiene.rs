@@ -4,13 +4,14 @@
 
 use std::process::Command;
 
-const PRIVATE: [&str; 7] = [
+const PRIVATE: [&str; 8] = [
     ".ops",
     "docs/plan",
     "docs/capabilities",
     "tasks.md",
     ".opencode",
     ".claude/skills",
+    ".agents/skills",
     "*.local.md",
 ];
 

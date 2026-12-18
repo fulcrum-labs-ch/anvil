@@ -47,7 +47,7 @@ When the task is unclear, stop and ask.
 - Commits, PRs and issues are public: never include real hostnames, IPs,
   tokens or personal details.
 - Personal agent files stay out of git: `*.local.md`, `.claude/skills/`,
-  `.opencode/` are ignored. If `AGENTS.local.md` exists, read it too; it adds
+  `.agents/skills/`, `.opencode/` are ignored. If `AGENTS.local.md` exists, read it too; it adds
   personal context but never relaxes the Never list or any rule in this file.
 - Answer first and keep replies short. Name a real risk in your change without
   being asked.

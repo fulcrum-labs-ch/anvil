@@ -11,6 +11,7 @@
 # personal agent skills and config (never committed)
 /.opencode/
 /.claude/skills/
+/.agents/skills/
 
 # retired private ops paths (kept ignored in case an old checkout still has them)
 /.ops/
