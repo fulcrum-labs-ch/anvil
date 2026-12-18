@@ -280,12 +280,13 @@ capacity = 1
 #   api_token = "${FORGEJO_API_TOKEN:-}",  # write:organization (org owner), write:repository or write:admin
 #   owner = "acme"                         # or "acme/app"; omitted = instance-wide
 
-# Claude Code and OpenCode for the no-sudo [users] account above; log in once
-# per agent over `ssh -t agent@host` (docs/modules/coding-agents.md).
+# Claude Code, OpenCode and Antigravity CLI for the no-sudo [users] account above;
+# log in once per agent over `ssh -t agent@host` (docs/modules/coding-agents.md).
 [coding_agents]
 user = "agent"
 claude_code = "stable"                     # installer channel: "latest" | "none"
-opencode = "latest"                        # or a version for the v2 installer, or "none"; both self-update
+opencode = "latest"                        # or a version for the v2 installer, or "none"; self-updates
+antigravity = "latest"                     # "latest" | "none" (default "none"); Antigravity CLI (agy), self-updates
 skills = [{ source = "vercel-labs/skills", names = ["find-skills"] }]
 claude_marketplaces = ["anthropics/claude-plugins-official"]
 claude_plugins = ["commit-commands@claude-plugins-official"]

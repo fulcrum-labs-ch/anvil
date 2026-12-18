@@ -1171,7 +1171,8 @@ directory, unit and GitHub runner name — don't rename once applied):
 | `user` | `"agent"` — a `[users].create` account with `sudo = false`, in `sshd.allow_users` when that is set; never a runner, `beszel`, `git` or `root` |
 | `claude_code` | `"stable"` — the native installer's channel; `"latest"` or `"none"` |
 | `opencode` | `"latest"`; a version for the v2 installer's `--version` (used at install), or `"none"` |
-| `skills` | `[]` — `{ source = "owner/repo" or https URL, names = [...], agents = ["claude-code", "opencode"] }` |
+| `antigravity` | `"none"` (opt-in) — `"latest"` installs Antigravity CLI (`agy`) via its official installer (self-updating) |
+| `skills` | `[]` — `{ source = "owner/repo" or https URL, names = [...], agents = ["claude-code", "opencode", "antigravity"] }` |
 | `claude_marketplaces`, `claude_plugins`, `opencode_plugins`, `opencode_mcp` | empty — plugins as `<name>@<marketplace>`; `opencode_mcp = { name = ["cmd", "arg"] }` |
 | `claude_code_mode` | unset — `true`/`false` sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` to `"1"`/`"0"` in the user's `~/.claude/settings.json` `env` (other keys kept); unset leaves it alone |
 | `setup` | unset — `{ url = "https://…", rev = "<40 hex>", run = "<relative path>" }`, run as the user after the lists |

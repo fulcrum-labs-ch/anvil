@@ -1,8 +1,8 @@
 # Coding agents (`[coding_agents]`)
 
-Claude Code and OpenCode on the VPS for one unprivileged login user, reached
-from your Mac with Orca over SSH. Design and security model:
-[docs/design/coding-agents.md](../design/coding-agents.md).
+Claude Code, OpenCode and Antigravity CLI on the VPS for one unprivileged
+login user, reached from your Mac with Orca over SSH. Design and security
+model: [docs/design/coding-agents.md](../design/coding-agents.md).
 
 > The agent runs arbitrary code as its user, including code from any prompt
 > injection it reads. Treat that user as untrusted: no sudo, its own tokens.
@@ -23,6 +23,7 @@ allow_users = ["admin", "agent"]
 user = "agent"                             # a [users] account with sudo = false
 claude_code = "stable"                     # "latest" | "none"
 opencode = "latest"                        # or a version for the v2 installer, or "none"
+antigravity = "latest"                     # "latest" | "none" (default "none"); Antigravity CLI (agy)
 skills = [
   { source = "vercel-labs/skills", names = ["find-skills"] },
   { source = "example-org/claude-skills", agents = ["opencode"] },
@@ -46,6 +47,7 @@ After `anvil apply`:
 |---|---|
 | `claude` (Anthropic's native installer, run as `agent`) | `~agent/.local/bin/claude`, self-updating |
 | `opencode` (OpenCode's v2 installer, run as `agent`) | `~agent/.opencode/bin/opencode` (linked as `~/.local/bin/opencode`), self-updating |
+| `agy` (Antigravity CLI installer, run as `agent`, opt-in) | `~agent/.local/bin/agy`, self-updating |
 | Node.js 24 (with npm/npx) | NodeSource apt repo, key pinned in anvil: the distro's 20/22 is too old for context-mode v2 (≥ 24.15). Replaces a distro `nodejs`/`npm`; rollback keeps it |
 | git, build tools, python3 | distro packages |
 | Skills, plugins, MCP servers, `setup` | the agent's home, installed **as `agent`** |
@@ -55,7 +57,7 @@ After `anvil apply`:
 | `/etc/tmpfiles.d/anvil-coding-agents.conf` | files in `~agent/.cache/tmp` are removed 7 days after their last use (read, write or change), by the daily `systemd-tmpfiles-clean.timer`. Per file: a long session keeps what it still uses |
 | Rootless Docker or Podman, `DOCKER_HOST` | only with `docker = "rootless"` (below) |
 
-Both agents update themselves (`claude update` works); anvil only checks
+Installed agents update themselves (`claude update`, `agy update` work); anvil only checks
 that they run, so an update is never drift. Lists only add; `anvil apply --no-check` refreshes them. A private `setup` repo waits
 until `agent` has a GitHub login (below), then the next apply runs it.
 
@@ -165,6 +167,7 @@ no MCP servers there is nothing to wrap.
 |---|---|---|
 | Claude Code | `ssh -t agent@host claude` | `/login`, open the URL, paste the code |
 | OpenCode | `ssh -t agent@host opencode` | `/connect` |
+| Antigravity CLI | `ssh -t agent@host agy login --no-browser` | open the URL, paste the authorization code |
 | GitHub (private repos, pushes) | `ssh -t agent@host gh auth login` (`gh` from `[packages]`) | or a fine-grained PAT for the agent's repos only |
 
 Give the agent its own tokens, scoped to what it needs.
@@ -251,7 +254,8 @@ in the Orca app. The phone must be on the tailnet.
 ## Rollback
 
 `anvil rollback --only coding_agents` removes, if anvil installed them,
-`~/.local/bin/claude`, `~/.local/share/claude` `~/.opencode/bin` and `~/.local/bin/opencode`, plus
+`~/.local/bin/claude`, `~/.local/share/claude`, `~/.opencode/bin`, `~/.local/bin/opencode`,
+`~/.local/bin/agy` and `~/.cache/antigravity`, plus
 linger, the caps drop-in, the `TMPDIR` script, the `tmpfiles.d` rule, the
 build cache timer with cargo-sweep, the marker and the `setup`
 checkout. With `orca_server`, it stops the server, removes its unit and ufw
@@ -259,5 +263,5 @@ rule, and keeps `orca-ide` installed (`apt purge orca-ide`); roll back
 before removing the table.
 
 It keeps the account and everything in its home: `~/.agents`, `~/.claude`,
-`~/.config/opencode`, `~/.local/share/opencode`, `~/.orca-remote`, `~/.orca`, logins
+`~/.config/opencode`, `~/.local/share/opencode`, `~/.gemini`, `~/.orca-remote`, `~/.orca`, logins
 and repos. Remove those by hand or with the setup repo's `prune.py`.

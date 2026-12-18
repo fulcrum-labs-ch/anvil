@@ -1412,8 +1412,14 @@ impl Config {
             &c.claude_code,
             &["stable", "latest", "none"],
         )?;
+        validate_enum(
+            "coding_agents.antigravity",
+            &c.antigravity,
+            &["latest", "none"],
+        )?;
         let claude = c.claude_code != "none";
         let opencode = c.opencode != "none";
+        let antigravity = c.antigravity != "none";
         // The v2 installer's `--version` (e.g. 2.2.5, 0.0.0-beta-17236).
         let version = c.opencode.starts_with(|ch: char| ch.is_ascii_digit())
             && c.opencode
@@ -1438,7 +1444,7 @@ impl Config {
                 Ok(())
             }
         };
-        if !(claude || opencode)
+        if !(claude || opencode || antigravity)
             && !(c.skills.is_empty()
                 && c.claude_marketplaces.is_empty()
                 && c.claude_plugins.is_empty()
@@ -1447,7 +1453,8 @@ impl Config {
                 && c.setup.is_none())
         {
             return err(
-                "lists and setup need an agent: claude_code and opencode are both \"none\"".into(),
+                "lists and setup need an agent: claude_code, opencode and antigravity are all \"none\""
+                    .into(),
             );
         }
         for s in &c.skills {
@@ -1473,9 +1480,12 @@ impl Config {
                 validate_enum(
                     "coding_agents.skills.agents",
                     a,
-                    &["claude-code", "opencode"],
+                    &["claude-code", "opencode", "antigravity"],
                 )?;
-                if (a == "claude-code" && !claude) || (a == "opencode" && !opencode) {
+                if (a == "claude-code" && !claude)
+                    || (a == "opencode" && !opencode)
+                    || (a == "antigravity" && !antigravity)
+                {
                     return err(format!(
                         "skills: {:?} targets {a}, which is not installed",
                         s.source
