@@ -1,6 +1,6 @@
 //! The `coding_agents` module (docs/design/coding-agents.md): Claude
-//! Code and OpenCode v2 from their official installers, run as one
-//! unprivileged login user and self-updating in its home.
+//! Code, OpenCode v2 and Antigravity CLI from their official installers,
+//! run as one unprivileged login user and self-updating in its home.
 //! Skills, plugins, MCP servers and an optional setup repo are installed **as
 //! that user** (`runuser`): root never writes into the agent's home.
 
@@ -133,6 +133,19 @@ const OPENCODE: Installer = Installer {
     owned: &[".opencode/bin", ".local/bin/opencode"],
 };
 
+const ANTIGRAVITY: Installer = Installer {
+    name: "Antigravity CLI",
+    token: "antigravity",
+    bin: ".local/bin/agy",
+    install: "__inst=$(mktemp)\n\
+              trap 'rm -f \"$__inst\"' EXIT\n\
+              curl --proto '=https' --proto-redir '=https' -fsSL https://antigravity.google/cli/install.sh -o \"$__inst\"\n\
+              printf '%s  %s\\n' '62966c07365423bd4dc209355060744058fb30d60f5323e2d360e39de64e5042' \"$__inst\" | sha256sum -c - >/dev/null 2>&1 || { echo \"https://antigravity.google/cli/install.sh no longer matches its pinned checksum: upstream changed it, and anvil's pin needs a bump\"; exit 1; }\n\
+              bash \"$__inst\" \"$@\"\n\
+              rm -f \"$__inst\"",
+    owned: &[".local/bin/agy", ".cache/antigravity"],
+};
+
 /// Python tail shared by the JSON helpers: writes `c` to `p` through a unique
 /// 0600 temp file in the same directory, keeping an existing file's mode and
 /// writing through a symlink.
@@ -211,7 +224,7 @@ const MARKER: &str = ".agents/.anvil-coding-agents";
 const SETUP_DIR: &str = ".local/share/anvil/setup";
 /// What the agent's home keeps after rollback (its data, docs/design/coding-agents.md §2).
 const KEPT: &str =
-    "~/.agents ~/.claude ~/.config/opencode ~/.local/share/opencode ~/.orca-remote ~/.orca ~/.config/orca";
+    "~/.agents ~/.claude ~/.config/opencode ~/.local/share/opencode ~/.gemini ~/.orca-remote ~/.orca ~/.config/orca";
 /// Exit code of the agent script when a private `setup` repo needs a login.
 const WAITS_FOR_GITHUB: u8 = 3;
 
@@ -271,6 +284,10 @@ impl CodingAgentsModule {
         self.cfg.opencode != "none"
     }
 
+    fn antigravity(&self) -> bool {
+        self.cfg.antigravity != "none"
+    }
+
     /// `-a` values for `npx skills` and `AGENTS` for `setup`.
     fn agents(&self) -> Vec<&'static str> {
         let mut a = Vec::new();
@@ -279,6 +296,9 @@ impl CodingAgentsModule {
         }
         if self.opencode() {
             a.push("opencode");
+        }
+        if self.antigravity() {
+            a.push("antigravity");
         }
         a
     }
@@ -398,6 +418,9 @@ impl CodingAgentsModule {
             };
             v.push((&OPENCODE, args));
         }
+        if self.antigravity() {
+            v.push((&ANTIGRAVITY, vec![]));
+        }
         v
     }
 
@@ -490,11 +513,13 @@ impl CodingAgentsModule {
         s
     }
 
-    /// The hash the marker must hold: lists and `setup`. No agent version:
-    /// both update themselves, and every update would re-run the installers.
+    /// The hash the marker must hold: enabled agents, lists and `setup`. No
+    /// agent version: they update themselves, and every update would re-run
+    /// the installers.
     fn marker_hash(&self) -> String {
         let c = &self.cfg;
         let spec = serde_json::json!({
+            "agents": self.agents(),
             "skills": c.skills,
             "claude_marketplaces": c.claude_marketplaces,
             "claude_plugins": c.claude_plugins,
@@ -1153,7 +1178,7 @@ impl CodingAgentsModule {
         let mut agents = String::new();
         let legacy = self.orca_restore_legacy();
         // Both, so switching an agent to "none" still lets rollback remove it.
-        for i in [&CLAUDE, &OPENCODE] {
+        for i in [&CLAUDE, &OPENCODE, &ANTIGRAVITY] {
             let t = shell_escape(&format!("{}:{}", i.token, self.cfg.user));
             let paths: Vec<String> = i.owned.iter().map(|p| format!("\"$__home/{p}\"")).collect();
             let shown: Vec<String> = i.owned.iter().map(|p| format!("~/{p}")).collect();
@@ -1359,7 +1384,7 @@ mod tests {
     fn a_changed_installer_script_says_so_and_never_runs() {
         // Upstream rotates its installer script; the pin then needs a bump,
         // and the failure has to say that, not just "exit 1".
-        for i in [&CLAUDE, &OPENCODE] {
+        for i in [&CLAUDE, &OPENCODE, &ANTIGRAVITY] {
             let script = format!(
                 "set -euo pipefail\nsha256sum() {{ shasum -a 256 \"$@\"; }}\n\
                  curl() {{ while [ $# -gt 1 ]; do shift; done; echo 'echo ran' > \"$1\"; }}\n{}",
@@ -1540,7 +1565,27 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             .render_apply();
         assert!(!apply.contains("install.sh") && !apply.contains("opencode.ai"));
         let s = module("claude_code = \"none\"\nskills = [{ source = \"o/r\" }]").agent_script();
-        assert!(s.contains("-a 'opencode'") && !s.contains("claude-code"));
+        assert!(
+            s.contains("-a 'opencode'") && !s.contains("claude-code") && !s.contains("antigravity")
+        );
+        let agy_only = module(
+            "claude_code = \"none\"\nopencode = \"none\"\nantigravity = \"latest\"\n\
+             skills = [{ source = \"o/r\" }]\n\
+             setup = { url = \"https://x/r.git\", rev = \"0123456789abcdef0123456789abcdef01234567\", run = \"i.sh\" }",
+        );
+        let agy_apply = agy_only.declaration().render_apply();
+        assert!(
+            agy_apply.contains("https://antigravity.google/cli/install.sh")
+                && !agy_apply.contains("claude.ai")
+                && !agy_apply.contains("opencode.ai")
+        );
+        let agy_script = agy_only.agent_script();
+        assert!(
+            agy_script.contains("-a 'antigravity'")
+                && !agy_script.contains("claude-code")
+                && !agy_script.contains("opencode")
+                && agy_script.contains("AGENTS='antigravity'")
+        );
         assert!(!s.contains("marketplace update"));
         assert!(module(WIDE)
             .agent_script()
@@ -1864,9 +1909,12 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             "rm -rf \"$__home/.local/bin/claude\" \"$__home/.local/share/claude\"",
             "__anvil_created 'opencode:agent'",
             "rm -rf \"$__home/.opencode/bin\" \"$__home/.local/bin/opencode\"",
+            "__anvil_created 'antigravity:agent'",
+            "rm -rf \"$__home/.local/bin/agy\" \"$__home/.cache/antigravity\"",
             "loginctl disable-linger 'agent'",
             "rm -rf \"$__home/.agents/.anvil-coding-agents\" \"$__home/.local/share/anvil/setup\"",
             "OK: %s keeps its data: ~/.agents ~/.claude",
+            "~/.gemini",
             "systemctl daemon-reload",
         ] {
             assert!(rb.contains(want), "{want}");
@@ -1876,7 +1924,8 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
 
     #[test]
     fn agents_come_from_their_installers_as_the_agent() {
-        let d = module("claude_code = \"latest\"\nopencode = \"2.2.5\"").declaration();
+        let d = module("claude_code = \"latest\"\nopencode = \"2.2.5\"\nantigravity = \"latest\"")
+            .declaration();
         let pos = |p: &str| {
             d.commands
                 .iter()
@@ -1897,6 +1946,13 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
                 " bash '--version' '2.2.5' 2>&1",
                 ".local/bin/opencode",
                 "'opencode:agent'",
+            ),
+            (
+                "Antigravity CLI",
+                "https://antigravity.google/cli/install.sh",
+                " bash  2>&1",
+                ".local/bin/agy",
+                "'antigravity:agent'",
             ),
         ] {
             let c = &d.commands[pos(name)];
@@ -1929,11 +1985,17 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             // Before the lists: `claude plugin` and `opencode plugin` need them.
             assert!(pos(name) < pos("skills, plugins"), "{name}");
         }
-        // "latest" passes no --version.
-        assert!(!module("")
-            .declaration()
-            .render_apply()
-            .contains("'--version'"));
+        // "latest" passes no --version; antigravity defaults to "none".
+        let def_apply = module("").declaration().render_apply();
+        assert!(!def_apply.contains("'--version'"));
+        assert!(!def_apply.contains("antigravity.google"));
+        // Enabled Antigravity renders valid bash for probe, apply and rollback.
+        for s in [&d.render_probe(), &d.render_apply(), &d.render_rollback()] {
+            bash_n(s);
+        }
+        assert!(d
+            .installs
+            .contains(&"Antigravity CLI (self-updating)".to_string()));
         // The lists find both binaries.
         assert!(module("")
             .lists()
@@ -2470,7 +2532,9 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
     fn marker_hash_covers_lists_and_setup_not_versions() {
         let h = |t: &str| module(t).marker_hash();
         assert_ne!(h(""), h("skills = [{ source = \"o/r\" }]"));
-        // Both agents update themselves: no version reaches the marker.
+        // Enabling another agent changes the target set so lists/setup re-run for it.
+        assert_ne!(h(""), h("antigravity = \"latest\""));
+        // Agents update themselves: no version or channel reaches the marker.
         assert_eq!(h(""), h("opencode = \"2.3.0\"\nclaude_code = \"latest\""));
         // Code Mode has its own command: a toggle never re-runs the installers.
         assert_eq!(h(""), h("claude_code_mode = true"));

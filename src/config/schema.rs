@@ -1944,7 +1944,7 @@ impl ForgejoRunnerSection {
 
 // --- [coding_agents] ------------------------------------------------
 
-/// Claude Code and OpenCode for one unprivileged login user
+/// Claude Code, OpenCode and Antigravity CLI for one unprivileged login user
 /// (docs/design/coding-agents.md).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1958,6 +1958,9 @@ pub struct CodingAgentsSection {
     /// `"latest"`, a version for the v2 installer's `--version`, or `"none"`.
     #[serde(default = "CodingAgentsSection::d_opencode")]
     pub opencode: String,
+    /// `"latest"` or `"none"` (opt-in; default `"none"`).
+    #[serde(default = "CodingAgentsSection::d_antigravity")]
+    pub antigravity: String,
     #[serde(default)]
     pub skills: Vec<SkillSource>,
     #[serde(default)]
@@ -2036,6 +2039,9 @@ impl CodingAgentsSection {
     fn d_opencode() -> String {
         "latest".into()
     }
+    fn d_antigravity() -> String {
+        "none".into()
+    }
     fn d_docker() -> String {
         "none".into()
     }
@@ -2049,7 +2055,7 @@ pub struct SkillSource {
     pub source: String,
     #[serde(default)]
     pub names: Vec<String>,
-    /// `claude-code` and/or `opencode`; unset = the installed agents.
+    /// `claude-code`, `opencode` and/or `antigravity`; unset = the installed agents.
     #[serde(default)]
     pub agents: Option<Vec<String>>,
 }
@@ -2361,8 +2367,13 @@ jwt_secret = "j"
     fn coding_agents_defaults_are_pinned() {
         let c: CodingAgentsSection = empty();
         assert_eq!(
-            (c.user.as_str(), c.claude_code.as_str(), c.opencode.as_str()),
-            ("agent", "stable", "latest")
+            (
+                c.user.as_str(),
+                c.claude_code.as_str(),
+                c.opencode.as_str(),
+                c.antigravity.as_str(),
+            ),
+            ("agent", "stable", "latest", "none")
         );
         assert!(c.skills.is_empty() && c.setup.is_none() && c.orca_server.is_none());
         let o: OrcaServer = empty();

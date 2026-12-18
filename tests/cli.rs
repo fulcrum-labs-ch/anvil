@@ -3484,6 +3484,7 @@ fn validate_rejects_bad_coding_agents_configs() {
         ),
         (format!("{ok}opencode = \"v2\"\n"), "coding_agents.opencode"),
         (format!("{ok}opencode = \"2.2.5;x\"\n"), "coding_agents.opencode"),
+        (format!("{ok}antigravity = \"beta\"\n"), "coding_agents.antigravity"),
         (format!("{ok}skills = [{{ source = \"not a repo\" }}]\n"), "skills.source"),
         (format!("{ok}skills = [{{ source = \"o/\" }}]\n"), "skills.source"),
         (format!("{ok}skills = [{{ source = \"o/r\", names = [\"a b\"] }}]\n"), "skills.names"),
@@ -3493,8 +3494,12 @@ fn validate_rejects_bad_coding_agents_configs() {
             "targets opencode, which is not installed",
         ),
         (
+            format!("{ok}skills = [{{ source = \"o/r\", agents = [\"antigravity\"] }}]\n"),
+            "targets antigravity, which is not installed",
+        ),
+        (
             format!("{ok}claude_code = \"none\"\nopencode = \"none\"\nskills = [{{ source = \"o/r\" }}]\n"),
-            "both \"none\"",
+            "all \"none\"",
         ),
         (format!("{ok}claude_plugins = [\"nomarketplace\"]\n"), "<name>@<marketplace>"),
         (format!("{ok}claude_plugins = [\"a@\"]\n"), "<name>@<marketplace>"),
@@ -3559,12 +3564,22 @@ fn validate_rejects_bad_coding_agents_configs() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let good = run("ok", &format!("{ok}opencode = \"0.0.0-beta-17236\"\nskills = [{{ source = \"https://git.example.org/s.git\", agents = [\"claude-code\", \"opencode\"] }}]\nclaude_marketplaces = [\"o/m\"]\nclaude_plugins = [\"p@m\"]\nopencode_plugins = [\"p\"]\nopencode_mcp = {{ m = [\"npx\", \"m\"] }}\nsetup = {{ url = \"https://x/r.git\", rev = \"{rev}\", run = \"bin/i.sh\" }}\n"));
+    let good = run("ok", &format!("{ok}opencode = \"0.0.0-beta-17236\"\nantigravity = \"latest\"\nskills = [{{ source = \"https://git.example.org/s.git\", agents = [\"claude-code\", \"opencode\", \"antigravity\"] }}]\nclaude_marketplaces = [\"o/m\"]\nclaude_plugins = [\"p@m\"]\nopencode_plugins = [\"p\"]\nopencode_mcp = {{ m = [\"npx\", \"m\"] }}\nsetup = {{ url = \"https://x/r.git\", rev = \"{rev}\", run = \"bin/i.sh\" }}\n"));
     assert_eq!(
         good.status.code(),
         Some(0),
         "{}",
         String::from_utf8_lossy(&good.stderr)
+    );
+    let agy_only = run(
+        "agy-only",
+        &format!("{ok}claude_code = \"none\"\nopencode = \"none\"\nantigravity = \"latest\"\nskills = [{{ source = \"o/r\" }}]\n"),
+    );
+    assert_eq!(
+        agy_only.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&agy_only.stderr)
     );
     let good_orca = run(
         "orca",

@@ -322,7 +322,7 @@ These constraints are **hard edges** that no `order_override` or
   `/etc/forgejo-runner/config.yml`, and a hardened
   `anvil-forgejo-runner.service`, optionally capped like `github_runner`.
   See the [Forgejo runner guide](modules/forgejo-runner.md).
-- **coding_agents** — Claude Code and OpenCode v2 from their official
+- **coding_agents** — Claude Code, OpenCode v2 and Antigravity CLI from their official
   installers, run as and self-updating for one no-sudo `[users]` account; skills, plugins and MCP servers installed as that user,
   linger, optional slice caps, optional rootless Docker/Podman as the user (`docker = "rootless"`). See the [coding agents guide](modules/coding-agents.md).
 

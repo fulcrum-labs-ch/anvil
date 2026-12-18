@@ -225,6 +225,13 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[coding_agents]`: `antigravity = "latest"` (opt-in; default `"none"`)
+  installs Antigravity CLI (`agy`) as the agent user from Google's official
+  installer (SHA-256 pinned, self-updating into `~/.local/bin/agy`), targets
+  `antigravity` in `skills` and `setup` (`AGENTS`), and removes
+  `~/.local/bin/agy` and `~/.cache/antigravity` on rollback while keeping
+  `~/.gemini`.
+
 - `[caddy]`: `http3 = false` serves HTTP/1.1 and HTTP/2 only and removes
   the `443/udp` rule. Behind a provider firewall that drops UDP, browsers
   otherwise try HTTP/3 first and hang until they fall back.
