@@ -606,6 +606,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Fixed
 
+- `[itsaplan]` with `admin_email`: `check` and `apply` reported the module
+  aligned without looking at its files. The owner query (`docker compose
+  exec`) read the rest of the script from stdin, so a changed compose file,
+  such as a new `version`, was never applied.
+
 - `filesystem`: the scans start one `stat` and one `find` per batch of closed
   directories instead of one pair per directory; 20,000 directories of mode
   `0700` took a check from 12 s to 295 s (#110).
