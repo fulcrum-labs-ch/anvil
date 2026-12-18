@@ -3,7 +3,7 @@
 //! `containers` module's machinery (one restart/validate/rollback path, the
 //! loopback-publish guard, a 0600 `.env`).
 //!
-//! The compose file follows upstream's `docker-compose.yml` (v1.13.0) with
+//! The compose file follows upstream's `docker-compose.yml` (v2.0.0) with
 //! the release's images pinned, no `build:`, and web/api published on
 //! 127.0.0.1 only: front them with two `[caddy]` sites. Domains, ports and
 //! the version are validated at load and sit in the static, diffable
@@ -26,16 +26,16 @@ const NAME: &str = "itsaplan";
 /// The schema's default release. Images are digest-pinned at this version
 /// (#90.17, manifest digests as served by the registries); a custom
 /// `version` stays tag-only.
-const DEFAULT_VERSION: &str = "1.13.0";
+const DEFAULT_VERSION: &str = "2.0.0";
 const POSTGRES_IMAGE: &str =
     "postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0";
 const RUSTFS_IMAGE: &str =
     "rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff";
-const API_DIGEST: &str = "@sha256:ce6115bc891a546da96746a8e1c002a9fe51128c8d5e720622c750ec079f6219";
+const API_DIGEST: &str = "@sha256:824b702898ab8f757871051f401f1439a419712015088fe7ab6f91dcd65952db";
 const WORKER_DIGEST: &str =
-    "@sha256:4eba777fe6cded029962c313a1e70fda232123f6b1b22e3357b9656d7d4801cf";
-const BOT_DIGEST: &str = "@sha256:a7bfe8d61e2e04aea38ec057969906f6278d5acac1bf40882890fccf082018de";
-const WEB_DIGEST: &str = "@sha256:de5f57c2a4edc7aa662081858f6f9fb376943b2d92b0a099c7a5dad91d890578";
+    "@sha256:1eeb11b41b2ad98245f38e4c7ef9c7ca05644a84c7a6cffecde751816c6d33a4";
+const BOT_DIGEST: &str = "@sha256:3660ae517cc816448a18f99a93b64aa0eaaad6794e37fc5bd4510826617ff97a";
+const WEB_DIGEST: &str = "@sha256:8946afa4102e0ff8f5d72d67a0b3a223c71e7d414376ab94fea20086ea4bc0a3";
 
 /// The session cookie's `Domain`: the deepest parent the two hostnames share
 /// (`.example.com` for `plan.` + `plan-api.`, and for an apex `example.com` +
@@ -416,7 +416,7 @@ mod tests {
             // Default release is digest-pinned (#90.17).
             assert!(
                 y.contains(&format!(
-                    "image: ghcr.io/croffasia/itsaplan-{img}:1.13.0@sha256:"
+                    "image: ghcr.io/croffasia/itsaplan-{img}:2.0.0@sha256:"
                 )),
                 "{img} digest-pinned: {y}"
             );

@@ -115,6 +115,11 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Changed
 
+- `[itsaplan]`: the default `version` is 2.0.0 (was 1.13.0), images pinned by
+  digest. 2.0.0 fixes two medium advisories; its migrations need no manual
+  step (1.14 adds the `pg_trgm` extension, which the compose database user
+  creates itself). anvil dumps the database before it upgrades.
+
 - **`check`: the human report has a new layout.** Per host it prints a
   summary line (host, modules checked, time) and then sections, each only
   when it has entries: `N failed`, `N need changes`, `N to add`,

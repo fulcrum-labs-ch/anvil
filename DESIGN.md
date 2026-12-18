@@ -276,7 +276,7 @@ Each section deserializes to a spec; every spec also accepts an `order_override`
   an address and 8–128 characters). `domain` and `api_domain` are two different DNS
   hostnames sharing a parent domain that is not a public suffix (it becomes
   the session cookie's domain). `version` defaults to a pinned release
-  (`1.13.0`) and must match `MAJOR.MINOR.PATCH`. The ports (defaults
+  (`2.0.0`) and must match `MAJOR.MINOR.PATCH`. The ports (defaults
   3100/3101) are two different non-zero ports. `postgres_password` must be
   URL-safe — it is embedded in `DATABASE_URL`. Unless `owner_registered` is
   `true`, or the admin fields are set (anvil then registers the owner) and the
