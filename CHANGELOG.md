@@ -886,6 +886,9 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Docs
 
+- The FerrisKey runbook's `open_paths` list `jwks.json`, where FerrisKey
+  publishes its signing keys (`jwks_uri`). With only `certs` open, an app
+  that verifies ID tokens from its server got 403 for the keys.
 - `DESIGN.md` trimmed of pre-implementation hedging.
 - Tailscale docs cover `ssh = true` (`docs/04_modules.md`,
   `docs/design/tailscale-headscale.md`).

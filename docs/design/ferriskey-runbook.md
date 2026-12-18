@@ -196,6 +196,7 @@ ca = """<contents of int.pem>"""
 open_paths = [
   "/realms/*/.well-known/openid-configuration",
   "/realms/*/protocol/openid-connect/certs",
+  "/realms/*/protocol/openid-connect/jwks.json",   # FerrisKey's jwks_uri
   "/realms/*/protocol/openid-connect/token",
   "/realms/*/protocol/openid-connect/userinfo",
   "/realms/*/protocol/openid-connect/revoke",
