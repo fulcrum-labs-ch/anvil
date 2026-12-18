@@ -18,7 +18,7 @@ Modules run in a topologically sorted order seeded by per-module waves:
 
 ```
 users → sudo → packages → sshd → ssh_crypto → kernel → kernel_modules → pam →
-process → dns → suid → filesystem → auditd → journald → crowdsec →
+process → dns → suid → filesystem → auditd → journald → zram → crowdsec →
 firewall → docker / podman → apps_resources → tls → caddy → ci_resources → containers → forgejo → fail2ban → github_runner →
 forgejo_runner → headscale → openbao → tailscale → greptimedb → itsaplan → vector → beszel → restic → hetzner →
 netcup → coding_agents → lynis → updates
@@ -160,6 +160,11 @@ These constraints are **hard edges** that no `order_override` or
 - **journald** — `Storage=persistent`, `SystemMaxUse=` and `Compress=yes` in
   `/etc/systemd/journald.conf.d/99-anvil.conf`, applied by restarting
   `systemd-journald`.
+- **zram** — compressed RAM swap via `systemd-zram-generator`, writing
+  `/etc/systemd/zram-generator.conf.d/99-anvil-zram.conf` (`zram0`, default
+  `min(ram / 2, 8192)` MiB, `zstd`, priority `100`) and starting
+  `dev-zram0.swap`. Rollback stops `zram0`, removes the drop-in, reloads
+  systemd, and keeps the package installed.
 - **auditd** — CIS level-1 rules at `/etc/audit/rules.d/99-anvil.rules`,
   loaded via `augenrules` behind a validation guard (bad rules revert the
   file). The file header always names the rule set actually installed. On

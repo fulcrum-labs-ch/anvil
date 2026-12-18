@@ -19,6 +19,7 @@ const CIS_CATEGORIES: &[(&str, &str)] = &[
     ("filesystem", "1 Initial Setup"),
     ("kernel_modules", "1 Initial Setup"),
     ("process", "1 Initial Setup"),
+    ("zram", "1 Initial Setup"),
     ("updates", "1 Initial Setup"),
     ("packages", "2 Services"),
     ("docker", "2 Services"),

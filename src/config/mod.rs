@@ -114,6 +114,8 @@ pub struct Config {
     pub restic: Option<ResticSection>,
     #[serde(default)]
     pub coding_agents: Option<CodingAgentsSection>,
+    #[serde(default)]
+    pub zram: Option<ZramSection>,
 
     #[serde(default)]
     pub execution_order: Option<ExecutionOrderSection>,
@@ -163,6 +165,7 @@ pub const MODULE_IDS: &[&str] = &[
     "restic",
     "coding_agents",
     "openbao",
+    "zram",
 ];
 
 /// Top-level keys a plugin may never bind as its section: every
@@ -275,6 +278,7 @@ impl Config {
         push!(self.github_runner, "github_runner");
         push!(self.forgejo_runner, "forgejo_runner");
         push!(self.restic, "restic");
+        push!(self.zram, "zram");
         if let Some(c) = &self.coding_agents {
             // The Orca server's ufw rule and pairing address need both up first.
             let mut order_override = c.order_override.clone();
@@ -1301,6 +1305,26 @@ impl Config {
             validate_cpu_weight("apps_resources", a.cpu_weight)?;
             if let Some(low) = &a.system_memory_low {
                 validate_memory_value("apps_resources.system_memory_low", low)?;
+            }
+        }
+        if let Some(z) = &self.zram {
+            if crate::config::schema::zram_size_expr(&z.size).is_none() {
+                return Err(invalid(
+                    "zram.size",
+                    &z.size,
+                    "\"auto\" or a whole number of M or G, e.g. \"8G\" or \"4096M\"",
+                ));
+            }
+            validate_enum(
+                "zram.compression",
+                &z.compression,
+                &["zstd", "lz4", "lz4hc", "lzo-rle", "lzo"],
+            )?;
+            if z.swap_priority > 32767 {
+                return Err(AnvilError::Validation(format!(
+                    "zram.swap_priority = {} must be 0..=32767",
+                    z.swap_priority
+                )));
             }
         }
         // T4: the cutover only edits ufw rules; without [firewall] it would be a
@@ -3623,6 +3647,32 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(&format!("apps_resources.{field}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn zram_fields_are_validated() {
+        let z = base("[zram]\n").zram.unwrap();
+        assert_eq!(
+            (z.size.as_str(), z.compression.as_str(), z.swap_priority),
+            ("auto", "zstd", 100)
+        );
+        assert!(!base("").is_enabled("zram"), "opt-in section");
+        validate_body("[zram]\nsize = \"8G\"\ncompression = \"lz4\"\nswap_priority = 32767")
+            .unwrap();
+        validate_body("[zram]\nsize = \"512M\"\ncompression = \"lzo-rle\"\nswap_priority = 0")
+            .unwrap();
+        for (field, bad) in [
+            ("size", "\"0G\""),
+            ("size", "\"8GB\""),
+            ("size", "\"ram / 2\""),
+            ("compression", "\"gzip\""),
+            ("swap_priority", "32768"),
+        ] {
+            let err = validate_body(&format!("[zram]\n{field} = {bad}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("zram.{field}")), "{err}");
         }
     }
 

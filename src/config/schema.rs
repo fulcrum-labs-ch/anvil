@@ -2071,6 +2071,57 @@ pub struct AgentSetup {
     pub run: String,
 }
 
+// --- [zram] -----------------------------------------------------------------
+
+/// Compressed RAM swap via `systemd-zram-generator`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZramSection {
+    /// Virtual swap size: `"auto"` (`min(ram / 2, 8192)` MiB), or a whole
+    /// number of `M` or `G`, e.g. `"8G"`, `"4096M"`.
+    #[serde(default = "ZramSection::d_size")]
+    pub size: String,
+    /// Compression algorithm: `"zstd"` (default), `"lz4"`, `"lz4hc"`,
+    /// `"lzo-rle"`, or `"lzo"`.
+    #[serde(default = "ZramSection::d_compression")]
+    pub compression: String,
+    /// Kernel swap priority (`0..=32767`, default `100`).
+    #[serde(default = "ZramSection::d_swap_priority")]
+    pub swap_priority: u16,
+    #[serde(default)]
+    pub order_override: OrderOverride,
+}
+
+impl ZramSection {
+    fn d_size() -> String {
+        "auto".into()
+    }
+    fn d_compression() -> String {
+        "zstd".into()
+    }
+    fn d_swap_priority() -> u16 {
+        100
+    }
+}
+
+/// Converts `[zram] size` into a `zram-generator.conf` `zram-size` value (MiB
+/// or `"min(ram / 2, 8192)"`), or `None` if invalid.
+pub fn zram_size_expr(s: &str) -> Option<String> {
+    if s == "auto" {
+        return Some("min(ram / 2, 8192)".into());
+    }
+    let (n, mult) = match s.strip_suffix('G') {
+        Some(n) => (n, 1024_u64),
+        None => (s.strip_suffix('M')?, 1_u64),
+    };
+    // `parse` alone would take "+8".
+    if !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mib = n.parse::<u64>().ok()?.checked_mul(mult)?;
+    (mib > 0).then(|| mib.to_string())
+}
+
 // --- [execution_order] (R47) ------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -2408,5 +2459,36 @@ jwt_secret = "j"
         let d: DockerSection = empty();
         assert_eq!(d.log_driver, "json-file");
         assert_eq!(DockerSection::default().log_driver, "json-file");
+    }
+
+    #[test]
+    fn zram_defaults_and_size_expr_are_pinned() {
+        let z: ZramSection = empty();
+        assert_eq!(
+            (z.size.as_str(), z.compression.as_str(), z.swap_priority),
+            ("auto", "zstd", 100)
+        );
+        assert_eq!(
+            zram_size_expr("auto").as_deref(),
+            Some("min(ram / 2, 8192)")
+        );
+        assert_eq!(zram_size_expr("8G").as_deref(), Some("8192"));
+        assert_eq!(zram_size_expr("512M").as_deref(), Some("512"));
+        for bad in [
+            "",
+            "G",
+            "M",
+            "+8G",
+            "0G",
+            "0M",
+            "8GB",
+            "8g",
+            "8",
+            "-4G",
+            "ram/2",
+            "18446744073709551615G",
+        ] {
+            assert_eq!(zram_size_expr(bad), None, "{bad:?}");
+        }
     }
 }

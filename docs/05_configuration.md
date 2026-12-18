@@ -1064,6 +1064,16 @@ their own caps stay, per runner, inside it.
 capped by the slice; anvil warns when both are set. `docker = "rootless"`
 and `"podman"` containers run inside the runner's unit, so the slice caps them.
 
+### `[zram]`
+
+Compressed RAM swap via `systemd-zram-generator` (`/etc/systemd/zram-generator.conf.d/99-anvil-zram.conf`, `zram0`). Uses RAM on demand with zero disk space.
+
+| Field | Default |
+|---|---|
+| `size` | `"auto"` (`min(ram / 2, 8192)` MiB) — or a whole number of `M` or `G`, e.g. `"8G"`, `"4096M"` |
+| `compression` | `"zstd"` — `"zstd"`, `"lz4"`, `"lz4hc"`, `"lzo-rle"`, or `"lzo"` |
+| `swap_priority` | `100` — `0..=32767` (higher beats disk swap) |
+
 ### `[apps_resources]`
 
 One systemd slice, `apps.slice`, for the host's own applications: Caddy,
