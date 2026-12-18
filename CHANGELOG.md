@@ -225,6 +225,12 @@ whose heading matches the pushed `vX.Y.Z` tag becomes the GitHub Release body.
 
 ### Added
 
+- `[zram]`: compressed RAM swap via `systemd-zram-generator`
+  (`/etc/systemd/zram-generator.conf.d/99-anvil-zram.conf`, `zram0`), with
+  configurable `size` (`"auto"` = `min(ram / 2, 8192)` MiB, or `<N>M`/`<N>G`),
+  `compression` (default `"zstd"`), and `swap_priority` (default `100`).
+  Rollback stops `zram0`, removes the drop-in, and keeps the package.
+
 - `[coding_agents]`: `antigravity = "latest"` (opt-in; default `"none"`)
   installs Antigravity CLI (`agy`) as the agent user from Google's official
   installer (SHA-256 pinned, self-updating into `~/.local/bin/agy`), targets

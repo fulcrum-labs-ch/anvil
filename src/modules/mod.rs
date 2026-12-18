@@ -47,6 +47,7 @@ pub mod tls;
 pub mod updates;
 pub mod users;
 pub mod vector;
+pub mod zram;
 
 use crate::config::{Config, EnabledSection, Engine};
 use crate::engine::{Declaration, ManagedCommand};
@@ -651,9 +652,8 @@ pub fn class_of(id: &str) -> Option<Class> {
         "users" | "sshd" | "ssh_crypto" | "pam" | "firewall" | "tailscale" | "headscale"
         | "netcup" => Class::Access,
         "sudo" | "kernel" | "kernel_modules" | "process" | "dns" | "suid" | "cron"
-        | "filesystem" | "auditd" | "journald" | "fail2ban" | "crowdsec" | "updates" | "tls" => {
-            Class::Hardening
-        }
+        | "filesystem" | "auditd" | "journald" | "zram" | "fail2ban" | "crowdsec" | "updates"
+        | "tls" => Class::Hardening,
         "docker" | "podman" | "apps_resources" | "ci_resources" => Class::Engine,
         "containers" | "itsaplan" | "forgejo" | "greptimedb" | "caddy" | "vector" | "beszel"
         | "restic" | "github_runner" | "forgejo_runner" | "coding_agents" | "openbao" => Class::App,
@@ -851,6 +851,7 @@ fn build_module(id: &str, config: &Config) -> Option<Box<dyn Module>> {
             .engine(config.host_engine())
             .docker_distro(docker_distro)),
         "updates" => m!(updates, updates::UpdatesModule::new),
+        "zram" => m!(zram, zram::ZramModule::new),
         _ => None,
     }
 }

@@ -22,6 +22,12 @@ harden_network = true
 [kernel_modules]
 blacklist_usb_storage = true
 
+# Compressed RAM swap via systemd-zram-generator (zero disk space).
+[zram]
+size = "auto"                              # "auto" (min(ram/2, 8G)) or e.g. "8G", "4096M"
+compression = "zstd"                       # "zstd" | "lz4" | "lz4hc" | "lzo-rle" | "lzo"
+swap_priority = 100                        # 0..=32767 (higher beats disk swap)
+
 [ssh_crypto]
 
 [suid]
