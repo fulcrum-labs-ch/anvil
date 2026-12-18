@@ -1749,7 +1749,7 @@ pub struct ItsaplanSection {
 
 impl ItsaplanSection {
     fn d_version() -> String {
-        "1.13.0".into()
+        "2.0.0".into()
     }
     fn d_api_port() -> u16 {
         3100

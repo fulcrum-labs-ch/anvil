@@ -1829,7 +1829,7 @@ fn validate_itsaplan(
         return Err(invalid(
             "itsaplan.version",
             &i.version,
-            "a pinned MAJOR.MINOR.PATCH, e.g. \"1.13.0\"",
+            "a pinned MAJOR.MINOR.PATCH, e.g. \"2.0.0\"",
         ));
     }
     if i.api_port == 0 || i.web_port == 0 || i.api_port == i.web_port {
