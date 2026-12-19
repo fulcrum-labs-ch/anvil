@@ -361,20 +361,19 @@ impl CaddyModule {
             "internal" => s.push_str("\tlocal_certs\n\tskip_install_trust\n"),
             _ => {}
         }
-        s.push_str("}\n\n(anvil_headers) {\n\theader {\n");
-        if c.hsts {
-            s.push_str("\t\tStrict-Transport-Security \"max-age=63072000\"\n");
+        s.push_str("}\n");
+        Self::push_headers_snippet(&mut s, "anvil_headers", c.hsts, true);
+        if c.sites.iter().any(|site| site.allow_framing) {
+            Self::push_headers_snippet(&mut s, "anvil_headers_embed", c.hsts, false);
         }
-        // `?` = default only: an upstream that sets its own value wins.
-        s.push_str(
-            "\t\t?X-Content-Type-Options \"nosniff\"\n\
-             \t\t?X-Frame-Options \"SAMEORIGIN\"\n\
-             \t\t?Referrer-Policy \"strict-origin-when-cross-origin\"\n\
-             \t\t-Server\n\t}\n}\n",
-        );
         let public_ports = opens_public_ports(c);
         for site in &c.sites {
-            s.push_str(&format!("\n{} {{\n\timport anvil_headers\n", site.domain));
+            let headers = if site.allow_framing {
+                "anvil_headers_embed"
+            } else {
+                "anvil_headers"
+            };
+            s.push_str(&format!("\n{} {{\n\timport {headers}\n", site.domain));
             // ufw fences the tailnet only while no site needs the public ports.
             let fenced = public_ports && site_listen(c, site) == "tailnet";
             if fenced {
@@ -429,6 +428,25 @@ impl CaddyModule {
             s.push_str(&format!("\t\treverse_proxy {}\n\t}}\n}}\n", site.upstream));
         }
         s
+    }
+
+    /// Reusable response-header snippet; `frame_options = false` drops the
+    /// default `X-Frame-Options: SAMEORIGIN` for sites embedded in iframes or
+    /// TV/webOS app wrappers.
+    fn push_headers_snippet(s: &mut String, name: &str, hsts: bool, frame_options: bool) {
+        s.push_str(&format!("\n({name}) {{\n\theader {{\n"));
+        if hsts {
+            s.push_str("\t\tStrict-Transport-Security \"max-age=63072000\"\n");
+        }
+        // `?` = default only: an upstream that sets its own value wins.
+        s.push_str("\t\t?X-Content-Type-Options \"nosniff\"\n");
+        if frame_options {
+            s.push_str("\t\t?X-Frame-Options \"SAMEORIGIN\"\n");
+        }
+        s.push_str(
+            "\t\t?Referrer-Policy \"strict-origin-when-cross-origin\"\n\
+             \t\t-Server\n\t}\n}\n",
+        );
     }
 
     /// Requests to refuse for want of an (allowed) client certificate: off
@@ -1255,6 +1273,7 @@ mod tests {
             dns_token: None,
             listen: None,
             client_auth: None,
+            allow_framing: false,
         }
     }
 
@@ -1347,6 +1366,45 @@ git.example.com {\n\timport anvil_headers\n\troute {\n\t\treverse_proxy 127.0.0.
         assert!(f.contains("\nstats.example.com {\n"));
         assert!(f.contains("reverse_proxy 127.0.0.1:8090"));
         assert_eq!(f.matches("import anvil_headers").count(), 2);
+    }
+
+    #[test]
+    fn allow_framing_omits_x_frame_options_for_that_site_only() {
+        let f = module(|c| {
+            let mut framed = site("watch.example.com", "127.0.0.1:8096");
+            framed.allow_framing = true;
+            c.sites.push(framed);
+        })
+        .caddyfile();
+        let embed_snippet = "\n(anvil_headers_embed) {\n\theader {\n\t\tStrict-Transport-Security \"max-age=63072000\"\n\t\t?X-Content-Type-Options \"nosniff\"\n\t\t?Referrer-Policy \"strict-origin-when-cross-origin\"\n\t\t-Server\n\t}\n}\n";
+        assert!(f.contains(embed_snippet), "missing embed snippet:\n{f}");
+        assert!(
+            f.contains("\ngit.example.com {\n\timport anvil_headers\n"),
+            "default site keeps X-Frame-Options:\n{f}"
+        );
+        assert!(
+            f.contains("\nwatch.example.com {\n\timport anvil_headers_embed\n"),
+            "framed site imports embed snippet:\n{f}"
+        );
+        assert_eq!(
+            f.matches("?X-Frame-Options \"SAMEORIGIN\"").count(),
+            1,
+            "only (anvil_headers) sets X-Frame-Options:\n{f}"
+        );
+
+        // `hsts = false` applies to the embed snippet too.
+        let no_hsts = module(|c| {
+            c.hsts = false;
+            c.sites[0].allow_framing = true;
+        })
+        .caddyfile();
+        assert!(!no_hsts.contains("Strict-Transport-Security"), "{no_hsts}");
+        assert!(
+            no_hsts.contains(
+                "\n(anvil_headers_embed) {\n\theader {\n\t\t?X-Content-Type-Options \"nosniff\"\n"
+            ),
+            "{no_hsts}"
+        );
     }
 
     #[test]

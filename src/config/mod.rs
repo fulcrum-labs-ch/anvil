@@ -4568,10 +4568,17 @@ mod tests {
             "[caddy]\nemail = \"ops@example.com\"\nca = \"staging\"\n{site}\
              allow = [\"100.64.0.0/10\", \"::1\"]\n\
              basic_auth = {{ user = \"ops\", password_hash = \"{hash}\" }}\n\
-             [[caddy.site]]\ndomain = \"b.example.com\"\nupstream = \"[::1]:8080\"\n\
+             [[caddy.site]]\ndomain = \"b.example.com\"\nupstream = \"[::1]:8080\"\nallow_framing = true\n\
              [[caddy.site]]\ndomain = \"c.example.com\"\nupstream = \"localhost:9000\""
         ))
         .unwrap();
+        let parsed = base(&format!(
+            "[host]\naddress = \"10.0.0.1\"\nuser = \"u\"\n[caddy]\n{site}\
+             [[caddy.site]]\ndomain = \"watch.example.com\"\nupstream = \"127.0.0.1:8096\"\nallow_framing = true\n"
+        ));
+        let sites = &parsed.caddy.unwrap().sites;
+        assert!(!sites[0].allow_framing, "defaults to false");
+        assert!(sites[1].allow_framing, "parses allow_framing = true");
         rejects("[caddy]\n", "caddy.site");
         rejects(&format!("[caddy]\nca = \"prod\"\n{site}"), "caddy.ca");
         rejects(

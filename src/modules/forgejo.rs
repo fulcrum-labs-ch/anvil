@@ -2398,6 +2398,7 @@ mod tests {
                 dns_token: None,
                 listen: None,
                 client_auth: None,
+                allow_framing: false,
             }],
             order_override: OrderOverride::default(),
         };

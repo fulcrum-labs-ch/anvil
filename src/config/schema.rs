@@ -1327,6 +1327,10 @@ pub struct CaddySite {
     /// Client certificates (mTLS) for this site.
     #[serde(default)]
     pub client_auth: Option<CaddyClientAuth>,
+    /// Omit the default `X-Frame-Options: SAMEORIGIN` header for this site
+    /// (needed for apps loaded inside iframes or TV/webOS wrappers like Jellyfin).
+    #[serde(default)]
+    pub allow_framing: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
