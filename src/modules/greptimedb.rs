@@ -1020,11 +1020,41 @@ mod tests {
             assert_eq!(v["kind"], "Dashboard");
             assert_eq!(v["metadata"]["name"], name);
             assert_eq!(v["metadata"]["project"], "default");
-            // Every layout item points at a panel that exists.
-            for item in v["spec"]["layouts"][0]["spec"]["items"].as_array().unwrap() {
-                let r = item["content"]["$ref"].as_str().unwrap();
-                let key = r.strip_prefix("#/spec/panels/").unwrap();
-                assert!(v["spec"]["panels"].get(key).is_some(), "{name}: {r}");
+            // Every layout item in every group points at a panel that exists
+            // and fits within the 24-column grid without overlapping.
+            for layout in v["spec"]["layouts"].as_array().unwrap() {
+                let items = layout["spec"]["items"].as_array().unwrap();
+                for (i, item) in items.iter().enumerate() {
+                    let r = item["content"]["$ref"].as_str().unwrap();
+                    let key = r.strip_prefix("#/spec/panels/").unwrap();
+                    assert!(v["spec"]["panels"].get(key).is_some(), "{name}: {r}");
+                    let (x, y, w, h) = (
+                        item["x"].as_u64().unwrap(),
+                        item["y"].as_u64().unwrap(),
+                        item["width"].as_u64().unwrap(),
+                        item["height"].as_u64().unwrap(),
+                    );
+                    assert!(w > 0 && h > 0 && x + w <= 24, "{name}: bounds {x}+{w}");
+                    for other in &items[i + 1..] {
+                        let (ox, oy, ow, oh) = (
+                            other["x"].as_u64().unwrap(),
+                            other["y"].as_u64().unwrap(),
+                            other["width"].as_u64().unwrap(),
+                            other["height"].as_u64().unwrap(),
+                        );
+                        let overlaps = x < ox + ow && ox < x + w && y < oy + oh && oy < y + h;
+                        assert!(!overlaps, "{name}: {key} overlaps {other:?}");
+                    }
+                }
+            }
+            // All TimeSeriesCharts use compact list legends so panels aren't cramped.
+            for (key, panel) in v["spec"]["panels"].as_object().unwrap() {
+                if panel["spec"]["plugin"]["kind"] == "TimeSeriesChart" {
+                    assert_eq!(
+                        panel["spec"]["plugin"]["spec"]["legend"]["mode"], "list",
+                        "{name}.{key} should use compact list legend"
+                    );
+                }
             }
             // The managed file is the API body: {"content": "<dashboard JSON>"}.
             let path = format!("{DASHBOARDS_DIR}/{name}.json");
@@ -1033,6 +1063,72 @@ mod tests {
                 serde_json::from_str(f.static_content().unwrap()).unwrap();
             assert_eq!(body["content"].as_str(), Some(json));
         }
+    }
+
+    #[test]
+    fn host_dashboard_scales_cpu_by_mode_and_exposes_disk_stall_panels() {
+        let json = DASHBOARDS
+            .iter()
+            .find(|(n, _)| *n == "anvil-host")
+            .unwrap()
+            .1;
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let panels = v["spec"]["panels"].as_object().unwrap();
+
+        let q = |k: &str| {
+            panels[k]["spec"]["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| q["spec"]["plugin"]["spec"]["query"].as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Regression: CPU by mode uses unit=percent (0..100), so it must multiply by 100.
+        assert!(q("p09").contains("* 100"), "p09 query: {}", q("p09"));
+        // Uptime displayed in days rather than raw seconds.
+        assert!(q("p03").contains("/ 86400"), "p03 query: {}", q("p03"));
+        // Disk latency, busy %, in-flight I/Os, PSI, dirty/writeback, and total user memory.
+        let p22 = q("p22");
+        assert!(
+            p22.contains("host_disk_io_reads_completed_total")
+                && p22.contains("host_disk_io_writes_completed_total")
+                && !p22.contains("host_disk_reads_completed_total")
+                && !p22.contains("host_disk_writes_completed_total"),
+            "p22 must divide by paired host_io_metrics completion counters: {p22}"
+        );
+        let all_queries: String = panels.keys().map(|k| q(k)).collect::<Vec<_>>().join("\n");
+        assert!(
+            !all_queries.contains("[2m]"),
+            "rate windows must stay compatible with larger scrape_interval_secs (e.g. 150s)"
+        );
+        for metric in [
+            "host_disk_io_reads_completed_total",
+            "host_disk_io_writes_completed_total",
+            "host_disk_read_time_seconds_total",
+            "host_disk_write_time_seconds_total",
+            "host_disk_io_time_seconds_total",
+            "host_disk_io_in_flight",
+            "host_pressure_waiting_seconds_total",
+            "host_memory_dirty_bytes",
+            "host_memory_writeback_bytes",
+            "host_cgroup_memory_current_bytes",
+        ] {
+            assert!(all_queries.contains(metric), "missing {metric}");
+        }
+        // Users (coding agents) group starts open so agent cgroup limits are visible.
+        let users = v["spec"]["layouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| {
+                l["spec"]["display"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Users"))
+            })
+            .expect("Users layout group");
+        assert_eq!(users["spec"]["display"]["collapse"]["open"], true);
     }
 
     #[test]

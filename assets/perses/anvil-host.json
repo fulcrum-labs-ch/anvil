@@ -171,15 +171,15 @@
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Uptime"
+            "name": "Uptime (days)"
           },
           "plugin": {
             "kind": "StatChart",
             "spec": {
               "calculation": "last-number",
               "format": {
-                "unit": "seconds",
-                "decimalPlaces": 0
+                "unit": "decimal",
+                "decimalPlaces": 1
               },
               "thresholds": {
                 "defaultColor": "#5794f2",
@@ -198,7 +198,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "max(host_uptime)"
+                    "query": "max(host_uptime) / 86400"
                   }
                 }
               }
@@ -433,12 +433,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -488,12 +483,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -589,12 +579,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -691,12 +676,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -762,12 +742,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -817,12 +792,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -886,12 +856,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -956,12 +921,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -1025,12 +985,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -1079,12 +1034,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -1165,12 +1115,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -1218,12 +1163,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -1271,12 +1211,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -1305,6 +1240,334 @@
                       "name": "promql-default"
                     },
                     "query": "topk(10, host_cgroup_memory_anon_bytes{cgroup=~\"system\\\\.slice/[^/]+\\\\.service\"})",
+                    "seriesNameFormat": "{{cgroup}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "p22": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Disk latency (avg ms)",
+            "description": "Average ms per completed read/write (healthy SSD <10 ms; >100 ms = stall)"
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "list"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "decimal",
+                  "decimalPlaces": 1
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 1.5,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "promql-default"
+                    },
+                    "query": "1000 * sum by (device) (rate(host_disk_read_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m])) / clamp_min(sum by (device) (rate(host_disk_io_reads_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m])), 0.001)",
+                    "seriesNameFormat": "{{device}} read ms"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "promql-default"
+                    },
+                    "query": "1000 * sum by (device) (rate(host_disk_write_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m])) / clamp_min(sum by (device) (rate(host_disk_io_writes_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m])), 0.001)",
+                    "seriesNameFormat": "{{device}} write ms"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "p23": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Disk busy %",
+            "description": "Share of wall time the disk spent handling I/O (100% = saturated)"
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "list"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "percent",
+                  "decimalPlaces": 1
+                },
+                "min": 0,
+                "max": 100
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 1.5,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "promql-default"
+                    },
+                    "query": "100 * sum by (device) (rate(host_disk_io_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m]))",
+                    "seriesNameFormat": "{{device}} busy %"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "p24": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Disk in-flight I/Os",
+            "description": "Active queue depth at scrape time"
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "list"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "decimal",
+                  "decimalPlaces": 0
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 1.5,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "promql-default"
+                    },
+                    "query": "max by (device) (host_disk_io_in_flight{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"})",
+                    "seriesNameFormat": "{{device}} in-flight"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "p25": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Pressure (PSI %)",
+            "description": "Share of time tasks stalled waiting on io, memory, or cpu"
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "list"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "percent",
+                  "decimalPlaces": 1
+                },
+                "min": 0,
+                "max": 100
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 1.5,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "promql-default"
+                    },
+                    "query": "100 * sum by (resource, type) (rate(host_pressure_waiting_seconds_total[5m]))",
+                    "seriesNameFormat": "{{resource}} {{type}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "p26": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Dirty & writeback cache",
+            "description": "Unsaved pages waiting to flush to disk (sustained climb = write bottleneck)"
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "list"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "bytes",
+                  "decimalPlaces": 1
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 1.5,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "promql-default"
+                    },
+                    "query": "max(host_memory_dirty_bytes)",
+                    "seriesNameFormat": "dirty"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "promql-default"
+                    },
+                    "query": "max(host_memory_writeback_bytes)",
+                    "seriesNameFormat": "writeback"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "p27": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Memory per user (total, incl. file cache)",
+            "description": "Total cgroup memory against MemoryMax (anon + page cache)"
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "list"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "bytes",
+                  "decimalPlaces": 1
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 1.5,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "promql-default"
+                    },
+                    "query": "host_cgroup_memory_current_bytes{cgroup=~\"user\\\\.slice/user-[0-9]+\\\\.slice\"}",
                     "seriesNameFormat": "{{cgroup}}"
                   }
                 }
@@ -1516,6 +1779,51 @@
               "content": {
                 "$ref": "#/spec/panels/p15"
               }
+            },
+            {
+              "x": 0,
+              "y": 9,
+              "width": 8,
+              "height": 9,
+              "content": {
+                "$ref": "#/spec/panels/p22"
+              }
+            },
+            {
+              "x": 8,
+              "y": 9,
+              "width": 8,
+              "height": 9,
+              "content": {
+                "$ref": "#/spec/panels/p23"
+              }
+            },
+            {
+              "x": 16,
+              "y": 9,
+              "width": 8,
+              "height": 9,
+              "content": {
+                "$ref": "#/spec/panels/p24"
+              }
+            },
+            {
+              "x": 0,
+              "y": 18,
+              "width": 12,
+              "height": 9,
+              "content": {
+                "$ref": "#/spec/panels/p25"
+              }
+            },
+            {
+              "x": 12,
+              "y": 18,
+              "width": 12,
+              "height": 9,
+              "content": {
+                "$ref": "#/spec/panels/p26"
+              }
             }
           ]
         }
@@ -1566,26 +1874,35 @@
           "display": {
             "title": "Users (coding agents)",
             "collapse": {
-              "open": false
+              "open": true
             }
           },
           "items": [
             {
               "x": 0,
               "y": 0,
-              "width": 12,
-              "height": 8,
+              "width": 8,
+              "height": 9,
               "content": {
                 "$ref": "#/spec/panels/p19"
               }
             },
             {
-              "x": 12,
+              "x": 8,
               "y": 0,
-              "width": 12,
-              "height": 8,
+              "width": 8,
+              "height": 9,
               "content": {
                 "$ref": "#/spec/panels/p20"
+              }
+            },
+            {
+              "x": 16,
+              "y": 0,
+              "width": 8,
+              "height": 9,
+              "content": {
+                "$ref": "#/spec/panels/p27"
               }
             }
           ]

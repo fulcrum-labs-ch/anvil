@@ -23,8 +23,63 @@ use base64::Engine as _;
 
 /// Vector config this module owns (Fixed Contract for drift/rollback).
 pub const CONFIG_PATH: &str = "/etc/vector/vector.toml";
+/// Host disk latency, PSI, and dirty/writeback collector run by Vector's `exec` source.
+pub const IO_METRICS_SCRIPT_PATH: &str = "/usr/local/libexec/anvil-host-io-metrics";
 /// systemd unit; overrides the packaged one so only our config is loaded.
 pub const UNIT_PATH: &str = "/etc/systemd/system/vector.service";
+
+/// POSIX script emitting Vector `native_json` metrics from world-readable
+/// `/proc/diskstats`, `/proc/pressure/*`, and `/proc/meminfo`. Vector's built-in
+/// `host_metrics` omits disk latency, `% busy`, queue depth, PSI, and dirty
+/// writeback cache. `ANVIL_PROC_ROOT` overrides `/proc` for unit tests.
+pub fn io_metrics_script_content() -> &'static str {
+    r#"#!/bin/sh
+set -eu
+proc="${ANVIL_PROC_ROOT:-/proc}"
+host="$(uname -n | tr -cd 'A-Za-z0-9._-')"
+[ -n "$host" ] || host="unknown"
+ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+if [ -r "$proc/diskstats" ]; then
+  LC_ALL=C awk -v host="$host" -v ts="$ts" '
+    $3 ~ /^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)$/ {
+      printf "{\"metric\":{\"name\":\"disk_io_reads_completed_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.0f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $4, host, $3, ts
+      printf "{\"metric\":{\"name\":\"disk_io_writes_completed_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.0f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $8, host, $3, ts
+      printf "{\"metric\":{\"name\":\"disk_read_time_seconds_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.6f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $7/1000, host, $3, ts
+      printf "{\"metric\":{\"name\":\"disk_write_time_seconds_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.6f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $11/1000, host, $3, ts
+      printf "{\"metric\":{\"name\":\"disk_io_time_seconds_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.6f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $13/1000, host, $3, ts
+      printf "{\"metric\":{\"name\":\"disk_io_in_flight\",\"namespace\":\"host\",\"kind\":\"absolute\",\"gauge\":{\"value\":%.0f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $12, host, $3, ts
+    }
+  ' "$proc/diskstats"
+fi
+
+for res in io memory cpu; do
+  if [ -r "$proc/pressure/$res" ]; then
+    LC_ALL=C awk -v host="$host" -v ts="$ts" -v res="$res" '
+      $1 == "some" || $1 == "full" {
+        for (i = 2; i <= NF; i++) {
+          if (substr($i, 1, 6) == "total=") {
+            val = substr($i, 7) + 0
+            printf "{\"metric\":{\"name\":\"pressure_waiting_seconds_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.6f},\"tags\":{\"host\":\"%s\",\"collector\":\"pressure\",\"resource\":\"%s\",\"type\":\"%s\"},\"timestamp\":\"%s\"}}\n", val/1000000, host, res, $1, ts
+          }
+        }
+      }
+    ' "$proc/pressure/$res"
+  fi
+done
+
+if [ -r "$proc/meminfo" ]; then
+  LC_ALL=C awk -v host="$host" -v ts="$ts" '
+    $1 == "Dirty:" {
+      printf "{\"metric\":{\"name\":\"memory_dirty_bytes\",\"namespace\":\"host\",\"kind\":\"absolute\",\"gauge\":{\"value\":%.0f},\"tags\":{\"host\":\"%s\",\"collector\":\"memory\"},\"timestamp\":\"%s\"}}\n", $2*1024, host, ts
+    }
+    $1 == "Writeback:" {
+      printf "{\"metric\":{\"name\":\"memory_writeback_bytes\",\"namespace\":\"host\",\"kind\":\"absolute\",\"gauge\":{\"value\":%.0f},\"tags\":{\"host\":\"%s\",\"collector\":\"memory\"},\"timestamp\":\"%s\"}}\n", $2*1024, host, ts
+    }
+  ' "$proc/meminfo"
+fi
+"#
+}
 
 /// Vendor signing key (dearmored) pinning the apt repository below.
 const KEYRING_PATH: &str = "/usr/share/keyrings/vector-archive-keyring.gpg";
@@ -255,6 +310,21 @@ impl VectorModule {
             ));
         }
 
+        s.push_str("[sources.host_io_metrics]\n");
+        s.push_str("type = \"exec\"\n");
+        s.push_str("mode = \"scheduled\"\n");
+        s.push_str(&format!(
+            "command = {}\n",
+            toml_str_array([IO_METRICS_SCRIPT_PATH])
+        ));
+        s.push_str("[sources.host_io_metrics.scheduled]\n");
+        s.push_str(&format!(
+            "exec_interval_secs = {}\n",
+            c.scrape_interval_secs
+        ));
+        s.push_str("[sources.host_io_metrics.decoding]\n");
+        s.push_str("codec = \"native_json\"\n\n");
+
         if has_extra {
             s.push_str("[sources.extra_files]\n");
             s.push_str("type = \"file\"\n");
@@ -281,7 +351,7 @@ impl VectorModule {
         s.push_str("[sinks.greptimedb_metrics]\n");
         s.push_str("type = \"greptimedb_metrics\"\n");
         s.push_str("new_naming = true\n");
-        s.push_str("inputs = [\"host_metrics\"]\n");
+        s.push_str("inputs = [\"host_metrics\", \"host_io_metrics\"]\n");
         s.push_str(&format!("endpoint = {}\n", toml_str(&metrics_endpoint)));
         s.push_str(&format!("dbname = {}\n", toml_str(&c.db_name)));
 
@@ -421,6 +491,12 @@ impl Module for VectorModule {
             .command(self.install_command())
             .command(self.journal_access_command())
             .command(self.service_state_command())
+            .file(ManagedFile::new(
+                IO_METRICS_SCRIPT_PATH,
+                io_metrics_script_content(),
+                "0755",
+                "root:root",
+            ))
             .file(ManagedFile::computed(
                 CONFIG_PATH,
                 slot_cgroups_generator(&self.config_template()),
@@ -877,5 +953,183 @@ mod tests {
         assert!(!inc.contains("1002") && !inc.contains("user@*"), "{inc}");
         assert!(inc.ends_with("docker-*.scope\"]"), "{inc}");
         assert!(toml::from_str::<toml::Value>(&conf).is_ok(), "{conf}");
+    }
+
+    #[test]
+    fn host_io_metrics_source_and_script_are_wired_into_greptimedb_metrics() {
+        let conf = module(|c| c.scrape_interval_secs = 20).config_content();
+        assert!(toml::from_str::<toml::Value>(&conf).is_ok(), "{conf}");
+        assert!(conf.contains("[sources.host_io_metrics]"), "{conf}");
+        assert!(conf.contains("type = \"exec\""), "{conf}");
+        assert!(conf.contains("mode = \"scheduled\""), "{conf}");
+        assert!(conf.contains(&format!("command = [\"{IO_METRICS_SCRIPT_PATH}\"]")));
+        assert!(conf.contains("exec_interval_secs = 20"), "{conf}");
+        assert!(conf.contains("codec = \"native_json\""), "{conf}");
+        assert!(
+            conf.contains("inputs = [\"host_metrics\", \"host_io_metrics\"]"),
+            "{conf}"
+        );
+
+        let d = module(|_| {}).declaration();
+        let f = d
+            .files
+            .iter()
+            .find(|f| f.path == IO_METRICS_SCRIPT_PATH)
+            .expect("io metrics collector script");
+        assert_eq!(f.mode, "0755");
+        assert_eq!(f.owner, "root:root");
+        let rb = d.render_rollback();
+        let marker = format!("__path='{IO_METRICS_SCRIPT_PATH}'");
+        let start = rb
+            .find(&marker)
+            .unwrap_or_else(|| panic!("rollback missing {marker}:\n{rb}"));
+        let block = rb[start..]
+            .split("\n# rollback:")
+            .next()
+            .expect("rollback block");
+        assert!(
+            block.contains("rm -f \"$__path\"")
+                && block.contains("removed (created by anvil, no backup)"),
+            "rollback block must remove collector script:\n{block}"
+        );
+    }
+
+    #[test]
+    fn io_metrics_script_emits_valid_native_json_for_disks_psi_and_dirty() {
+        let dir = std::env::temp_dir().join(format!("anvil-vec-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pressure")).unwrap();
+        // Real-shaped diskstats: only whole disk `vda` should be emitted (not vda3, loop6, zram0).
+        std::fs::write(
+            dir.join("diskstats"),
+            "   7       6 loop6 9722 73 564553 316564 15657 38666 5150440 1750062 0 1815447 3155777\n\
+             251       0 zram0 100 0 800 50 200 0 1600 100 0 150 150\n\
+             253       0 vda 29651641 6166370 6151341459 285817955 68069861 101235397 9443726050 3891483783 7 67622222 4182461348\n\
+             253       3 vda3 29650745 6166099 6151273576 285817338 68069684 101235323 9443724626 3891479226 7 78984135 4178938130\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("pressure/io"),
+            "some avg10=78.91 avg60=86.63 avg300=86.85 total=37811688223\n\
+             full avg10=74.34 avg60=82.29 avg300=81.61 total=32012804219\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.06 total=854653531\n\
+             full avg10=0.00 avg60=0.00 avg300=0.05 total=709280956\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("pressure/cpu"),
+            "some avg10=1.02 avg60=0.81 avg300=0.97 total=21813295004\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("meminfo"),
+            "MemTotal:       32859364 kB\nDirty:            801424 kB\nWriteback:          8284 kB\n",
+        )
+        .unwrap();
+
+        let out = std::process::Command::new("sh")
+            .args(["-eu", "-c", io_metrics_script_content()])
+            .env("ANVIL_PROC_ROOT", &dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let metrics: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad json {l}: {e}")))
+            .collect();
+
+        let find = |name: &str, pred: &dyn Fn(&serde_json::Value) -> bool| {
+            metrics
+                .iter()
+                .map(|v| &v["metric"])
+                .find(|m| m["name"] == name && pred(m))
+                .unwrap_or_else(|| panic!("missing {name} in:\n{stdout}"))
+        };
+
+        // Whole disk only: no partition, loop, or zram (6 metrics for vda).
+        assert_eq!(
+            metrics
+                .iter()
+                .filter(|v| v["metric"]["tags"].get("device").is_some())
+                .count(),
+            6,
+            "{stdout}"
+        );
+        let r_cnt = find("disk_io_reads_completed_total", &|m| {
+            m["tags"]["device"] == "vda"
+        });
+        assert_eq!(r_cnt["namespace"], "host");
+        assert_eq!(r_cnt["kind"], "absolute");
+        assert_eq!(r_cnt["tags"]["collector"], "disk");
+        assert_eq!(r_cnt["counter"]["value"].as_f64(), Some(29651641.0));
+
+        let w_cnt = find("disk_io_writes_completed_total", &|m| {
+            m["tags"]["device"] == "vda"
+        });
+        assert_eq!(w_cnt["counter"]["value"].as_f64(), Some(68069861.0));
+
+        let r_ms = find("disk_read_time_seconds_total", &|m| {
+            m["tags"]["device"] == "vda"
+        });
+        assert_eq!(r_ms["namespace"], "host");
+        assert_eq!(r_ms["kind"], "absolute");
+        assert_eq!(r_ms["tags"]["collector"], "disk");
+        assert!((r_ms["counter"]["value"].as_f64().unwrap() - 285817.955).abs() < 0.001);
+        assert!(r_ms["tags"]["host"].as_str().is_some_and(|h| !h.is_empty()));
+        assert!(r_ms["timestamp"].as_str().is_some_and(|t| t.ends_with('Z')));
+
+        let w_ms = find("disk_write_time_seconds_total", &|m| {
+            m["tags"]["device"] == "vda"
+        });
+        assert!((w_ms["counter"]["value"].as_f64().unwrap() - 3891483.783).abs() < 0.001);
+
+        let io_ms = find("disk_io_time_seconds_total", &|m| {
+            m["tags"]["device"] == "vda"
+        });
+        assert!((io_ms["counter"]["value"].as_f64().unwrap() - 67622.222).abs() < 0.001);
+
+        let inflight = find("disk_io_in_flight", &|m| m["tags"]["device"] == "vda");
+        assert_eq!(inflight["gauge"]["value"].as_f64(), Some(7.0));
+
+        let psi_io_full = find("pressure_waiting_seconds_total", &|m| {
+            m["tags"]["resource"] == "io" && m["tags"]["type"] == "full"
+        });
+        assert!((psi_io_full["counter"]["value"].as_f64().unwrap() - 32012.804219).abs() < 0.001);
+        assert_eq!(
+            metrics
+                .iter()
+                .filter(|v| v["metric"]["name"] == "pressure_waiting_seconds_total")
+                .count(),
+            6
+        );
+
+        let dirty = find("memory_dirty_bytes", &|_| true);
+        assert_eq!(dirty["gauge"]["value"].as_f64(), Some(801424.0 * 1024.0));
+        let wb = find("memory_writeback_bytes", &|_| true);
+        assert_eq!(wb["gauge"]["value"].as_f64(), Some(8284.0 * 1024.0));
+
+        // Still succeeds if /proc/pressure is absent (older kernel).
+        std::fs::remove_dir_all(dir.join("pressure")).unwrap();
+        let out2 = std::process::Command::new("sh")
+            .args(["-eu", "-c", io_metrics_script_content()])
+            .env("ANVIL_PROC_ROOT", &dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(out2.status.success());
+        let s2 = String::from_utf8(out2.stdout).unwrap();
+        assert!(!s2.contains("pressure_waiting_seconds_total"));
+        assert!(s2.contains("disk_write_time_seconds_total"));
     }
 }
