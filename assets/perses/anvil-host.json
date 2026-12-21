@@ -19,7 +19,7 @@
         "spec": {
           "display": {
             "name": "CPU busy",
-            "description": "All cores together, 2-minute average"
+            "description": "All cores together, 5-minute average"
           },
           "plugin": {
             "kind": "GaugeChart",
@@ -56,7 +56,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "100 * (1 - sum(rate(host_cpu_seconds_total{mode=\"idle\"}[2m])) / sum(rate(host_cpu_seconds_total[2m])))",
+                    "query": "100 * (1 - sum(rate(host_cpu_seconds_total{mode=\"idle\"}[5m])) / sum(rate(host_cpu_seconds_total[5m])))",
                     "seriesNameFormat": "all cores"
                   }
                 }
@@ -462,7 +462,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum by (mode) (rate(host_cpu_seconds_total{mode!=\"idle\"}[2m])) / scalar(count(count by (cpu) (host_cpu_seconds_total))) * 100",
+                    "query": "sum by (mode) (rate(host_cpu_seconds_total{mode!=\"idle\"}[5m])) / scalar(count(count by (cpu) (host_cpu_seconds_total))) * 100",
                     "seriesNameFormat": "{{mode}}"
                   }
                 }
@@ -820,7 +820,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum by (device) (rate(host_disk_read_bytes_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m]))",
+                    "query": "sum by (device) (rate(host_disk_read_bytes_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m]))",
                     "seriesNameFormat": "{{device}} read"
                   }
                 }
@@ -836,7 +836,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum by (device) (rate(host_disk_written_bytes_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m]))",
+                    "query": "sum by (device) (rate(host_disk_written_bytes_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m]))",
                     "seriesNameFormat": "{{device}} write"
                   }
                 }
@@ -884,7 +884,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum by (device) (rate(host_disk_reads_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m]))",
+                    "query": "sum by (device) (rate(host_disk_reads_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m]))",
                     "seriesNameFormat": "{{device}} reads"
                   }
                 }
@@ -900,7 +900,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum by (device) (rate(host_disk_writes_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m]))",
+                    "query": "sum by (device) (rate(host_disk_writes_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m]))",
                     "seriesNameFormat": "{{device}} writes"
                   }
                 }
@@ -949,7 +949,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum by (device) (rate(host_network_receive_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+                    "query": "sum by (device) (rate(host_network_receive_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[5m]))",
                     "seriesNameFormat": "{{device}} in"
                   }
                 }
@@ -965,7 +965,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum by (device) (rate(host_network_transmit_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+                    "query": "sum by (device) (rate(host_network_transmit_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[5m]))",
                     "seriesNameFormat": "{{device}} out"
                   }
                 }
@@ -1062,7 +1062,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum(rate(host_network_receive_errs_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+                    "query": "sum(rate(host_network_receive_errs_total{device!~\"lo|veth.*|docker.*|br-.*\"}[5m]))",
                     "seriesNameFormat": "receive errors"
                   }
                 }
@@ -1078,7 +1078,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum(rate(host_network_transmit_errs_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+                    "query": "sum(rate(host_network_transmit_errs_total{device!~\"lo|veth.*|docker.*|br-.*\"}[5m]))",
                     "seriesNameFormat": "transmit errors"
                   }
                 }
@@ -1094,7 +1094,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum(rate(host_network_transmit_packets_drop_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+                    "query": "sum(rate(host_network_transmit_packets_drop_total{device!~\"lo|veth.*|docker.*|br-.*\"}[5m]))",
                     "seriesNameFormat": "transmit drops"
                   }
                 }
@@ -1143,7 +1143,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "sum by (cgroup) (rate(host_cgroup_cpu_usage_seconds_total{cgroup=~\"user\\\\.slice/user-[0-9]+\\\\.slice\"}[2m]))",
+                    "query": "sum by (cgroup) (rate(host_cgroup_cpu_usage_seconds_total{cgroup=~\"user\\\\.slice/user-[0-9]+\\\\.slice\"}[5m]))",
                     "seriesNameFormat": "{{cgroup}}"
                   }
                 }
@@ -1288,7 +1288,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "1000 * sum by (device) (rate(host_disk_read_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m])) / clamp_min(sum by (device) (rate(host_disk_reads_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m])), 0.001)",
+                    "query": "1000 * sum by (device) (rate(host_disk_read_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m])) / clamp_min(sum by (device) (rate(host_disk_io_reads_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m])), 0.001)",
                     "seriesNameFormat": "{{device}} read ms"
                   }
                 }
@@ -1304,7 +1304,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "1000 * sum by (device) (rate(host_disk_write_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m])) / clamp_min(sum by (device) (rate(host_disk_writes_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m])), 0.001)",
+                    "query": "1000 * sum by (device) (rate(host_disk_write_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m])) / clamp_min(sum by (device) (rate(host_disk_io_writes_completed_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m])), 0.001)",
                     "seriesNameFormat": "{{device}} write ms"
                   }
                 }
@@ -1354,7 +1354,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "100 * sum by (device) (rate(host_disk_io_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[2m]))",
+                    "query": "100 * sum by (device) (rate(host_disk_io_time_seconds_total{device=~\"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)\"}[5m]))",
                     "seriesNameFormat": "{{device}} busy %"
                   }
                 }
@@ -1453,7 +1453,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "promql-default"
                     },
-                    "query": "100 * sum by (resource, type) (rate(host_pressure_waiting_seconds_total[2m]))",
+                    "query": "100 * sum by (resource, type) (rate(host_pressure_waiting_seconds_total[5m]))",
                     "seriesNameFormat": "{{resource}} {{type}}"
                   }
                 }

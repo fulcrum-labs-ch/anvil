@@ -1090,8 +1090,22 @@ mod tests {
         // Uptime displayed in days rather than raw seconds.
         assert!(q("p03").contains("/ 86400"), "p03 query: {}", q("p03"));
         // Disk latency, busy %, in-flight I/Os, PSI, dirty/writeback, and total user memory.
+        let p22 = q("p22");
+        assert!(
+            p22.contains("host_disk_io_reads_completed_total")
+                && p22.contains("host_disk_io_writes_completed_total")
+                && !p22.contains("host_disk_reads_completed_total")
+                && !p22.contains("host_disk_writes_completed_total"),
+            "p22 must divide by paired host_io_metrics completion counters: {p22}"
+        );
         let all_queries: String = panels.keys().map(|k| q(k)).collect::<Vec<_>>().join("\n");
+        assert!(
+            !all_queries.contains("[2m]"),
+            "rate windows must stay compatible with larger scrape_interval_secs (e.g. 150s)"
+        );
         for metric in [
+            "host_disk_io_reads_completed_total",
+            "host_disk_io_writes_completed_total",
             "host_disk_read_time_seconds_total",
             "host_disk_write_time_seconds_total",
             "host_disk_io_time_seconds_total",

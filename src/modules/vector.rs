@@ -43,6 +43,8 @@ ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if [ -r "$proc/diskstats" ]; then
   LC_ALL=C awk -v host="$host" -v ts="$ts" '
     $3 ~ /^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)$/ {
+      printf "{\"metric\":{\"name\":\"disk_io_reads_completed_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.0f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $4, host, $3, ts
+      printf "{\"metric\":{\"name\":\"disk_io_writes_completed_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.0f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $8, host, $3, ts
       printf "{\"metric\":{\"name\":\"disk_read_time_seconds_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.6f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $7/1000, host, $3, ts
       printf "{\"metric\":{\"name\":\"disk_write_time_seconds_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.6f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $11/1000, host, $3, ts
       printf "{\"metric\":{\"name\":\"disk_io_time_seconds_total\",\"namespace\":\"host\",\"kind\":\"absolute\",\"counter\":{\"value\":%.6f},\"tags\":{\"host\":\"%s\",\"collector\":\"disk\",\"device\":\"%s\"},\"timestamp\":\"%s\"}}\n", $13/1000, host, $3, ts
@@ -977,9 +979,18 @@ mod tests {
         assert_eq!(f.mode, "0755");
         assert_eq!(f.owner, "root:root");
         let rb = d.render_rollback();
+        let marker = format!("__path='{IO_METRICS_SCRIPT_PATH}'");
+        let start = rb
+            .find(&marker)
+            .unwrap_or_else(|| panic!("rollback missing {marker}:\n{rb}"));
+        let block = rb[start..]
+            .split("\n# rollback:")
+            .next()
+            .expect("rollback block");
         assert!(
-            rb.contains(&format!("__path='{IO_METRICS_SCRIPT_PATH}'")),
-            "rollback must remove collector script:\n{rb}"
+            block.contains("rm -f \"$__path\"")
+                && block.contains("removed (created by anvil, no backup)"),
+            "rollback block must remove collector script:\n{block}"
         );
     }
 
@@ -1046,15 +1057,28 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {name} in:\n{stdout}"))
         };
 
-        // Whole disk only: no partition, loop, or zram.
+        // Whole disk only: no partition, loop, or zram (6 metrics for vda).
         assert_eq!(
             metrics
                 .iter()
                 .filter(|v| v["metric"]["tags"].get("device").is_some())
                 .count(),
-            4,
+            6,
             "{stdout}"
         );
+        let r_cnt = find("disk_io_reads_completed_total", &|m| {
+            m["tags"]["device"] == "vda"
+        });
+        assert_eq!(r_cnt["namespace"], "host");
+        assert_eq!(r_cnt["kind"], "absolute");
+        assert_eq!(r_cnt["tags"]["collector"], "disk");
+        assert_eq!(r_cnt["counter"]["value"].as_f64(), Some(29651641.0));
+
+        let w_cnt = find("disk_io_writes_completed_total", &|m| {
+            m["tags"]["device"] == "vda"
+        });
+        assert_eq!(w_cnt["counter"]["value"].as_f64(), Some(68069861.0));
+
         let r_ms = find("disk_read_time_seconds_total", &|m| {
             m["tags"]["device"] == "vda"
         });
