@@ -272,12 +272,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -325,12 +320,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -378,12 +368,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -430,12 +415,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {
@@ -483,12 +463,7 @@
             "spec": {
               "legend": {
                 "position": "bottom",
-                "mode": "table",
-                "values": [
-                  "mean",
-                  "max",
-                  "last-number"
-                ]
+                "mode": "list"
               },
               "yAxis": {
                 "format": {

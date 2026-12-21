@@ -26,6 +26,19 @@
               "legend": {
                 "position": "bottom",
                 "mode": "list"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "decimal",
+                  "decimalPlaces": 0
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 1.5,
+                "areaOpacity": 0.15,
+                "connectNulls": false
               }
             }
           },
