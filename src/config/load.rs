@@ -471,12 +471,6 @@ fn read_trusted_file_limited(path: &Path, max_bytes: Option<usize>) -> Result<St
         opened.is_file(),
     )?;
     if let Some(limit) = max_bytes {
-        if opened.len() > limit as u64 {
-            return Err(AnvilError::Validation(format!(
-                "local skill file {} exceeds maximum total size of 2 MiB",
-                path.display()
-            )));
-        }
         let mut buf = Vec::new();
         file.take((limit as u64).saturating_add(1))
             .read_to_end(&mut buf)
@@ -641,10 +635,8 @@ fn read_trusted_dir(root: &Path, label: &str) -> Result<BTreeMap<String, String>
     })?;
     let meta = crate::plugin::secure_lstat(root, uid)
         .and_then(|meta| match root.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                crate::plugin::secure_ancestor_dir(parent, uid).map(|()| meta)
-            }
-            _ => Ok(meta),
+            Some(parent) => crate::plugin::secure_ancestor_dir(parent, uid).map(|()| meta),
+            None => Ok(meta),
         })
         .map_err(|reason| AnvilError::Validation(format!("{label}: {reason}")))?;
     if !meta.is_dir() {
@@ -706,11 +698,6 @@ fn walk_trusted_dir(
             let remaining = crate::config::MAX_LOCAL_SKILL_BYTES.saturating_sub(*total_bytes);
             let text = read_trusted_file_limited(&entry_path, Some(remaining))?;
             *total_bytes = total_bytes.saturating_add(text.len());
-            if *total_bytes > crate::config::MAX_LOCAL_SKILL_BYTES {
-                return Err(AnvilError::Validation(format!(
-                    "{label}: exceeds maximum total size of 2 MiB"
-                )));
-            }
             out.insert(rel, text);
         } else {
             return Err(AnvilError::Validation(format!(
@@ -2472,11 +2459,33 @@ mod tests {
         .expect_err("too many files");
         assert!(err.to_string().contains("128"), "{err}");
 
-        // Oversized (>2 MiB).
+        // Group-writable parent directory of dir.
+        let pdir = tmp();
+        let parent = pdir.join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let sk = make_skill(&parent);
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let err = load(coding_agents_main(
+            &pdir,
+            "[coding_agents.local_skills.demo]\ndir = \"parent/demo\"\n",
+        ))
+        .expect_err("writable parent dir");
+        assert!(err.to_string().contains("writable"), "{err}");
+
+        // Exact 2 MiB accepted; 2 MiB + 1 rejected.
         let odir = tmp();
         let sk = make_skill(&odir);
         secure_write(&sk, "SKILL.md", SKILL_MD);
-        secure_write(&sk, "big.txt", &"a".repeat(2 * 1024 * 1024));
+        let pad = 2_097_152 - SKILL_MD.len();
+        secure_write(&sk, "big.txt", &"a".repeat(pad));
+        let ok = load(coding_agents_main(
+            &odir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect("exact 2 MiB accepted");
+        ok.validate().expect("exact 2 MiB valid");
+        secure_write(&sk, "big.txt", &"a".repeat(pad + 1));
         let err = load(coding_agents_main(
             &odir,
             "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",

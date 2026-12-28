@@ -6815,8 +6815,9 @@ mod tests {
             .insert("bad.txt".into(), "a\0b".into());
         assert!(c.validate().is_err(), "NUL in skill file");
 
+        assert_eq!(MAX_LOCAL_SKILL_BYTES, 2_097_152);
         let mut c = base("[coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"x\"\n");
-        for i in 0..128 {
+        for i in 0..127 {
             c.coding_agents
                 .as_mut()
                 .unwrap()
@@ -6826,7 +6827,16 @@ mod tests {
                 .files
                 .insert(format!("f{i:03}"), "x".into());
         }
-        assert!(c.validate().is_err(), "too many files");
+        c.validate().expect("exact 128 files accepted");
+        c.coding_agents
+            .as_mut()
+            .unwrap()
+            .local_skills
+            .get_mut("demo")
+            .unwrap()
+            .files
+            .insert("f127".into(), "x".into());
+        assert!(c.validate().is_err(), "129 files rejected");
 
         let mut c = base("[coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"x\"\n");
         c.coding_agents
@@ -6836,8 +6846,17 @@ mod tests {
             .get_mut("demo")
             .unwrap()
             .files
-            .insert("big".into(), "a".repeat(2 * 1024 * 1024));
-        assert!(c.validate().is_err(), "too many bytes");
+            .insert("big".into(), "a".repeat(2_097_151));
+        c.validate().expect("exact 2 MiB accepted");
+        c.coding_agents
+            .as_mut()
+            .unwrap()
+            .local_skills
+            .get_mut("demo")
+            .unwrap()
+            .files
+            .insert("big".into(), "a".repeat(2_097_152));
+        assert!(c.validate().is_err(), "2 MiB + 1 rejected");
     }
 
     #[test]
