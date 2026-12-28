@@ -159,9 +159,17 @@ fn substitute_env(table: &mut Table, files: &BTreeSet<PathBuf>) -> Result<()> {
         path: &mut Vec<String>,
         missing: &mut Missing,
     ) -> Result<()> {
-        if matches!(path.as_slice(), [a, b, _, c] if (a == "containers" && b == "compose" && c == "content")
-            || (a == "restic" && b == "pre_backup_scripts" && c == "content"))
-        {
+        let skip = matches!(
+            path.as_slice(),
+            [a, b, _, c]
+                if (a == "containers" && b == "compose" && c == "content")
+                    || (a == "restic" && b == "pre_backup_scripts" && c == "content")
+                    || (a == "coding_agents" && b == "files" && c == "content")
+        ) || matches!(
+            path.as_slice(),
+            [a, b, _, c, _] if a == "coding_agents" && b == "local_skills" && c == "files"
+        );
+        if skip {
             return Ok(());
         }
         match value {
@@ -329,6 +337,8 @@ fn resolve_file(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     resolve_compose_files(&mut table, parent)?;
     resolve_restic_hook_files(&mut table, parent)?;
+    resolve_coding_agent_files(&mut table, parent)?;
+    resolve_coding_agent_local_skills(&mut table, parent)?;
 
     let mut merged = Table::new();
     for inc in includes {
@@ -439,6 +449,10 @@ fn verify_same_file(
 }
 
 fn read_trusted_file(path: &Path) -> Result<String> {
+    read_trusted_file_limited(path, None)
+}
+
+fn read_trusted_file_limited(path: &Path, max_bytes: Option<usize>) -> Result<String> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let (uid, lstat) = check_include_trust_meta(path)?;
@@ -456,6 +470,25 @@ fn read_trusted_file(path: &Path) -> Result<String> {
         (opened.dev(), opened.ino(), opened.uid(), opened.mode()),
         opened.is_file(),
     )?;
+    if let Some(limit) = max_bytes {
+        let mut buf = Vec::new();
+        file.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|source| AnvilError::ConfigRead {
+                path: path.display().to_string(),
+                source,
+            })?;
+        if buf.len() > limit {
+            return Err(AnvilError::Validation(format!(
+                "local skill file {} exceeds maximum total size of 2 MiB",
+                path.display()
+            )));
+        }
+        return String::from_utf8(buf).map_err(|e| AnvilError::ConfigRead {
+            path: path.display().to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        });
+    }
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|source| AnvilError::ConfigRead {
@@ -527,6 +560,153 @@ fn resolve_restic_hook_files(table: &mut Table, dir: &Path) -> Result<()> {
         "pre-backup script",
         dir,
     )
+}
+
+/// `[coding_agents.files.<n>] file = "..."` becomes `content` here, using
+/// the same relative-path and trust rules as compose files and restic hooks.
+fn resolve_coding_agent_files(table: &mut Table, dir: &Path) -> Result<()> {
+    let Some(Value::Table(files)) = table
+        .get_mut("coding_agents")
+        .and_then(|c| c.as_table_mut())
+        .and_then(|c| c.get_mut("files"))
+    else {
+        return Ok(());
+    };
+    resolve_file_entries(files, "coding_agents.files", "agent file", dir)
+}
+
+/// `[coding_agents.local_skills.<n>] dir = "..."` becomes `files = { ... }`
+/// here, recursively reading trusted regular files into sorted `/`-separated
+/// relative paths with bounds matching `validate_coding_agents`.
+fn resolve_coding_agent_local_skills(table: &mut Table, dir: &Path) -> Result<()> {
+    let Some(Value::Table(skills)) = table
+        .get_mut("coding_agents")
+        .and_then(|c| c.as_table_mut())
+        .and_then(|c| c.get_mut("local_skills"))
+    else {
+        return Ok(());
+    };
+    for (name, entry) in skills.iter_mut() {
+        let Some(s) = entry.as_table_mut() else {
+            continue;
+        };
+        let label = format!("coding_agents.local_skills.{name}");
+        let Some(dir_val) = s.remove("dir") else {
+            if !s.contains_key("files") {
+                return Err(AnvilError::Validation(format!(
+                    "{label}: set exactly one of `dir` and `files`"
+                )));
+            }
+            continue;
+        };
+        let Value::String(rel_dir) = dir_val else {
+            return Err(AnvilError::ConfigParse(format!(
+                "{label}.dir must be a string"
+            )));
+        };
+        if s.contains_key("files") {
+            return Err(AnvilError::Validation(format!(
+                "{label}: set exactly one of `dir` and `files`"
+            )));
+        }
+        if include_escapes_config_dir(&rel_dir) {
+            eprintln!(
+                "anvil: warning: local skill directory path {rel_dir:?} is absolute or contains '..'; \
+                 prefer a path relative to the config file"
+            );
+        }
+        let skill_dir = dir.join(&rel_dir);
+        let collected = read_trusted_dir(&skill_dir, &label)?;
+        let mut files_table = Table::new();
+        for (rel, content) in collected {
+            files_table.insert(rel, Value::String(content));
+        }
+        s.insert("files".into(), Value::Table(files_table));
+    }
+    Ok(())
+}
+
+fn read_trusted_dir(root: &Path, label: &str) -> Result<BTreeMap<String, String>> {
+    let uid = crate::plugin::invoking_uid().ok_or_else(|| {
+        AnvilError::Validation(
+            "could not determine the invoking user's uid; refusing to trust local skill directory"
+                .into(),
+        )
+    })?;
+    let meta = crate::plugin::secure_lstat(root, uid)
+        .and_then(|meta| match root.parent() {
+            Some(parent) => crate::plugin::secure_ancestor_dir(parent, uid).map(|()| meta),
+            None => Ok(meta),
+        })
+        .map_err(|reason| AnvilError::Validation(format!("{label}: {reason}")))?;
+    if !meta.is_dir() {
+        return Err(AnvilError::Validation(format!(
+            "{label}: {} is not a directory",
+            root.display()
+        )));
+    }
+    let mut out = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    walk_trusted_dir(root, "", uid, &mut out, &mut total_bytes, label)?;
+    Ok(out)
+}
+
+fn walk_trusted_dir(
+    current: &Path,
+    prefix: &str,
+    uid: u32,
+    out: &mut BTreeMap<String, String>,
+    total_bytes: &mut usize,
+    label: &str,
+) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(current)
+        .map_err(|source| AnvilError::ConfigRead {
+            path: current.display().to_string(),
+            source,
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|source| AnvilError::ConfigRead {
+            path: current.display().to_string(),
+            source,
+        })?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let entry_path = entry.path();
+        let meta = crate::plugin::secure_lstat(&entry_path, uid)
+            .map_err(|reason| AnvilError::Validation(format!("{label}: {reason}")))?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            return Err(AnvilError::Validation(format!(
+                "{label}: non-UTF-8 filename in {}",
+                current.display()
+            )));
+        };
+        let rel = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_dir() {
+            walk_trusted_dir(&entry_path, &rel, uid, out, total_bytes, label)?;
+        } else if meta.is_file() {
+            if out.len() >= crate::config::MAX_LOCAL_SKILL_FILES {
+                return Err(AnvilError::Validation(format!(
+                    "{label}: exceeds maximum of {} files",
+                    crate::config::MAX_LOCAL_SKILL_FILES
+                )));
+            }
+            let remaining = crate::config::MAX_LOCAL_SKILL_BYTES.saturating_sub(*total_bytes);
+            let text = read_trusted_file_limited(&entry_path, Some(remaining))?;
+            *total_bytes = total_bytes.saturating_add(text.len());
+            out.insert(rel, text);
+        } else {
+            return Err(AnvilError::Validation(format!(
+                "{label}: {} is not a regular file or directory",
+                entry_path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Extract and remove the `include` array, returning the list of paths.
@@ -663,6 +843,8 @@ fn resolve_custom_profile(name: &str, dir: &Path, uid: Option<u32>) -> Result<Ta
     table.remove("include");
     resolve_compose_files(&mut table, dir)?;
     resolve_restic_hook_files(&mut table, dir)?;
+    resolve_coding_agent_files(&mut table, dir)?;
+    resolve_coding_agent_local_skills(&mut table, dir)?;
     Ok(table)
 }
 
@@ -1958,5 +2140,357 @@ mod tests {
         // Left for docker compose on the host; an unset var is not an error.
         assert_eq!(app.content, "x: ${ANVIL_T_COMPOSE_UNSET}");
         assert_eq!(app.env["PASS"], "s3cret");
+    }
+
+    // --- coding_agents.files & coding_agents.local_skills --------------------
+
+    const AGENT_FILE_BODY: &str = "home = \"${HOME}\"\ntoken = \"${ANVIL_T_AGENT_UNSET}\"\n";
+    const SKILL_MD: &str = "---\nname: demo\n---\nUse ${ANVIL_T_SKILL_UNSET}\n";
+    const SKILL_SH: &str = "#!/usr/bin/env bash\necho \"${HOME}/${ANVIL_T_SKILL_UNSET}\"\n";
+
+    fn coding_agents_main(dir: &Path, body: &str) -> PathBuf {
+        write(
+            dir,
+            "main.toml",
+            &format!(
+                "{HOST}[users]\ncreate = [{{ name = \"agent\", sudo = false }}]\n\
+                 [coding_agents]\nuser = \"agent\"\n{body}"
+            ),
+        )
+    }
+
+    #[test]
+    fn coding_agent_file_is_read_relative_and_skips_env_expansion() {
+        let dir = tmp();
+        std::fs::create_dir(dir.join("files")).unwrap();
+        std::fs::set_permissions(dir.join("files"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        secure_write(&dir.join("files"), "app.toml", AGENT_FILE_BODY);
+        let c = load(coding_agents_main(
+            &dir,
+            "[coding_agents.files.app]\ndest = \".config/app.toml\"\nfile = \"files/app.toml\"\n\
+             [coding_agents.files.inline]\ndest = \".config/inline.toml\"\ncontent = \"${ANVIL_T_AGENT_UNSET}\"\n",
+        ))
+        .expect("loads");
+        let files = &c.coding_agents.unwrap().files;
+        assert_eq!(files["app"].content, AGENT_FILE_BODY);
+        assert_eq!(files["app"].mode, "0644");
+        assert_eq!(files["inline"].content, "${ANVIL_T_AGENT_UNSET}");
+    }
+
+    #[test]
+    fn coding_agent_file_in_include_and_profile_resolve_locally() {
+        let dir = tmp();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_write(&sub, "app.toml", AGENT_FILE_BODY);
+        secure_write(
+            &sub,
+            "frag.toml",
+            "[coding_agents.files.app]\ndest = \".config/app.toml\"\nfile = \"app.toml\"\n",
+        );
+        write(
+            &dir,
+            "main.toml",
+            &format!("include = [\"sub/frag.toml\"]\n{HOST}[coding_agents]\n"),
+        );
+        let c = load(dir.join("main.toml")).unwrap();
+        assert_eq!(
+            c.coding_agents.unwrap().files["app"].content,
+            AGENT_FILE_BODY
+        );
+
+        let pdir = profiles_dir("agent-file");
+        secure_write(&pdir, "app.toml", AGENT_FILE_BODY);
+        secure_write(
+            &pdir,
+            "team.toml",
+            "[coding_agents.files.app]\ndest = \".config/app.toml\"\nfile = \"app.toml\"\n",
+        );
+        let t = resolve_custom_profile("team", &pdir, crate::plugin::invoking_uid()).unwrap();
+        assert_eq!(
+            t["coding_agents"]["files"]["app"]["content"].as_str(),
+            Some(AGENT_FILE_BODY)
+        );
+    }
+
+    #[test]
+    fn coding_agent_file_rejects_both_keys_symlink_writable_and_non_string() {
+        let dir = tmp();
+        secure_write(&dir, "app.toml", AGENT_FILE_BODY);
+        let err = load(coding_agents_main(
+            &dir,
+            "[coding_agents.files.app]\ndest = \".config/app\"\nfile = \"app.toml\"\ncontent = \"x\"\n",
+        ))
+        .expect_err("both keys");
+        assert!(err.to_string().contains("exactly one"), "{err}");
+
+        let err = load(coding_agents_main(
+            &tmp(),
+            "[coding_agents.files.app]\ndest = \".config/app\"\nfile = 1\n",
+        ))
+        .expect_err("non-string");
+        assert!(err.to_string().contains("must be a string"), "{err}");
+
+        let sdir = tmp();
+        let real = secure_write(&sdir, "real.toml", AGENT_FILE_BODY);
+        std::os::unix::fs::symlink(&real, sdir.join("app.toml")).unwrap();
+        let err = load(coding_agents_main(
+            &sdir,
+            "[coding_agents.files.app]\ndest = \".config/app\"\nfile = \"app.toml\"\n",
+        ))
+        .expect_err("symlink");
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        let wdir = tmp();
+        let wf = secure_write(&wdir, "app.toml", AGENT_FILE_BODY);
+        std::fs::set_permissions(&wf, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let err = load(coding_agents_main(
+            &wdir,
+            "[coding_agents.files.app]\ndest = \".config/app\"\nfile = \"app.toml\"\n",
+        ))
+        .expect_err("writable");
+        assert!(err.to_string().contains("writable"), "{err}");
+    }
+
+    #[test]
+    fn coding_agent_local_skill_dir_reads_nested_files_and_skips_env_expansion() {
+        let dir = tmp();
+        let sk = dir.join("skills/demo");
+        let scripts = sk.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::set_permissions(dir.join("skills"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&scripts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        secure_write(&scripts, "check.sh", SKILL_SH);
+
+        let c = load(coding_agents_main(
+            &dir,
+            "[coding_agents.local_skills.demo]\ndir = \"skills/demo\"\n\
+             [coding_agents.local_skills.inline.files]\n\"SKILL.md\" = \"${ANVIL_T_SKILL_UNSET}\"\n",
+        ))
+        .expect("loads");
+        c.validate().expect("valid");
+        let skills = &c.coding_agents.unwrap().local_skills;
+        let keys: Vec<&String> = skills["demo"].files.keys().collect();
+        assert_eq!(keys, vec!["SKILL.md", "scripts/check.sh"]);
+        assert_eq!(skills["demo"].files["SKILL.md"], SKILL_MD);
+        assert_eq!(skills["demo"].files["scripts/check.sh"], SKILL_SH);
+        assert_eq!(skills["inline"].files["SKILL.md"], "${ANVIL_T_SKILL_UNSET}");
+    }
+
+    #[test]
+    fn coding_agent_local_skill_dir_in_include_and_profile_resolve_locally() {
+        let dir = tmp();
+        let sub = dir.join("sub");
+        let sk = sub.join("demo");
+        std::fs::create_dir_all(&sk).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        secure_write(
+            &sub,
+            "frag.toml",
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        );
+        write(
+            &dir,
+            "main.toml",
+            &format!("include = [\"sub/frag.toml\"]\n{HOST}[coding_agents]\n"),
+        );
+        let c = load(dir.join("main.toml")).unwrap();
+        assert_eq!(
+            c.coding_agents.unwrap().local_skills["demo"].files["SKILL.md"],
+            SKILL_MD
+        );
+
+        let pdir = profiles_dir("agent-skill");
+        let psk = pdir.join("demo");
+        std::fs::create_dir_all(&psk).unwrap();
+        std::fs::set_permissions(&psk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_write(&psk, "SKILL.md", SKILL_MD);
+        secure_write(
+            &pdir,
+            "team.toml",
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        );
+        let t = resolve_custom_profile("team", &pdir, crate::plugin::invoking_uid()).unwrap();
+        assert_eq!(
+            t["coding_agents"]["local_skills"]["demo"]["files"]["SKILL.md"].as_str(),
+            Some(SKILL_MD)
+        );
+    }
+
+    #[test]
+    fn coding_agent_local_skill_rejects_untrusted_oversized_and_invalid_dirs() {
+        let make_skill = |base: &Path| {
+            let sk = base.join("demo");
+            std::fs::create_dir_all(&sk).unwrap();
+            std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o755)).unwrap();
+            sk
+        };
+
+        // Both dir and files, or neither.
+        let dir = tmp();
+        let sk = make_skill(&dir);
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        let err = load(coding_agents_main(
+            &dir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\nfiles = { \"SKILL.md\" = \"x\" }\n",
+        ))
+        .expect_err("both");
+        assert!(err.to_string().contains("exactly one"), "{err}");
+
+        let err = load(coding_agents_main(
+            &tmp(),
+            "[coding_agents.local_skills.demo]\n",
+        ))
+        .expect_err("neither");
+        assert!(err.to_string().contains("exactly one"), "{err}");
+
+        let err = load(coding_agents_main(
+            &tmp(),
+            "[coding_agents.local_skills.demo]\ndir = 1\n",
+        ))
+        .expect_err("non-string");
+        assert!(err.to_string().contains("must be a string"), "{err}");
+
+        // Symlinked root dir.
+        let rdir = tmp();
+        let real_dir = make_skill(&rdir);
+        secure_write(&real_dir, "SKILL.md", SKILL_MD);
+        std::os::unix::fs::symlink(&real_dir, rdir.join("linked")).unwrap();
+        let err = load(coding_agents_main(
+            &rdir,
+            "[coding_agents.local_skills.demo]\ndir = \"linked\"\n",
+        ))
+        .expect_err("symlinked dir");
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // Symlinked file inside dir.
+        let fdir = tmp();
+        let sk = make_skill(&fdir);
+        let outside = secure_write(&fdir, "out.md", SKILL_MD);
+        std::os::unix::fs::symlink(&outside, sk.join("SKILL.md")).unwrap();
+        let err = load(coding_agents_main(
+            &fdir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect_err("symlinked file");
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // Group-writable subdir and file.
+        let wdir = tmp();
+        let sk = make_skill(&wdir);
+        let sub = sk.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o775)).unwrap();
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        let err = load(coding_agents_main(
+            &wdir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect_err("writable subdir");
+        assert!(err.to_string().contains("writable"), "{err}");
+
+        let wfdir = tmp();
+        let sk = make_skill(&wfdir);
+        let f = secure_write(&sk, "SKILL.md", SKILL_MD);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let err = load(coding_agents_main(
+            &wfdir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect_err("writable file");
+        assert!(err.to_string().contains("writable"), "{err}");
+
+        // Regular file passed as dir.
+        let notdir = tmp();
+        secure_write(&notdir, "demo", "x");
+        let err = load(coding_agents_main(
+            &notdir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect_err("not a dir");
+        assert!(err.to_string().contains("not a directory"), "{err}");
+
+        // Missing SKILL.md passes load and fails validate.
+        let mdir = tmp();
+        let sk = make_skill(&mdir);
+        secure_write(&sk, "notes.md", "hi");
+        let c = load(coding_agents_main(
+            &mdir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect("loads");
+        let err = c.validate().expect_err("missing SKILL.md");
+        assert!(err.to_string().contains("SKILL.md"), "{err}");
+
+        // Bad relative path (backslash in filename) fails validate.
+        let bdir = tmp();
+        let sk = make_skill(&bdir);
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        secure_write(&sk, "bad\\name.md", "x");
+        let c = load(coding_agents_main(
+            &bdir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect("loads");
+        let err = c.validate().expect_err("bad rel path");
+        assert!(
+            err.to_string().contains("bad\\name.md") || err.to_string().contains("relative path"),
+            "{err}"
+        );
+
+        // Too many files (>128).
+        let cdir = tmp();
+        let sk = make_skill(&cdir);
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        for i in 0..128 {
+            secure_write(&sk, &format!("f{i:03}.txt"), "x");
+        }
+        let err = load(coding_agents_main(
+            &cdir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect_err("too many files");
+        assert!(err.to_string().contains("128"), "{err}");
+
+        // Group-writable parent directory of dir.
+        let pdir = tmp();
+        let parent = pdir.join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let sk = make_skill(&parent);
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let err = load(coding_agents_main(
+            &pdir,
+            "[coding_agents.local_skills.demo]\ndir = \"parent/demo\"\n",
+        ))
+        .expect_err("writable parent dir");
+        assert!(err.to_string().contains("writable"), "{err}");
+
+        // Exact 2 MiB accepted; 2 MiB + 1 rejected.
+        let odir = tmp();
+        let sk = make_skill(&odir);
+        secure_write(&sk, "SKILL.md", SKILL_MD);
+        let pad = 2_097_152 - SKILL_MD.len();
+        secure_write(&sk, "big.txt", &"a".repeat(pad));
+        let ok = load(coding_agents_main(
+            &odir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect("exact 2 MiB accepted");
+        ok.validate().expect("exact 2 MiB valid");
+        secure_write(&sk, "big.txt", &"a".repeat(pad + 1));
+        let err = load(coding_agents_main(
+            &odir,
+            "[coding_agents.local_skills.demo]\ndir = \"demo\"\n",
+        ))
+        .expect_err("too large");
+        assert!(err.to_string().contains("2 MiB"), "{err}");
     }
 }

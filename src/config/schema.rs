@@ -2001,6 +2001,18 @@ pub struct CodingAgentsSection {
     /// `env`: `true` = on, `false` = off (`"0"` wins over any `"1"`); unset = untouched.
     #[serde(default)]
     pub claude_code_mode: Option<bool>,
+    /// Declarative files deployed into the agent user's home directory, owned
+    /// by that user. Keyed by a `[A-Za-z0-9_-]+` entry name.
+    #[serde(default)]
+    pub files: BTreeMap<String, AgentFile>,
+    /// Local skill directories deployed into `~/.agents/skills/<name>/` (and
+    /// symlinked from `~/.claude/skills/<name>` when Claude Code is enabled).
+    #[serde(default)]
+    pub local_skills: BTreeMap<String, AgentLocalSkill>,
+    /// Command string merged into `~/.gemini/antigravity-cli/settings.json` as
+    /// `statusLine = {"type": "command", "command": <cmd>, "padding": 0}`.
+    #[serde(default)]
+    pub antigravity_statusline: Option<String>,
     /// A setup repo run after the lists, at a pinned commit.
     #[serde(default)]
     pub setup: Option<AgentSetup>,
@@ -2082,6 +2094,39 @@ pub struct SkillSource {
     /// `claude-code`, `opencode` and/or `antigravity`; unset = the installed agents.
     #[serde(default)]
     pub agents: Option<Vec<String>>,
+}
+
+/// A file deployed into the agent user's home directory, owned by that user.
+/// Specify either `file` (read relative to the TOML file that names it) or
+/// inline `content`; `${VAR}` inside `content` is never expanded on the
+/// operator machine.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentFile {
+    /// Path relative to the agent user's home directory.
+    pub dest: String,
+    /// Inline UTF-8 content (populated from `file = "..."` by `load.rs`).
+    pub content: String,
+    /// Octal file mode (3 or 4 digits, no setuid/setgid/sticky), default `"0644"`.
+    #[serde(default = "AgentFile::d_mode")]
+    pub mode: String,
+}
+
+impl AgentFile {
+    fn d_mode() -> String {
+        "0644".into()
+    }
+}
+
+/// A local skill directory deployed into `~/.agents/skills/<name>/`.
+/// Specify either `dir` (walked relative to the TOML file that names it) or
+/// inline `files`; `${VAR}` inside file contents is never expanded on the
+/// operator machine.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentLocalSkill {
+    /// Relative path inside the skill directory → UTF-8 content.
+    pub files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -2450,7 +2495,14 @@ jwt_secret = "j"
             ),
             ("agent", "stable", "latest", "none")
         );
-        assert!(c.skills.is_empty() && c.setup.is_none() && c.orca_server.is_none());
+        assert!(
+            c.skills.is_empty()
+                && c.setup.is_none()
+                && c.orca_server.is_none()
+                && c.files.is_empty()
+                && c.local_skills.is_empty()
+                && c.antigravity_statusline.is_none()
+        );
         let o: OrcaServer = empty();
         assert_eq!((o.port, o.version.as_str()), (6769, "1.4.253"));
     }
