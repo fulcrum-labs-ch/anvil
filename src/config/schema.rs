@@ -1437,6 +1437,17 @@ impl BeszelSection {
 
 // --- [restic] ---------------------------------------------------------------
 
+/// A pre-backup hook script deployed by anvil to `/usr/local/libexec/anvil/restic-pre-<name>`
+/// (`0750 root:root`) and run as `ExecStartPre=` ahead of `restic backup`.
+/// Specify either `file` (read relative to the TOML file that names it) or
+/// inline `content`; scripts must start with a shebang (e.g. `#!/bin/sh`), and
+/// `${VAR}` inside `content` is never expanded on the operator machine.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResticHookScript {
+    pub content: String,
+}
+
 /// Scheduled restic backups (see docs/design/restic.md). `password` and the
 /// `env` values are secrets: supply them as `${ENV}` references. `Debug`
 /// redacts them.
@@ -1476,6 +1487,11 @@ pub struct ResticSection {
     /// Absolute paths of executables run (as `ExecStartPre=`) before each backup.
     #[serde(default)]
     pub pre_backup: Vec<String>,
+    /// Hook scripts deployed to `/usr/local/libexec/anvil/restic-pre-<name>`
+    /// (`0750 root:root`) and run (as `ExecStartPre=`) before `pre_backup` and
+    /// each backup, in sorted key order.
+    #[serde(default)]
+    pub pre_backup_scripts: BTreeMap<String, ResticHookScript>,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -1488,6 +1504,10 @@ impl std::fmt::Debug for ResticSection {
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("paths", &self.paths)
             .field("schedule", &self.schedule)
+            .field(
+                "pre_backup_scripts",
+                &self.pre_backup_scripts.keys().collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
