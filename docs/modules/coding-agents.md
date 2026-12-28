@@ -65,8 +65,9 @@ until `agent` has a GitHub login (below), then the next apply runs it.
 
 When you do not want an external `setup` repository, declare home files,
 custom skills and Antigravity CLI's status line directly in TOML. All three
-run **as `agent`** and are checked outside the marker, so `anvil check` and
-`diff` report on-host drift without re-running the agent installers:
+run **as `agent`** and are checked outside the marker, so `anvil check`
+reports on-host drift without re-running the agent installers (`anvil diff`
+does not inspect home-scoped `ManagedCommand` targets):
 
 ```toml
 [coding_agents]
@@ -89,26 +90,34 @@ dir = "skills/review-checklist"            # or inline files = { "SKILL.md" = ".
 
 - `files.<name>` reads `file` relative to the config file that names it (same
   trust checks as compose files and restic hooks) and keeps `${VAR}` literal.
-  Paths must be relative to the agent's home; duplicate `dest` values, NUL
-  bytes and setuid/setgid/sticky modes are rejected. Each file is written
-  atomically through a temp file in its parent directory.
+  Paths must be relative to the agent's home; duplicate or nested `dest`
+  values, overlaps with configured `local_skills` or `antigravity_statusline`
+  (`settings.json`), NUL bytes, modes without owner read permission, and
+  setuid/setgid/sticky modes are rejected. Existing symlinked parent
+  directories are followed (still running strictly as the agent user). Each
+  file is written atomically through a temp file in its parent directory and
+  replaces a target symlink to a directory (`mv -fT`).
 - `local_skills.<name>` installs into `~/.agents/skills/<name>/` (each file
   `0644`, or `0750` when its first line starts with `#!`) by staging a temp
-  directory and swapping it into place. When Claude Code is enabled,
-  `~/.claude/skills/<name>` is symlinked to it. `dir` is walked recursively
-  with strict ownership and permission checks (no symlinks, special files, or
-  group/world-writable entries), and every skill must contain `SKILL.md`
-  within 128 files and 2 MiB total. `${VAR}` stays literal in both `dir` and
-  inline `files`.
+  directory and swapping it into place, recording managed names in
+  `~/.agents/.anvil-local-skills`. Unmanaged existing entries at
+  `~/.agents/skills/<name>`, non-symlink entries at `~/.claude/skills/<name>`,
+  and unmanaged symlinks there are refused rather than overwritten or deleted.
+  When Claude Code is enabled, `~/.claude/skills/<name>` is symlinked to it.
+  `dir` is walked recursively with strict ownership and permission checks (no
+  symlinks, special files, or group/world-writable entries), and every skill
+  must contain `SKILL.md` within 128 files and 2 MiB total. `${VAR}` stays
+  literal in both `dir` and inline `files`.
 - `antigravity_statusline` merges
   `statusLine = {"type": "command", "command": <cmd>, "padding": 0}` into
   `~/.gemini/antigravity-cli/settings.json` while keeping all other keys
   (requires `antigravity = "latest"`). If `settings.json` is invalid JSON,
-  that step reports `FAILED`, leaves the file as is, and the rest of the
-  module still applies.
+  that step reports `FAILED` (leaving the file as is; the module script
+  continues, though clean-run gates such as `updates` treat the module as
+  failed, matching `claude_code_mode`).
 
-`rollback` keeps deployed `files`, `local_skills` and `settings.json` in the
-agent's home.
+`rollback` keeps deployed `files`, `local_skills` (and
+`~/.agents/.anvil-local-skills`), and `settings.json` in the agent's home.
 
 ## Build directory cap (`build_cache_max`)
 

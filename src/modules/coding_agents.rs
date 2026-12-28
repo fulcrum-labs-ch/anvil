@@ -245,9 +245,10 @@ sys.exit(sl != want or type(sl.get("padding")) is not int)
 "#;
 
 /// Checks a local skill directory at `$HOME/.agents/skills/<name>` against
-/// the JSON file map passed base64-encoded on stdin: exact file set, no
-/// unexpected dirs or symlinks, exact bytes and mode (0750 for `#!`, else 0644),
-/// and exact Claude symlink target when `argv[2] == "1"`.
+/// the JSON file map passed base64-encoded on stdin: recorded as Anvil-managed
+/// in `$HOME/.agents/.anvil-local-skills`, no leftover `.anvil-old.<name>.*`,
+/// exact file set, no unexpected dirs or symlinks, exact bytes and mode (0750
+/// for `#!`, else 0644), and exact Claude symlink target when `argv[2] == "1"`.
 const LOCAL_SKILL_CHECK_PY: &str = r##"import base64, json, os, stat, sys
 home = os.environ["HOME"]
 name, link_claude = sys.argv[1], sys.argv[2] == "1"
@@ -258,7 +259,20 @@ for rel in expected:
     parts = rel.split("/")
     for i in range(1, len(parts)):
         expected_dirs.add("/".join(parts[:i]))
-target = os.path.join(home, ".agents", "skills", name)
+marker_path = os.path.join(home, ".agents", ".anvil-local-skills")
+if os.path.islink(marker_path) or not os.path.isfile(marker_path):
+    sys.exit(1)
+with open(marker_path, "r", encoding="utf-8") as f:
+    managed = {line.strip() for line in f if line.strip()}
+if name not in managed:
+    sys.exit(1)
+skills_root = os.path.join(home, ".agents", "skills")
+old_prefix = f".anvil-old.{name}."
+if os.path.isdir(skills_root):
+    for entry in os.listdir(skills_root):
+        if entry.startswith(old_prefix):
+            sys.exit(1)
+target = os.path.join(skills_root, name)
 if os.path.islink(target) or not os.path.isdir(target):
     sys.exit(1)
 actual_files = set()
@@ -297,16 +311,76 @@ if link_claude:
 /// Stages a local skill directory under `$HOME/.agents/skills/.anvil-tmp.*`,
 /// writes every file from the base64 JSON payload on stdin with mode 0750
 /// (`#!`) or 0644, swaps it atomically into `$HOME/.agents/skills/<name>`
-/// (restoring the previous dir if the final rename fails), and ensures
+/// (refusing unmanaged collisions and restoring the previous dir if the final
+/// rename fails), records ownership in `$HOME/.agents/.anvil-local-skills`,
+/// cleans up `.anvil-old.<name>.*` (making owner-read-only dirs writable
+/// first, without skipping the Claude link step), and ensures
 /// `$HOME/.claude/skills/<name>` symlinks to it when `argv[2] == "1"`.
 const LOCAL_SKILL_APPLY_PY: &str = r##"import base64, json, os, shutil, sys, tempfile
 home = os.environ["HOME"]
 name, link_claude = sys.argv[1], sys.argv[2] == "1"
 data = json.loads(base64.b64decode(sys.stdin.buffer.read()).decode("utf-8"))
 expected = {k: v.encode("utf-8") for k, v in data.items()}
+marker_path = os.path.join(home, ".agents", ".anvil-local-skills")
+if os.path.lexists(marker_path) and (os.path.islink(marker_path) or not os.path.isfile(marker_path)):
+    print(f"FAILED: coding_agents: local skill {name}: {marker_path} is not a regular file")
+    sys.exit(1)
+managed = set()
+if os.path.isfile(marker_path):
+    with open(marker_path, "r", encoding="utf-8") as f:
+        managed = {line.strip() for line in f if line.strip()}
 skills_root = os.path.join(home, ".agents", "skills")
-os.makedirs(skills_root, exist_ok=True)
 target = os.path.join(skills_root, name)
+if os.path.lexists(target) and name not in managed:
+    print(f"FAILED: coding_agents: local skill {name}: {target} already exists and is not managed by anvil; move or remove it first")
+    sys.exit(1)
+claude_skills = os.path.join(home, ".claude", "skills")
+link = os.path.join(claude_skills, name)
+if link_claude and os.path.lexists(link):
+    if os.path.islink(link):
+        cur = os.readlink(link)
+        if cur != target and name not in managed:
+            print(f"FAILED: coding_agents: local skill {name}: {link} is an unmanaged symlink to {cur}; move or remove it first")
+            sys.exit(1)
+    else:
+        print(f"FAILED: coding_agents: local skill {name}: {link} already exists and is not a symlink to {target}; move or remove it first")
+        sys.exit(1)
+def make_writable(path):
+    if os.path.islink(path):
+        return
+    if os.path.isdir(path):
+        os.chmod(path, os.lstat(path).st_mode | 0o700)
+        for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+            for d in dirnames:
+                dp = os.path.join(dirpath, d)
+                if not os.path.islink(dp):
+                    os.chmod(dp, os.lstat(dp).st_mode | 0o700)
+            for fn in filenames:
+                fp = os.path.join(dirpath, fn)
+                if not os.path.islink(fp):
+                    os.chmod(fp, os.lstat(fp).st_mode | 0o600)
+def remove_path(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        make_writable(path)
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+def save_managed(names):
+    mdir = os.path.dirname(marker_path)
+    os.makedirs(mdir, exist_ok=True)
+    fd, t = tempfile.mkstemp(prefix=".anvil-skills.", dir=mdir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o644)
+            for entry in sorted(names):
+                f.write(entry + "\n")
+        os.replace(t, marker_path)
+    except BaseException:
+        if os.path.lexists(t):
+            os.unlink(t)
+        raise
+os.makedirs(skills_root, exist_ok=True)
+old_prefix = f".anvil-old.{name}."
 stage = tempfile.mkdtemp(prefix=".anvil-tmp.", dir=skills_root)
 os.chmod(stage, 0o750)
 old = None
@@ -318,7 +392,7 @@ try:
             f.write(raw)
         os.chmod(dst, 0o750 if raw.startswith(b"#!") else 0o644)
     if os.path.lexists(target):
-        old = tempfile.mkdtemp(prefix=".anvil-old.", dir=skills_root)
+        old = tempfile.mkdtemp(prefix=old_prefix, dir=skills_root)
         if os.path.isdir(target) and not os.path.islink(target):
             os.rename(target, old)
         else:
@@ -332,25 +406,29 @@ try:
             os.rename(old, target)
             old = None
         raise
-    if old is not None:
-        if os.path.isdir(old) and not os.path.islink(old):
-            shutil.rmtree(old)
-        else:
-            os.unlink(old)
-        old = None
+    if name not in managed:
+        managed.add(name)
+        save_managed(managed)
 finally:
     if stage is not None and os.path.lexists(stage):
-        shutil.rmtree(stage)
+        remove_path(stage)
+cleanup_err = None
+to_remove = []
+if old is not None:
+    to_remove.append(old)
+for entry in os.listdir(skills_root):
+    if entry.startswith(old_prefix):
+        ep = os.path.join(skills_root, entry)
+        if ep not in to_remove:
+            to_remove.append(ep)
+for ep in to_remove:
+    try:
+        remove_path(ep)
+    except OSError as exc:
+        cleanup_err = str(exc)
 if link_claude:
-    claude_skills = os.path.join(home, ".claude", "skills")
     os.makedirs(claude_skills, exist_ok=True)
-    link = os.path.join(claude_skills, name)
-    if os.path.islink(link) and os.readlink(link) == target:
-        pass
-    elif os.path.isdir(link) and not os.path.islink(link):
-        shutil.rmtree(link)
-        os.symlink(target, link)
-    else:
+    if not (os.path.islink(link) and os.readlink(link) == target):
         tdir = tempfile.mkdtemp(prefix=".anvil-link.", dir=claude_skills)
         try:
             tlink = os.path.join(tdir, "link")
@@ -359,6 +437,9 @@ if link_claude:
         finally:
             if os.path.lexists(tdir):
                 shutil.rmtree(tdir)
+if cleanup_err is not None:
+    print(f"FAILED: coding_agents: local skill {name}: could not remove old backup directory: {cleanup_err}")
+    sys.exit(1)
 "##;
 
 /// Relative to the agent's home.
@@ -752,7 +833,7 @@ impl CodingAgentsModule {
              trap 'rm -f -- \"$tmp\"' EXIT\n\
              base64 -d > \"$tmp\"\n\
              chmod \"$2\" \"$tmp\"\n\
-             mv -f -- \"$tmp\" \"$target\"\n\
+             mv -fT -- \"$tmp\" \"$target\"\n\
              trap - EXIT"
         );
         let run_detect = self.as_agent(&format!(
@@ -2989,6 +3070,19 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
         )
         .unwrap();
         std::fs::set_permissions(&stat_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Shim GNU `mv -fT -- src dst` for macOS BSD userland.
+        let mv_shim = bin.join("mv");
+        std::fs::write(
+            &mv_shim,
+            "#!/bin/sh\n\
+             if [ \"${1:-}\" = '-fT' ] && [ \"${2:-}\" = '--' ]; then\n\
+               src=$3; dst=$4\n\
+               if [ -L \"$dst\" ]; then rm -f -- \"$dst\"; fi\n\
+               exec /bin/mv -f -- \"$src\" \"$dst\"\n\
+             else exec /bin/mv \"$@\"; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mv_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sh = format!(
             "set -euo pipefail\n\
              __shim={}\n\
@@ -3059,6 +3153,7 @@ mode = "0644"
         assert!(cmd.detect.contains("runuser -u 'agent' --"));
         assert!(cmd.converge.contains("runuser -u 'agent' --"));
         assert!(cmd.detect.contains("'640'") && cmd.converge.contains("'0640'"));
+        assert!(cmd.converge.contains("mv -fT -- \"$tmp\" \"$target\""));
 
         // Missing -> drifted -> converge writes exact bytes and mode.
         assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
@@ -3100,6 +3195,21 @@ mode = "0644"
             .unwrap()
             .file_type()
             .is_symlink());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Symlink to a directory -> replaced as a symlink, target dir untouched.
+        let linked_dir = dir.join("linked-dir");
+        std::fs::create_dir(&linked_dir).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&linked_dir, &target).unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(!std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(target.is_file());
+        assert_eq!(std::fs::read_dir(&linked_dir).unwrap().count(), 0);
         assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
 
         // Existing directory at target -> refused cleanly.
@@ -3192,6 +3302,10 @@ mode = "0644"
             0o750
         );
         assert_eq!(std::fs::read_link(&claude_link).unwrap(), skill_dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".agents/.anvil-local-skills")).unwrap(),
+            "demo\n"
+        );
         assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
         // No temp/old staging dirs left behind.
         let entries: Vec<_> = std::fs::read_dir(dir.join(".agents/skills"))
@@ -3199,6 +3313,102 @@ mode = "0644"
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["demo"]);
+
+        // Owner-read-only directory inside old managed skill is cleaned up cleanly.
+        let locked = skill_dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("a"), "x").unwrap();
+        std::fs::set_permissions(locked.join("a"), std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        let out = run_as_agent_sh(&dir, &cmd.converge);
+        assert!(
+            out.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+        let entries: Vec<_> = std::fs::read_dir(dir.join(".agents/skills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["demo"]);
+
+        // Stale .anvil-old.<name>.* triggers drift and is cleaned up on converge.
+        let stale = dir.join(".agents/skills/.anvil-old.demo.stale");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("leftover"), "x").unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(!stale.exists());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Unmanaged existing agent skill dir is never overwritten.
+        let unmanaged = dir.join(".agents/skills/unmanaged");
+        std::fs::create_dir_all(&unmanaged).unwrap();
+        std::fs::write(unmanaged.join("SKILL.md"), "keep me").unwrap();
+        let mu = module("[local_skills.unmanaged.files]\n\"SKILL.md\" = \"overwrite\"\n");
+        let cmdu = mu
+            .declaration()
+            .commands
+            .into_iter()
+            .find(|c| c.describe.contains("local skill unmanaged"))
+            .unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmdu.detect).status.success());
+        let out = run_as_agent_sh(&dir, &cmdu.converge);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(MARK_FAILED),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            std::fs::read_to_string(unmanaged.join("SKILL.md")).unwrap(),
+            "keep me"
+        );
+
+        // Unmanaged real Claude skill dir is refused before touching ~/.agents/skills.
+        let clash_claude = dir.join(".claude/skills/clash");
+        std::fs::create_dir_all(&clash_claude).unwrap();
+        std::fs::write(clash_claude.join("SKILL.md"), "keep claude").unwrap();
+        let mc = module("[local_skills.clash.files]\n\"SKILL.md\" = \"new\"\n");
+        let cmdc = mc
+            .declaration()
+            .commands
+            .into_iter()
+            .find(|c| c.describe.contains("local skill clash"))
+            .unwrap();
+        let out = run_as_agent_sh(&dir, &cmdc.converge);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(MARK_FAILED),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(!dir.join(".agents/skills/clash").exists());
+        assert_eq!(
+            std::fs::read_to_string(clash_claude.join("SKILL.md")).unwrap(),
+            "keep claude"
+        );
+
+        // Unmanaged wrong symlink at ~/.claude/skills/<name> is also refused.
+        let clash_link = dir.join(".claude/skills/clash-link");
+        std::os::unix::fs::symlink("/tmp/other", &clash_link).unwrap();
+        let mcl = module("[local_skills.clash-link.files]\n\"SKILL.md\" = \"new\"\n");
+        let cmdcl = mcl
+            .declaration()
+            .commands
+            .into_iter()
+            .find(|c| c.describe.contains("local skill clash-link"))
+            .unwrap();
+        let out = run_as_agent_sh(&dir, &cmdcl.converge);
+        assert!(!out.status.success());
+        assert!(!dir.join(".agents/skills/clash-link").exists());
+        assert_eq!(
+            std::fs::read_link(&clash_link).unwrap(),
+            std::path::PathBuf::from("/tmp/other")
+        );
 
         // Extra file -> drifted -> converge removes it.
         std::fs::write(skill_dir.join("extra.txt"), "junk").unwrap();

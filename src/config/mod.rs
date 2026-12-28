@@ -1364,6 +1364,13 @@ fn is_valid_safe_mode(mode: &str) -> bool {
     (b.len() == 3 || (b.len() == 4 && b[0] == b'0')) && b.iter().all(|c| (b'0'..=b'7').contains(c))
 }
 
+/// True when two normalized relative paths are equal or one lies beneath the other.
+fn paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|r| r.starts_with('/'))
+}
+
 impl Config {
     /// `[coding_agents]` (docs/design/coding-agents.md §1): the agent is an
     /// untrusted local user, so it must be a no-sudo `[users]` account and
@@ -1604,6 +1611,24 @@ impl Config {
                     "3 or 4 octal digits without setuid/setgid/sticky bits (e.g. \"0644\" or \"0750\")",
                 ));
             }
+            if u32::from_str_radix(&f.mode, 8).is_ok_and(|v| v & 0o400 == 0) {
+                return Err(invalid(
+                    &format!("coding_agents.files.{name}.mode"),
+                    &f.mode,
+                    "a mode with owner read permission (e.g. \"0400\", \"0644\", or \"0750\") because drift detection runs as the agent user",
+                ));
+            }
+        }
+        for d in &seen_dests {
+            if let Some(parent) = d
+                .match_indices('/')
+                .map(|(i, _)| &d[..i])
+                .find(|p| seen_dests.contains(p))
+            {
+                return err(format!(
+                    "files destination {d:?} lies under file destination {parent:?}"
+                ));
+            }
         }
         for (name, sk) in &c.local_skills {
             if !crate::plugin::valid_name(name) {
@@ -1663,6 +1688,32 @@ impl Config {
                 return err(
                     "antigravity_statusline must not contain NUL or control characters".into(),
                 );
+            }
+            for (file_name, f) in &c.files {
+                if paths_overlap(&f.dest, ".gemini/antigravity-cli/settings.json") {
+                    return err(format!(
+                        "files.{file_name}.dest = {:?} conflicts with antigravity_statusline (.gemini/antigravity-cli/settings.json)",
+                        f.dest
+                    ));
+                }
+            }
+        }
+        for skill_name in c.local_skills.keys() {
+            let agent_dir = format!(".agents/skills/{skill_name}");
+            let claude_dir = format!(".claude/skills/{skill_name}");
+            for (file_name, f) in &c.files {
+                if paths_overlap(&f.dest, &agent_dir) {
+                    return err(format!(
+                        "files.{file_name}.dest = {:?} conflicts with local_skills.{skill_name} ({agent_dir})",
+                        f.dest
+                    ));
+                }
+                if claude && paths_overlap(&f.dest, &claude_dir) {
+                    return err(format!(
+                        "files.{file_name}.dest = {:?} conflicts with local_skills.{skill_name} ({claude_dir})",
+                        f.dest
+                    ));
+                }
             }
         }
         if let Some(s) = &c.setup {
@@ -6552,7 +6603,7 @@ mod tests {
                  [coding_agents]\nuser = \"agent\"\n{extra}"
             ))
         };
-        for mode in ["0644", "644", "0750", "755", "0600", "000"] {
+        for mode in ["0644", "644", "0750", "755", "0600", "0400", "400"] {
             base(&format!(
                 "[coding_agents.files.cfg]\ndest = \".config/tool/config.toml\"\ncontent = \"x\"\nmode = \"{mode}\"\n"
             ))
@@ -6604,7 +6655,9 @@ mod tests {
             .content = "a\0b".into();
         assert!(c.validate().is_err(), "NUL in content");
 
-        for bad_mode in ["4755", "2755", "1777", "0888", "64", "00644", "", "rwx"] {
+        for bad_mode in [
+            "4755", "2755", "1777", "0888", "64", "00644", "", "rwx", "000", "0000", "044", "200",
+        ] {
             assert!(
                 base(&format!(
                     "[coding_agents.files.cfg]\ndest = \"a\"\ncontent = \"x\"\nmode = \"{bad_mode}\"\n"
@@ -6614,6 +6667,81 @@ mod tests {
                 "mode {bad_mode:?}"
             );
         }
+        // Nested file destinations rejected in both orders.
+        for (a, b) in [("foo", "foo/bar"), ("foo/bar", "foo")] {
+            let err = base(&format!(
+                "[coding_agents.files.a]\ndest = \"{a}\"\ncontent = \"1\"\n\
+                 [coding_agents.files.b]\ndest = \"{b}\"\ncontent = \"2\"\n"
+            ))
+            .validate()
+            .expect_err("nested dest");
+            assert!(err.to_string().contains("lies under"), "{a} / {b}: {err}");
+        }
+    }
+
+    #[test]
+    fn coding_agents_rejects_overlapping_home_destinations() {
+        let base = |extra: &str| {
+            host_plus(&format!(
+                "[users]\ncreate = [{{ name = \"agent\", sudo = false }}]\n\
+                 [coding_agents]\nuser = \"agent\"\n{extra}"
+            ))
+        };
+        for dest in [
+            ".agents/skills/demo/SKILL.md",
+            ".agents/skills/demo",
+            ".agents/skills",
+            ".agents",
+            ".claude/skills/demo/SKILL.md",
+            ".claude/skills/demo",
+            ".claude/skills",
+        ] {
+            let err = base(&format!(
+                "[coding_agents.files.f]\ndest = \"{dest}\"\ncontent = \"x\"\n\
+                 [coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"y\"\n"
+            ))
+            .validate()
+            .expect_err("conflict with local_skills");
+            assert!(err.to_string().contains("conflicts with"), "{dest}: {err}");
+        }
+        // Without Claude Code, ~/.claude/skills/<name> is untouched.
+        base(
+            "claude_code = \"none\"\n\
+             [coding_agents.files.f]\ndest = \".claude/skills/demo/SKILL.md\"\ncontent = \"x\"\n\
+             [coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"y\"\n",
+        )
+        .validate()
+        .expect("no claude conflict when claude_code = none");
+        // Prefix boundary: demo2 does not overlap demo.
+        base(
+            "[coding_agents.files.f]\ndest = \".agents/skills/demo2/SKILL.md\"\ncontent = \"x\"\n\
+             [coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"y\"\n",
+        )
+        .validate()
+        .expect("distinct skill names do not conflict");
+
+        // Overlap with antigravity_statusline settings.json.
+        for dest in [
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli",
+            ".gemini",
+        ] {
+            let err = base(&format!(
+                "antigravity = \"latest\"\n\
+                 antigravity_statusline = \"/usr/bin/true\"\n\
+                 [coding_agents.files.f]\ndest = \"{dest}\"\ncontent = \"{{}}\"\n"
+            ))
+            .validate()
+            .expect_err("conflict with statusline");
+            assert!(err.to_string().contains("conflicts with"), "{dest}: {err}");
+        }
+        base(
+            "antigravity = \"latest\"\n\
+             antigravity_statusline = \"/usr/bin/true\"\n\
+             [coding_agents.files.f]\ndest = \".gemini/antigravity-cli/settings.json.bak\"\ncontent = \"{{}}\"\n",
+        )
+        .validate()
+        .expect("sibling file does not conflict");
     }
 
     #[test]
