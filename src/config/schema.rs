@@ -1440,8 +1440,8 @@ impl BeszelSection {
 /// A pre-backup hook script deployed by anvil to `/usr/local/libexec/anvil/restic-pre-<name>`
 /// (`0750 root:root`) and run as `ExecStartPre=` ahead of `restic backup`.
 /// Specify either `file` (read relative to the TOML file that names it) or
-/// inline `content`; `${VAR}` inside `content` is never expanded on the
-/// operator machine.
+/// inline `content`; scripts must start with a shebang (e.g. `#!/bin/sh`), and
+/// `${VAR}` inside `content` is never expanded on the operator machine.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResticHookScript {

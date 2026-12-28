@@ -141,6 +141,18 @@ pub fn validate(c: &ResticSection) -> Result<()> {
                 "non-empty text free of NUL bytes",
             );
         }
+        let shebang_ok = script
+            .content
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("#!"))
+            .is_some_and(|rest| !rest.trim().is_empty());
+        if !shebang_ok {
+            return bad(
+                &format!("pre_backup_scripts.{name}.content"),
+                "a shebang line naming an interpreter (e.g. #!/bin/sh)",
+            );
+        }
     }
     Ok(())
 }
@@ -504,6 +516,7 @@ impl Module for ResticModule {
             });
         d.rollback_script(Self::rollback_script())
             .guarded_reload(self.guard())
+            .after_revert("systemctl daemon-reload 2>/dev/null || true")
     }
 }
 
@@ -674,6 +687,11 @@ mod tests {
         assert!(format!("{:?}", m.cfg).contains("01-dump_db"));
 
         let d = m.declaration();
+        let after_revert = d.after_revert.as_deref().unwrap_or("");
+        assert!(
+            after_revert.contains("systemctl daemon-reload") && after_revert.contains("|| true"),
+            "after_revert must re-sync systemd without failing: {after_revert:?}"
+        );
         let path = "/usr/local/libexec/anvil/restic-pre-01-dump_db";
         let f = d.files.iter().find(|f| f.path == path).expect("hook file");
         assert_eq!(f.static_content(), Some(body));
@@ -699,7 +717,15 @@ mod tests {
             });
             assert!(validate(&c).is_err(), "bad hook name {bad:?} must fail");
         }
-        for bad_body in ["", "   \n", "#!/bin/sh\n\0"] {
+        for bad_body in [
+            "",
+            "   \n",
+            "#!/bin/sh\n\0",
+            "echo ok\n",
+            "#!\n",
+            "#!   \n",
+            " #!/bin/sh\n",
+        ] {
             let c = section(|c| {
                 c.pre_backup_scripts.insert(
                     "ok".into(),
@@ -708,7 +734,13 @@ mod tests {
                     },
                 );
             });
-            assert!(validate(&c).is_err(), "bad body {bad_body:?} must fail");
+            let err = validate(&c).expect_err(&format!("bad body {bad_body:?} must fail"));
+            if !bad_body.trim().is_empty() && !bad_body.contains('\0') {
+                assert!(
+                    err.to_string().contains("shebang"),
+                    "error for {bad_body:?} should mention shebang: {err}"
+                );
+            }
         }
     }
 

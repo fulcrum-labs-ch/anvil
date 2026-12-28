@@ -1330,7 +1330,7 @@ password   = "${RESTIC_PASSWORD}"   # from your shell, never written in the file
 | `keep_daily` / `keep_weekly` / `keep_monthly` / `keep_yearly` | `7` / `4` / `6` / `0` (0 = not used; at least one > 0) |
 | `max_age_hours` | `36` — `check` reports drift when the newest snapshot is older (reported, never retried); raise it for a weekly `schedule` |
 | `pre_backup` | `[]` — absolute paths of programs run before each backup (e.g. a database dump). They must already exist on the host (apply checks the unit); a failing hook skips that run |
-| `pre_backup_scripts` | `{}` — table of named hook scripts deployed by anvil to `/usr/local/libexec/anvil/restic-pre-<name>` (`0750 root:root`) and run as `ExecStartPre=` in sorted key order before `pre_backup` and each backup. Each entry takes either `file = "path/to/script.sh"` (relative to the config file, trust-checked like compose files) or inline `content`; `${VAR}` inside script text is left literal for the host shell |
+| `pre_backup_scripts` | `{}` — table of named hook scripts deployed by anvil to `/usr/local/libexec/anvil/restic-pre-<name>` (`0750 root:root`) and run as `ExecStartPre=` in sorted key order before `pre_backup` and each backup. Each entry takes either `file = "path/to/script.sh"` (relative to the config file, trust-checked like compose files) or inline `content`; scripts must start with a shebang (e.g. `#!/bin/sh`) because systemd executes them directly, and `${VAR}` inside script text is left literal for the host shell. Removing or renaming a key stops scheduling it, but leaves the old script file on the host for manual removal |
 
 The values end up in `/etc/restic/env` (root-only, 0600). `diff` never
 prints that file and `--dry-run` shows the values as `<redacted>`.

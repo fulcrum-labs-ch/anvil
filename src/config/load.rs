@@ -398,19 +398,71 @@ fn check_main_config_trust(path: &Path) -> Result<()> {
 /// Its immediate parent dir is checked too, as for plugins: a writable
 /// parent lets another user rename-swap the file after the check.
 fn check_include_trust(path: &Path) -> Result<()> {
+    check_include_trust_meta(path).map(|_| ())
+}
+
+fn check_include_trust_meta(path: &Path) -> Result<(u32, std::fs::Metadata)> {
     let uid = crate::plugin::invoking_uid().ok_or_else(|| {
         AnvilError::Validation(
             "could not determine the invoking user's uid; refusing to trust includes".into(),
         )
     })?;
-    crate::plugin::secure_lstat(path, uid)
-        .and_then(|_| match path.parent() {
-            Some(parent) => crate::plugin::secure_ancestor_dir(parent, uid),
-            None => Ok(()),
+    let meta = crate::plugin::secure_lstat(path, uid)
+        .and_then(|meta| match path.parent() {
+            Some(parent) => crate::plugin::secure_ancestor_dir(parent, uid).map(|()| meta),
+            None => Ok(meta),
         })
         .map_err(|reason| {
             AnvilError::Validation(format!("included file {}: {reason}", path.display()))
-        })
+        })?;
+    Ok((uid, meta))
+}
+
+fn verify_same_file(
+    path: &Path,
+    expected: (u64, u64, u32),
+    actual: (u64, u64, u32, u32),
+    is_file: bool,
+) -> Result<()> {
+    if !is_file
+        || actual.0 != expected.0
+        || actual.1 != expected.1
+        || actual.2 != expected.2
+        || actual.3 & 0o022 != 0
+    {
+        return Err(AnvilError::Validation(format!(
+            "included file {} changed during read or is no longer a trusted regular file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_trusted_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let (uid, lstat) = check_include_trust_meta(path)?;
+    let mut file = std::fs::File::open(path).map_err(|source| AnvilError::ConfigRead {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let opened = file.metadata().map_err(|source| AnvilError::ConfigRead {
+        path: path.display().to_string(),
+        source,
+    })?;
+    verify_same_file(
+        path,
+        (lstat.dev(), lstat.ino(), uid),
+        (opened.dev(), opened.ino(), opened.uid(), opened.mode()),
+        opened.is_file(),
+    )?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|source| AnvilError::ConfigRead {
+            path: path.display().to_string(),
+            source,
+        })?;
+    Ok(text)
 }
 
 fn resolve_file_entries(entries: &mut Table, prefix: &str, kind: &str, dir: &Path) -> Result<()> {
@@ -438,11 +490,7 @@ fn resolve_file_entries(entries: &mut Table, prefix: &str, kind: &str, dir: &Pat
             );
         }
         let path = dir.join(&file);
-        check_include_trust(&path)?;
-        let text = std::fs::read_to_string(&path).map_err(|source| AnvilError::ConfigRead {
-            path: path.display().to_string(),
-            source,
-        })?;
+        let text = read_trusted_file(&path)?;
         p.insert("content".into(), Value::String(text));
     }
     Ok(())
@@ -1693,6 +1741,22 @@ mod tests {
 
         let err = load(restic_hook_main(&tmp(), "file = \"missing.sh\"\n")).expect_err("missing");
         assert!(err.to_string().contains("missing.sh"), "{err}");
+
+        let p = Path::new("dump.sh");
+        verify_same_file(p, (1, 2, 1000), (1, 2, 1000, 0o100644), true).expect("matching");
+        for (actual, is_file) in [
+            ((1, 2, 1000, 0o100644), false),
+            ((9, 2, 1000, 0o100644), true),
+            ((1, 9, 1000, 0o100644), true),
+            ((1, 2, 1001, 0o100644), true),
+            ((1, 2, 1000, 0o100664), true),
+            ((1, 2, 1000, 0o100646), true),
+        ] {
+            assert!(
+                verify_same_file(p, (1, 2, 1000), actual, is_file).is_err(),
+                "must reject {actual:?} is_file={is_file}"
+            );
+        }
     }
 
     #[test]
