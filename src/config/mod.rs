@@ -1340,6 +1340,30 @@ impl Config {
     }
 }
 
+/// Bounds on `[coding_agents.local_skills.<name>]` directories and inline maps.
+pub(crate) const MAX_LOCAL_SKILL_FILES: usize = 128;
+pub(crate) const MAX_LOCAL_SKILL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Relative path inside an agent home directory or local skill directory:
+/// non-empty, no leading/trailing `/`, no `\`, no empty/`..`/`.` segments,
+/// and no NUL or control characters.
+fn is_safe_agent_rel_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.ends_with('/')
+        && !p.contains('\\')
+        && !p.chars().any(|c| c == '\0' || c.is_control())
+        && p.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Octal file mode: 3 digits (`000`-`777`) or 4 digits starting with `0`
+/// (`0000`-`0777`), rejecting setuid/setgid/sticky bits.
+fn is_valid_safe_mode(mode: &str) -> bool {
+    let b = mode.as_bytes();
+    (b.len() == 3 || (b.len() == 4 && b[0] == b'0')) && b.iter().all(|c| (b'0'..=b'7').contains(c))
+}
+
 impl Config {
     /// `[coding_agents]` (docs/design/coding-agents.md §1): the agent is an
     /// untrusted local user, so it must be a no-sudo `[users]` account and
@@ -1546,6 +1570,99 @@ impl Config {
             word("opencode_mcp", name)?;
             if cmd.is_empty() || cmd.iter().any(|a| a.chars().any(char::is_control)) {
                 return err(format!("opencode_mcp.{name}: a command and its arguments"));
+            }
+        }
+        let mut seen_dests = std::collections::BTreeSet::new();
+        for (name, f) in &c.files {
+            if !crate::plugin::valid_name(name) {
+                return Err(invalid(
+                    "coding_agents.files",
+                    name,
+                    "a name matching [A-Za-z0-9_-]+",
+                ));
+            }
+            if !is_safe_agent_rel_path(&f.dest) {
+                return Err(invalid(
+                    &format!("coding_agents.files.{name}.dest"),
+                    &f.dest,
+                    "a safe relative path inside the agent's home directory",
+                ));
+            }
+            if !seen_dests.insert(f.dest.as_str()) {
+                return err(format!(
+                    "files.{name}.dest = {:?} is a duplicate destination",
+                    f.dest
+                ));
+            }
+            if f.content.contains('\0') {
+                return err(format!("files.{name}.content must not contain NUL bytes"));
+            }
+            if !is_valid_safe_mode(&f.mode) {
+                return Err(invalid(
+                    &format!("coding_agents.files.{name}.mode"),
+                    &f.mode,
+                    "3 or 4 octal digits without setuid/setgid/sticky bits (e.g. \"0644\" or \"0750\")",
+                ));
+            }
+        }
+        for (name, sk) in &c.local_skills {
+            if !crate::plugin::valid_name(name) {
+                return Err(invalid(
+                    "coding_agents.local_skills",
+                    name,
+                    "a name matching [A-Za-z0-9_-]+",
+                ));
+            }
+            if !sk.files.contains_key("SKILL.md") {
+                return err(format!("local_skills.{name}: must contain \"SKILL.md\""));
+            }
+            if sk.files.len() > MAX_LOCAL_SKILL_FILES {
+                return err(format!(
+                    "local_skills.{name}: exceeds maximum of {MAX_LOCAL_SKILL_FILES} files"
+                ));
+            }
+            let mut total_bytes: usize = 0;
+            for (rel, content) in &sk.files {
+                if !is_safe_agent_rel_path(rel) {
+                    return Err(invalid(
+                        &format!("coding_agents.local_skills.{name}.files"),
+                        rel,
+                        "a safe relative path inside the skill directory",
+                    ));
+                }
+                for (idx, ch) in rel.char_indices() {
+                    if ch == '/' && sk.files.contains_key(&rel[..idx]) {
+                        return err(format!(
+                            "local_skills.{name}: path conflict between file {:?} and directory prefix {:?}",
+                            &rel[..idx],
+                            rel
+                        ));
+                    }
+                }
+                if content.contains('\0') {
+                    return err(format!(
+                        "local_skills.{name}.files[{rel:?}] must not contain NUL bytes"
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(content.len());
+                if total_bytes > MAX_LOCAL_SKILL_BYTES {
+                    return err(format!(
+                        "local_skills.{name}: exceeds maximum total size of 2 MiB"
+                    ));
+                }
+            }
+        }
+        if let Some(cmd) = &c.antigravity_statusline {
+            if !antigravity {
+                return err("antigravity_statusline needs antigravity = \"latest\"".into());
+            }
+            if cmd.trim().is_empty() {
+                return err("antigravity_statusline must not be empty".into());
+            }
+            if cmd.chars().any(|ch| ch == '\0' || ch.is_control()) {
+                return err(
+                    "antigravity_statusline must not contain NUL or control characters".into(),
+                );
             }
         }
         if let Some(s) = &c.setup {
@@ -6425,5 +6542,197 @@ mod tests {
         assert!(!cidr_within("::1", "0.0.0.0/0"));
         assert!(!cidr_within("1.2.3.4/33", "0.0.0.0/0"));
         assert!(!cidr_within("1.2.3.4", "0.0.0.0/x"));
+    }
+
+    #[test]
+    fn coding_agents_validates_files() {
+        let base = |extra: &str| {
+            host_plus(&format!(
+                "[users]\ncreate = [{{ name = \"agent\", sudo = false }}]\n\
+                 [coding_agents]\nuser = \"agent\"\n{extra}"
+            ))
+        };
+        for mode in ["0644", "644", "0750", "755", "0600", "000"] {
+            base(&format!(
+                "[coding_agents.files.cfg]\ndest = \".config/tool/config.toml\"\ncontent = \"x\"\nmode = \"{mode}\"\n"
+            ))
+            .validate()
+            .unwrap_or_else(|e| panic!("mode {mode}: {e}"));
+        }
+        base("[coding_agents.files.cfg]\ndest = \"dotfile\"\ncontent = \"\"\n")
+            .validate()
+            .expect("default mode and empty content");
+
+        for bad_key in ["", "bad.key", "a/b", "a b"] {
+            assert!(
+                base(&format!(
+                    "[coding_agents.files.{bad_key:?}]\ndest = \"a\"\ncontent = \"x\"\n"
+                ))
+                .validate()
+                .is_err(),
+                "key {bad_key:?}"
+            );
+        }
+        for bad_dest in [
+            "", "/abs", "dir/", "a//b", ".", "..", "a/./b", "a/../b", "a\\b", "a\nb", "a\0b",
+        ] {
+            let mut c = base("[coding_agents.files.cfg]\ndest = \"ok\"\ncontent = \"x\"\n");
+            c.coding_agents
+                .as_mut()
+                .unwrap()
+                .files
+                .get_mut("cfg")
+                .unwrap()
+                .dest = bad_dest.into();
+            assert!(c.validate().is_err(), "dest {bad_dest:?}");
+        }
+        let err = base(
+            "[coding_agents.files.a]\ndest = \".config/x\"\ncontent = \"1\"\n\
+             [coding_agents.files.b]\ndest = \".config/x\"\ncontent = \"2\"\n",
+        )
+        .validate()
+        .expect_err("duplicate dest");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        let mut c = base("[coding_agents.files.cfg]\ndest = \"x\"\ncontent = \"ok\"\n");
+        c.coding_agents
+            .as_mut()
+            .unwrap()
+            .files
+            .get_mut("cfg")
+            .unwrap()
+            .content = "a\0b".into();
+        assert!(c.validate().is_err(), "NUL in content");
+
+        for bad_mode in ["4755", "2755", "1777", "0888", "64", "00644", "", "rwx"] {
+            assert!(
+                base(&format!(
+                    "[coding_agents.files.cfg]\ndest = \"a\"\ncontent = \"x\"\nmode = \"{bad_mode}\"\n"
+                ))
+                .validate()
+                .is_err(),
+                "mode {bad_mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coding_agents_validates_local_skills() {
+        let base = |extra: &str| {
+            host_plus(&format!(
+                "[users]\ncreate = [{{ name = \"agent\", sudo = false }}]\n\
+                 [coding_agents]\nuser = \"agent\"\n{extra}"
+            ))
+        };
+        base(
+            "[coding_agents.local_skills.my-skill_1.files]\n\
+             \"SKILL.md\" = \"# hi\"\n\"scripts/run.sh\" = \"#!/bin/sh\\n\"\n",
+        )
+        .validate()
+        .expect("valid skill");
+
+        for bad_key in ["", "bad.skill", "a/b", "a b"] {
+            assert!(
+                base(&format!(
+                    "[coding_agents.local_skills.{bad_key:?}.files]\n\"SKILL.md\" = \"x\"\n"
+                ))
+                .validate()
+                .is_err(),
+                "key {bad_key:?}"
+            );
+        }
+        assert!(
+            base("[coding_agents.local_skills.demo.files]\n\"notes.md\" = \"x\"\n")
+                .validate()
+                .is_err(),
+            "missing SKILL.md"
+        );
+        for bad_rel in [
+            "", "/abs", "dir/", "a//b", ".", "..", "a/./b", "a/../b", "a\\b", "a\nb", "a\0b",
+        ] {
+            let mut c = base("[coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"x\"\n");
+            c.coding_agents
+                .as_mut()
+                .unwrap()
+                .local_skills
+                .get_mut("demo")
+                .unwrap()
+                .files
+                .insert(bad_rel.into(), "y".into());
+            assert!(c.validate().is_err(), "rel {bad_rel:?}");
+        }
+        for (a, b) in [("foo", "foo/bar"), ("a/b", "a/b/c")] {
+            let mut c = base("[coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"x\"\n");
+            let files = &mut c
+                .coding_agents
+                .as_mut()
+                .unwrap()
+                .local_skills
+                .get_mut("demo")
+                .unwrap()
+                .files;
+            files.insert(a.into(), "1".into());
+            files.insert(b.into(), "2".into());
+            let err = c.validate().expect_err("prefix conflict");
+            assert!(err.to_string().contains("conflict"), "{a} vs {b}: {err}");
+        }
+        let mut c = base("[coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"x\"\n");
+        c.coding_agents
+            .as_mut()
+            .unwrap()
+            .local_skills
+            .get_mut("demo")
+            .unwrap()
+            .files
+            .insert("bad.txt".into(), "a\0b".into());
+        assert!(c.validate().is_err(), "NUL in skill file");
+
+        let mut c = base("[coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"x\"\n");
+        for i in 0..128 {
+            c.coding_agents
+                .as_mut()
+                .unwrap()
+                .local_skills
+                .get_mut("demo")
+                .unwrap()
+                .files
+                .insert(format!("f{i:03}"), "x".into());
+        }
+        assert!(c.validate().is_err(), "too many files");
+
+        let mut c = base("[coding_agents.local_skills.demo.files]\n\"SKILL.md\" = \"x\"\n");
+        c.coding_agents
+            .as_mut()
+            .unwrap()
+            .local_skills
+            .get_mut("demo")
+            .unwrap()
+            .files
+            .insert("big".into(), "a".repeat(2 * 1024 * 1024));
+        assert!(c.validate().is_err(), "too many bytes");
+    }
+
+    #[test]
+    fn coding_agents_validates_antigravity_statusline() {
+        let base = |extra: &str| {
+            host_plus(&format!(
+                "[users]\ncreate = [{{ name = \"agent\", sudo = false }}]\n\
+                 [coding_agents]\nuser = \"agent\"\n{extra}"
+            ))
+        };
+        base("antigravity = \"latest\"\nantigravity_statusline = \"~/.local/bin/statusline.sh\"\n")
+            .validate()
+            .expect("valid statusline");
+        assert!(
+            base("antigravity = \"none\"\nantigravity_statusline = \"/usr/bin/true\"\n")
+                .validate()
+                .is_err(),
+            "requires antigravity"
+        );
+        for bad in ["", "   ", "a\0b", "a\nb", "a\tb", "a\x1bb", "a\x7fb"] {
+            let mut c = base("antigravity = \"latest\"\n");
+            c.coding_agents.as_mut().unwrap().antigravity_statusline = Some(bad.into());
+            assert!(c.validate().is_err(), "bad statusline {bad:?}");
+        }
     }
 }

@@ -7,7 +7,7 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 
-use crate::config::schema::{CodingAgentsSection, OrcaServer};
+use crate::config::schema::{AgentFile, AgentLocalSkill, CodingAgentsSection, OrcaServer};
 use crate::config::Engine;
 use crate::engine::{
     Declaration, ManagedCommand, ManagedFile, ReloadGuard, BACKUP_SUFFIX, MARK_CHANGED,
@@ -218,6 +218,148 @@ p, k, v = sys.argv[1:4]
 with open(p) as f:
     sys.exit(json.load(f).get("env", {}).get(k) != v)
 "#;
+
+/// Sets `statusLine` in the Antigravity CLI settings `argv[1]` to a command
+/// status line running `argv[2]`; other keys stay. Invalid JSON fails, untouched.
+const ANTIGRAVITY_STATUSLINE_PY: &str = concat!(
+    r#"import json, os, sys
+p, cmd = sys.argv[1:3]
+try:
+    with open(p) as f:
+        c = json.load(f)
+except FileNotFoundError:
+    c = {}
+c["statusLine"] = {"type": "command", "command": cmd, "padding": 0}
+"#,
+    write_json_py!()
+);
+
+/// Exits 0 when `statusLine` in the Antigravity CLI settings `argv[1]` matches
+/// the exact command status line object for `argv[2]`.
+const ANTIGRAVITY_STATUSLINE_CHECK_PY: &str = r#"import json, sys
+p, cmd = sys.argv[1:3]
+with open(p) as f:
+    sl = json.load(f).get("statusLine")
+want = {"type": "command", "command": cmd, "padding": 0}
+sys.exit(sl != want or type(sl.get("padding")) is not int)
+"#;
+
+/// Checks a local skill directory at `$HOME/.agents/skills/<name>` against
+/// the JSON file map passed base64-encoded on stdin: exact file set, no
+/// unexpected dirs or symlinks, exact bytes and mode (0750 for `#!`, else 0644),
+/// and exact Claude symlink target when `argv[2] == "1"`.
+const LOCAL_SKILL_CHECK_PY: &str = r##"import base64, json, os, stat, sys
+home = os.environ["HOME"]
+name, link_claude = sys.argv[1], sys.argv[2] == "1"
+data = json.loads(base64.b64decode(sys.stdin.buffer.read()).decode("utf-8"))
+expected = {k: v.encode("utf-8") for k, v in data.items()}
+expected_dirs = set()
+for rel in expected:
+    parts = rel.split("/")
+    for i in range(1, len(parts)):
+        expected_dirs.add("/".join(parts[:i]))
+target = os.path.join(home, ".agents", "skills", name)
+if os.path.islink(target) or not os.path.isdir(target):
+    sys.exit(1)
+actual_files = set()
+actual_dirs = set()
+for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+    rel_dir = os.path.relpath(dirpath, target).replace(os.sep, "/")
+    for d in dirnames:
+        dp = os.path.join(dirpath, d)
+        if os.path.islink(dp):
+            sys.exit(1)
+        actual_dirs.add(d if rel_dir == "." else f"{rel_dir}/{d}")
+    for fn in filenames:
+        fp = os.path.join(dirpath, fn)
+        st = os.lstat(fp)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(1)
+        rel_f = fn if rel_dir == "." else f"{rel_dir}/{fn}"
+        if rel_f not in expected:
+            sys.exit(1)
+        raw = expected[rel_f]
+        want_mode = 0o750 if raw.startswith(b"#!") else 0o644
+        if stat.S_IMODE(st.st_mode) != want_mode:
+            sys.exit(1)
+        with open(fp, "rb") as f:
+            if f.read() != raw:
+                sys.exit(1)
+        actual_files.add(rel_f)
+if actual_files != set(expected) or actual_dirs != expected_dirs:
+    sys.exit(1)
+if link_claude:
+    link = os.path.join(home, ".claude", "skills", name)
+    if not (os.path.islink(link) and os.readlink(link) == target):
+        sys.exit(1)
+"##;
+
+/// Stages a local skill directory under `$HOME/.agents/skills/.anvil-tmp.*`,
+/// writes every file from the base64 JSON payload on stdin with mode 0750
+/// (`#!`) or 0644, swaps it atomically into `$HOME/.agents/skills/<name>`
+/// (restoring the previous dir if the final rename fails), and ensures
+/// `$HOME/.claude/skills/<name>` symlinks to it when `argv[2] == "1"`.
+const LOCAL_SKILL_APPLY_PY: &str = r##"import base64, json, os, shutil, sys, tempfile
+home = os.environ["HOME"]
+name, link_claude = sys.argv[1], sys.argv[2] == "1"
+data = json.loads(base64.b64decode(sys.stdin.buffer.read()).decode("utf-8"))
+expected = {k: v.encode("utf-8") for k, v in data.items()}
+skills_root = os.path.join(home, ".agents", "skills")
+os.makedirs(skills_root, exist_ok=True)
+target = os.path.join(skills_root, name)
+stage = tempfile.mkdtemp(prefix=".anvil-tmp.", dir=skills_root)
+os.chmod(stage, 0o750)
+old = None
+try:
+    for rel, raw in expected.items():
+        dst = os.path.join(stage, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as f:
+            f.write(raw)
+        os.chmod(dst, 0o750 if raw.startswith(b"#!") else 0o644)
+    if os.path.lexists(target):
+        old = tempfile.mkdtemp(prefix=".anvil-old.", dir=skills_root)
+        if os.path.isdir(target) and not os.path.islink(target):
+            os.rename(target, old)
+        else:
+            os.rmdir(old)
+            os.rename(target, old)
+    try:
+        os.rename(stage, target)
+        stage = None
+    except BaseException:
+        if old is not None and os.path.lexists(old):
+            os.rename(old, target)
+            old = None
+        raise
+    if old is not None:
+        if os.path.isdir(old) and not os.path.islink(old):
+            shutil.rmtree(old)
+        else:
+            os.unlink(old)
+        old = None
+finally:
+    if stage is not None and os.path.lexists(stage):
+        shutil.rmtree(stage)
+if link_claude:
+    claude_skills = os.path.join(home, ".claude", "skills")
+    os.makedirs(claude_skills, exist_ok=True)
+    link = os.path.join(claude_skills, name)
+    if os.path.islink(link) and os.readlink(link) == target:
+        pass
+    elif os.path.isdir(link) and not os.path.islink(link):
+        shutil.rmtree(link)
+        os.symlink(target, link)
+    else:
+        tdir = tempfile.mkdtemp(prefix=".anvil-link.", dir=claude_skills)
+        try:
+            tlink = os.path.join(tdir, "link")
+            os.symlink(target, tlink)
+            os.replace(tlink, link)
+        finally:
+            if os.path.lexists(tdir):
+                shutil.rmtree(tdir)
+"##;
 
 /// Relative to the agent's home.
 const MARKER: &str = ".agents/.anvil-coding-agents";
@@ -573,6 +715,120 @@ impl CodingAgentsModule {
                  \x20 printf '{MARK_FAILED} coding_agents: Code Mode not set; %s/.claude/settings.json is left as is (invalid JSON?)\\n' \"$__home\"\n\
                  fi",
                 py(CLAUDE_ENV_PY)
+            ),
+        )
+    }
+
+    /// Normalizes a validated octal mode into `(chmod_mode, stat_mode)`, e.g.
+    /// `"640"` → `("0640", "640")`.
+    fn normalize_mode(mode: &str) -> (String, String) {
+        let val = u32::from_str_radix(mode, 8).unwrap_or(0o644);
+        (format!("{val:04o}"), format!("{val:o}"))
+    }
+
+    /// Deploys one declarative file into the agent's home as that user, outside
+    /// the marker so `check`/`diff` reports real on-host drift. The payload
+    /// streams over stdin so large files never hit `E2BIG`.
+    fn agent_file(&self, name: &str, f: &AgentFile) -> ManagedCommand {
+        let u = self.user();
+        let b64 = shell_escape(&B64.encode(&f.content));
+        let dest = shell_escape(&f.dest);
+        let (chmod_mode, stat_mode) = Self::normalize_mode(&f.mode);
+        let detect_sh = "set -euo pipefail\n\
+                         target=\"$HOME/$1\"\n\
+                         [ -f \"$target\" ] && [ ! -L \"$target\" ]\n\
+                         [ \"$(stat -c %a -- \"$target\")\" = \"$2\" ]\n\
+                         base64 -d | cmp -s -- \"$target\" -";
+        let converge_sh = format!(
+            "set -euo pipefail\n\
+             target=\"$HOME/$1\"\n\
+             if [ -d \"$target\" ] && [ ! -L \"$target\" ]; then\n\
+             \x20 printf '{MARK_FAILED} coding_agents: file %s is an existing directory\\n' \"$1\"\n\
+             \x20 exit 1\n\
+             fi\n\
+             parent=$(dirname -- \"$target\")\n\
+             mkdir -p -- \"$parent\"\n\
+             tmp=$(mktemp -- \"$parent/.anvil-tmp.XXXXXX\")\n\
+             trap 'rm -f -- \"$tmp\"' EXIT\n\
+             base64 -d > \"$tmp\"\n\
+             chmod \"$2\" \"$tmp\"\n\
+             mv -f -- \"$tmp\" \"$target\"\n\
+             trap - EXIT"
+        );
+        let run_detect = self.as_agent(&format!(
+            "bash -c {} bash {dest} {}",
+            shell_escape(detect_sh),
+            shell_escape(&stat_mode)
+        ));
+        let run_converge = self.as_agent(&format!(
+            "bash -c {} bash {dest} {}",
+            shell_escape(&converge_sh),
+            shell_escape(&chmod_mode)
+        ));
+        ManagedCommand::new(
+            format!("agent file {name} ({}) for {}", f.dest, self.cfg.user),
+            format!(
+                "{{ __home=$(getent passwd {u} | cut -d: -f6); [ -n \"$__home\" ] && printf '%s' {b64} | {run_detect} 2>/dev/null; }}"
+            ),
+            format!("[ -n \"$__home\" ]\nprintf '%s' {b64} | {run_converge}"),
+        )
+    }
+
+    /// Deploys one local skill directory into `$HOME/.agents/skills/<name>/`
+    /// as the agent user (outside the marker), streaming the JSON map over
+    /// stdin so up to 2 MiB never hits `E2BIG`.
+    fn local_skill(&self, name: &str, sk: &AgentLocalSkill) -> ManagedCommand {
+        let u = self.user();
+        let json = serde_json::json!(&sk.files).to_string();
+        let b64 = shell_escape(&B64.encode(json.as_bytes()));
+        let ename = shell_escape(name);
+        let claude = if self.claude() { "1" } else { "0" };
+        let run_py = |code: &str| {
+            self.as_agent(&format!(
+                "python3 -c {} {ename} {claude}",
+                shell_escape(code)
+            ))
+        };
+        ManagedCommand::new(
+            format!("local skill {name} for {}", self.cfg.user),
+            format!(
+                "{{ __home=$(getent passwd {u} | cut -d: -f6); [ -n \"$__home\" ] && printf '%s' {b64} | {} 2>/dev/null; }}",
+                run_py(LOCAL_SKILL_CHECK_PY)
+            ),
+            format!(
+                "[ -n \"$__home\" ]\nprintf '%s' {b64} | {}",
+                run_py(LOCAL_SKILL_APPLY_PY)
+            ),
+        )
+    }
+
+    /// Merges `statusLine` into `$HOME/.gemini/antigravity-cli/settings.json`
+    /// as the agent user, outside the marker so drift is checked directly.
+    fn antigravity_statusline(&self, cmd: &str) -> ManagedCommand {
+        let u = self.user();
+        let py = |code: &str| {
+            self.as_agent(&format!(
+                "bash -c {} bash {} {}",
+                shell_escape(
+                    "exec python3 -c \"$1\" \"$HOME/.gemini/antigravity-cli/settings.json\" \"$2\""
+                ),
+                shell_escape(code),
+                shell_escape(cmd)
+            ))
+        };
+        ManagedCommand::new(
+            format!("Antigravity statusLine for {}", self.cfg.user),
+            format!(
+                "{{ __home=$(getent passwd {u} | cut -d: -f6); [ -n \"$__home\" ] && {} 2>/dev/null; }}",
+                py(ANTIGRAVITY_STATUSLINE_CHECK_PY)
+            ),
+            // Not fatal (see `code_mode`).
+            format!(
+                "[ -n \"$__home\" ]\n\
+                 if ! {}; then\n\
+                 \x20 printf '{MARK_FAILED} coding_agents: statusLine not set; %s/.gemini/antigravity-cli/settings.json is left as is (invalid JSON?)\\n' \"$__home\"\n\
+                 fi",
+                py(ANTIGRAVITY_STATUSLINE_PY)
             ),
         )
     }
@@ -1337,9 +1593,19 @@ impl Module for CodingAgentsModule {
                  rm -f /etc/systemd/system/timers.target.wants/{SWEEP_TIMER_UNIT}\n"
             ));
         }
-        // Last command, so a failed earlier command leaves the setting untouched.
+        // Last commands, so a failed earlier command leaves settings and home
+        // files untouched.
         if let Some(on) = self.cfg.claude_code_mode {
             decl = decl.command(self.code_mode(on));
+        }
+        for (name, f) in &self.cfg.files {
+            decl = decl.command(self.agent_file(name, f));
+        }
+        for (name, sk) in &self.cfg.local_skills {
+            decl = decl.command(self.local_skill(name, sk));
+        }
+        if let Some(cmd) = &self.cfg.antigravity_statusline {
+            decl = decl.command(self.antigravity_statusline(cmd));
         }
         if !rollback_first.is_empty() {
             decl = decl.rollback_first(rollback_first.concat());
@@ -2696,6 +2962,417 @@ setup = { url = "https://x/'y", rev = "0123456789abcdef0123456789abcdef01234567"
             std::fs::remove_file(&p).unwrap();
             std::fs::remove_file(&real).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_as_agent_sh(home: &std::path::Path, script: &str) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+        // Shim getent, runuser, and GNU stat -c %a (for macOS BSD userland)
+        // in a separate bin dir prepended inside `env -i` so the child bash -c
+        // sees it without polluting `home`.
+        static SHIM_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let bin = std::env::temp_dir().join(format!(
+            "anvil-ca-shim-{}-{}",
+            std::process::id(),
+            SHIM_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        let stat_shim = bin.join("stat");
+        std::fs::write(
+            &stat_shim,
+            "#!/bin/sh\n\
+             if [ \"${1:-}\" = '-c' ] && [ \"${2:-}\" = '%a' ]; then\n\
+               shift 2; [ \"${1:-}\" = '--' ] && shift\n\
+               /usr/bin/stat -c '%a' -- \"$1\" 2>/dev/null || /usr/bin/stat -f '%Lp' -- \"$1\"\n\
+             else exec /usr/bin/stat \"$@\"; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stat_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sh = format!(
+            "set -euo pipefail\n\
+             __shim={}\n\
+             getent() {{ echo \"agent:x:1000:1000::$__home:/bin/bash\"; }}\n\
+             runuser() {{ shift 3; \"$@\"; }}\n\
+             env() {{\n\
+               local a out=()\n\
+               for a in \"$@\"; do\n\
+                 case $a in PATH=*) out+=(\"PATH=$__shim:${{a#PATH=}}\") ;; *) out+=(\"$a\") ;; esac\n\
+               done\n\
+               command env \"${{out[@]}}\"\n\
+             }}\n\
+             __home={}\n{script}",
+            shell_escape(bin.to_str().unwrap()),
+            shell_escape(home.to_str().unwrap())
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &sh])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&bin);
+        out
+    }
+
+    #[test]
+    fn agent_files_run_as_agent_atomically_and_detect_drift() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("anvil-cafiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = r#"
+[files.cfg]
+dest = ".config/my app/it's.conf"
+content = "k = ${UNSET}\n"
+mode = "640"
+[files.empty]
+dest = ".empty"
+content = ""
+mode = "0644"
+"#;
+        let m = module(cfg);
+        let d = m.declaration();
+        let apply = d.render_apply();
+        // Outside the marker: changing a file must not re-run installers.
+        assert_eq!(module("").marker_hash(), m.marker_hash());
+        assert!(!m.agent_script().contains("it's.conf"));
+        for s in [&apply, &d.render_probe(), &d.render_rollback()] {
+            bash_n(s);
+        }
+        // Every $__home use stays inside runuser / getent / [ -n "$__home" ].
+        for line in apply.lines().filter(|l| l.contains("$__home")) {
+            assert!(
+                line.contains("runuser -u 'agent' --")
+                    || line.contains("__home=$(getent")
+                    || line.trim_start().starts_with("[ -n \"$__home\" ]")
+                    || line.trim_start().starts_with("printf 'FAILED:"),
+                "{line}"
+            );
+        }
+
+        let cmd = d
+            .commands
+            .iter()
+            .find(|c| c.describe.contains("cfg"))
+            .expect("cfg command");
+        // Mode normalized: "640" -> "0640" for chmod, "640" for stat -c %a.
+        assert!(cmd.detect.contains("runuser -u 'agent' --"));
+        assert!(cmd.converge.contains("runuser -u 'agent' --"));
+        assert!(cmd.detect.contains("'640'") && cmd.converge.contains("'0640'"));
+
+        // Missing -> drifted -> converge writes exact bytes and mode.
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        let out = run_as_agent_sh(&dir, &cmd.converge);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let target = dir.join(".config/my app/it's.conf");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "k = ${UNSET}\n");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Mode drift.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Content drift.
+        std::fs::write(&target, "tampered").unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Symlink drift -> replaced atomically with a regular file.
+        let other = dir.join("other");
+        std::fs::write(&other, "k = ${UNSET}\n").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&other, &target).unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(!std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Existing directory at target -> refused cleanly.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        let out = run_as_agent_sh(&dir, &cmd.converge);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(MARK_FAILED),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(target.is_dir());
+
+        // Empty file works too.
+        let empty = d
+            .commands
+            .iter()
+            .find(|c| c.describe.contains("empty"))
+            .expect("empty command");
+        assert!(run_as_agent_sh(&dir, &empty.converge).status.success());
+        assert!(run_as_agent_sh(&dir, &empty.detect).status.success());
+        assert_eq!(std::fs::read_to_string(dir.join(".empty")).unwrap(), "");
+
+        // Rollback keeps home files.
+        assert!(!d.render_rollback().contains("it's.conf"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_skills_stage_swap_detect_drift_and_gate_claude_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("anvil-caskill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = r##"
+[local_skills.demo.files]
+"SKILL.md" = "---\nname: demo\n---\n${VAR}\n"
+"scripts/run.sh" = "#!/usr/bin/env bash\necho ok\n"
+"##;
+        let m = module(cfg);
+        let d = m.declaration();
+        let apply = d.render_apply();
+        assert_eq!(module("").marker_hash(), m.marker_hash());
+        assert!(!m.agent_script().contains("demo"));
+        for s in [&apply, &d.render_probe(), &d.render_rollback()] {
+            bash_n(s);
+        }
+        for line in apply.lines().filter(|l| l.contains("$__home")) {
+            assert!(
+                line.contains("runuser -u 'agent' --")
+                    || line.contains("__home=$(getent")
+                    || line.trim_start().starts_with("[ -n \"$__home\" ]")
+                    || line.trim_start().starts_with("printf 'FAILED:"),
+                "{line}"
+            );
+        }
+        let cmd = d
+            .commands
+            .iter()
+            .find(|c| c.describe.contains("local skill demo"))
+            .expect("skill cmd");
+        let skill_dir = dir.join(".agents/skills/demo");
+        let claude_link = dir.join(".claude/skills/demo");
+
+        // Missing -> drifted -> converge installs files, modes, and Claude symlink.
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        let out = run_as_agent_sh(&dir, &cmd.converge);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::metadata(skill_dir.join("SKILL.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+        assert_eq!(
+            std::fs::metadata(skill_dir.join("scripts/run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o750
+        );
+        assert_eq!(std::fs::read_link(&claude_link).unwrap(), skill_dir);
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+        // No temp/old staging dirs left behind.
+        let entries: Vec<_> = std::fs::read_dir(dir.join(".agents/skills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["demo"]);
+
+        // Extra file -> drifted -> converge removes it.
+        std::fs::write(skill_dir.join("extra.txt"), "junk").unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(!skill_dir.join("extra.txt").exists());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Symlink inside skill dir -> drifted -> removed.
+        std::os::unix::fs::symlink("/etc/hosts", skill_dir.join("evil")).unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Extra empty subdir -> drifted -> removed.
+        std::fs::create_dir(skill_dir.join("empty-dir")).unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Mode drift -> drifted -> fixed.
+        std::fs::set_permissions(
+            skill_dir.join("scripts/run.sh"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Wrong Claude symlink -> drifted -> fixed.
+        std::fs::remove_file(&claude_link).unwrap();
+        std::os::unix::fs::symlink("/tmp/wrong", &claude_link).unwrap();
+        assert!(!run_as_agent_sh(&dir, &cmd.detect).status.success());
+        assert!(run_as_agent_sh(&dir, &cmd.converge).status.success());
+        assert_eq!(std::fs::read_link(&claude_link).unwrap(), skill_dir);
+        assert!(run_as_agent_sh(&dir, &cmd.detect).status.success());
+
+        // Without Claude Code: ~/.claude/skills is not created or checked.
+        let dir2 =
+            std::env::temp_dir().join(format!("anvil-caskill-noclaude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let m2 = module(&format!("claude_code = \"none\"\n{cfg}"));
+        let cmd2 = m2
+            .declaration()
+            .commands
+            .into_iter()
+            .find(|c| c.describe.contains("local skill demo"))
+            .unwrap();
+        assert!(run_as_agent_sh(&dir2, &cmd2.converge).status.success());
+        assert!(run_as_agent_sh(&dir2, &cmd2.detect).status.success());
+        assert!(!dir2.join(".claude").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn antigravity_statusline_merges_detects_and_fails_non_fatally() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let cmd_str = "~/.local/bin/statusline.sh --arg 'x'";
+        let m = module(&format!(
+            "antigravity = \"latest\"\nantigravity_statusline = {:?}\n",
+            cmd_str
+        ));
+        assert_eq!(
+            module("antigravity = \"latest\"").marker_hash(),
+            m.marker_hash()
+        );
+        assert!(!m.agent_script().contains("statusLine"));
+        let d = m.declaration();
+        let apply = d.render_apply();
+        for s in [&apply, &d.render_probe(), &d.render_rollback()] {
+            bash_n(s);
+        }
+        for line in apply.lines().filter(|l| l.contains("$__home")) {
+            assert!(
+                line.contains("runuser -u 'agent' --")
+                    || line.contains("__home=$(getent")
+                    || line.trim_start().starts_with("[ -n \"$__home\" ]")
+                    || line.trim_start().starts_with("printf 'FAILED:"),
+                "{line}"
+            );
+        }
+        let c = d
+            .commands
+            .iter()
+            .find(|c| c.describe.starts_with("Antigravity statusLine"))
+            .expect("statusLine cmd");
+        assert!(c.detect.contains("runuser -u 'agent' --"));
+        assert!(c.converge.contains("runuser -u 'agent' --"));
+
+        let dir = std::env::temp_dir().join(format!("anvil-agysl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join(".gemini/antigravity-cli/settings.json");
+        let set_py = |cmd: &str| {
+            Command::new("python3")
+                .args(["-c", ANTIGRAVITY_STATUSLINE_PY, p.to_str().unwrap(), cmd])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let chk_py = |cmd: &str| {
+            Command::new("python3")
+                .args([
+                    "-c",
+                    ANTIGRAVITY_STATUSLINE_CHECK_PY,
+                    p.to_str().unwrap(),
+                    cmd,
+                ])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        // Missing file: check fails, set creates with mode 0600.
+        assert!(!chk_py(cmd_str));
+        assert!(set_py(cmd_str));
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert!(chk_py(cmd_str));
+        assert!(!chk_py("other"));
+
+        // Existing keys and mode preserved; extra/wrong fields detected.
+        std::fs::write(
+            &p,
+            r#"{"theme":"dark","statusLine":{"type":"command","command":"old","padding":0,"extra":true}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(!chk_py("old"));
+        assert!(set_py(cmd_str));
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        let got: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({
+                "theme": "dark",
+                "statusLine": {"type": "command", "command": cmd_str, "padding": 0},
+            })
+        );
+        assert!(chk_py(cmd_str));
+
+        // padding: false must not equal 0.
+        std::fs::write(
+            &p,
+            serde_json::json!({
+                "statusLine": {"type": "command", "command": cmd_str, "padding": false},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!chk_py(cmd_str));
+
+        // Invalid JSON fails non-fatally with MARK_FAILED and leaves file untouched.
+        std::fs::write(&p, "// c\n{}").unwrap();
+        let out = run_as_agent_sh(&dir, &format!("{}\necho after", c.converge));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains(&format!("{MARK_FAILED} coding_agents: statusLine not set")));
+        assert!(stdout.ends_with("after\n"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "// c\n{}");
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

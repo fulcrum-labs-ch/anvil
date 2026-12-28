@@ -58,8 +58,57 @@ After `anvil apply`:
 | Rootless Docker or Podman, `DOCKER_HOST` | only with `docker = "rootless"` (below) |
 
 Installed agents update themselves (`claude update`, `agy update` work); anvil only checks
-that they run, so an update is never drift. Lists only add; `anvil apply --no-check` refreshes them. A private `setup` repo waits
+that they run, so an update is never drift. Lists only add; `anvil apply --no-check` refreshes them. A private `setup` repo is optional (useful if you already keep dotfiles in git) and waits
 until `agent` has a GitHub login (below), then the next apply runs it.
+
+## Declarative files, local skills and status line
+
+When you do not want an external `setup` repository, declare home files,
+custom skills and Antigravity CLI's status line directly in TOML. All three
+run **as `agent`** and are checked outside the marker, so `anvil check` and
+`diff` report on-host drift without re-running the agent installers:
+
+```toml
+[coding_agents]
+user = "agent"
+claude_code = "stable"
+antigravity = "latest"
+skills = [
+  { source = "example-org/skills", names = ["find-skills"] },
+]
+antigravity_statusline = "~/.local/bin/statusline.sh"
+
+[coding_agents.files.statusline]
+dest = ".local/bin/statusline.sh"
+file = "agent/statusline.sh"               # or inline content = "..."
+mode = "0750"                              # optional; default "0644"
+
+[coding_agents.local_skills.review-checklist]
+dir = "skills/review-checklist"            # or inline files = { "SKILL.md" = "..." }
+```
+
+- `files.<name>` reads `file` relative to the config file that names it (same
+  trust checks as compose files and restic hooks) and keeps `${VAR}` literal.
+  Paths must be relative to the agent's home; duplicate `dest` values, NUL
+  bytes and setuid/setgid/sticky modes are rejected. Each file is written
+  atomically through a temp file in its parent directory.
+- `local_skills.<name>` installs into `~/.agents/skills/<name>/` (each file
+  `0644`, or `0750` when its first line starts with `#!`) by staging a temp
+  directory and swapping it into place. When Claude Code is enabled,
+  `~/.claude/skills/<name>` is symlinked to it. `dir` is walked recursively
+  with strict ownership and permission checks (no symlinks, special files, or
+  group/world-writable entries), and every skill must contain `SKILL.md`
+  within 128 files and 2 MiB total. `${VAR}` stays literal in both `dir` and
+  inline `files`.
+- `antigravity_statusline` merges
+  `statusLine = {"type": "command", "command": <cmd>, "padding": 0}` into
+  `~/.gemini/antigravity-cli/settings.json` while keeping all other keys
+  (requires `antigravity = "latest"`). If `settings.json` is invalid JSON,
+  that step reports `FAILED`, leaves the file as is, and the rest of the
+  module still applies.
+
+`rollback` keeps deployed `files`, `local_skills` and `settings.json` in the
+agent's home.
 
 ## Build directory cap (`build_cache_max`)
 
@@ -262,6 +311,8 @@ checkout. With `orca_server`, it stops the server, removes its unit and ufw
 rule, and keeps `orca-ide` installed (`apt purge orca-ide`); roll back
 before removing the table.
 
-It keeps the account and everything in its home: `~/.agents`, `~/.claude`,
-`~/.config/opencode`, `~/.local/share/opencode`, `~/.gemini`, `~/.orca-remote`, `~/.orca`, logins
-and repos. Remove those by hand or with the setup repo's `prune.py`.
+It keeps the account and everything in its home: `~/.agents` (including
+`local_skills`), `~/.claude`, `~/.config/opencode`, `~/.local/share/opencode`,
+`~/.gemini` (including `settings.json`), deployed `files`, `~/.orca-remote`,
+`~/.orca`, logins and repos. Remove those by hand or with the setup repo's
+`prune.py`.
