@@ -159,7 +159,8 @@ fn substitute_env(table: &mut Table, files: &BTreeSet<PathBuf>) -> Result<()> {
         path: &mut Vec<String>,
         missing: &mut Missing,
     ) -> Result<()> {
-        if matches!(path.as_slice(), [a, b, _, c] if a == "containers" && b == "compose" && c == "content")
+        if matches!(path.as_slice(), [a, b, _, c] if (a == "containers" && b == "compose" && c == "content")
+            || (a == "restic" && b == "pre_backup_scripts" && c == "content"))
         {
             return Ok(());
         }
@@ -327,6 +328,7 @@ fn resolve_file(
     let includes = take_include_list(&mut table)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     resolve_compose_files(&mut table, parent)?;
+    resolve_restic_hook_files(&mut table, parent)?;
 
     let mut merged = Table::new();
     for inc in includes {
@@ -411,20 +413,9 @@ fn check_include_trust(path: &Path) -> Result<()> {
         })
 }
 
-/// CR16: `[containers.compose.<n>] file = "..."` becomes `content` here, read
-/// relative to the TOML file that names it and held to the include trust
-/// checks (owner, not group/world-writable, no symlink). Exactly one of
-/// `file`/`content` per file; a missing `content` is serde's error.
-fn resolve_compose_files(table: &mut Table, dir: &Path) -> Result<()> {
-    let Some(Value::Table(projects)) = table
-        .get_mut("containers")
-        .and_then(|c| c.as_table_mut())
-        .and_then(|c| c.get_mut("compose"))
-    else {
-        return Ok(());
-    };
-    for (name, project) in projects.iter_mut() {
-        let Some(p) = project.as_table_mut() else {
+fn resolve_file_entries(entries: &mut Table, prefix: &str, kind: &str, dir: &Path) -> Result<()> {
+    for (name, entry) in entries.iter_mut() {
+        let Some(p) = entry.as_table_mut() else {
             continue;
         };
         let Some(file) = p.remove("file") else {
@@ -432,17 +423,17 @@ fn resolve_compose_files(table: &mut Table, dir: &Path) -> Result<()> {
         };
         let Value::String(file) = file else {
             return Err(AnvilError::ConfigParse(format!(
-                "containers.compose.{name}.file must be a string"
+                "{prefix}.{name}.file must be a string"
             )));
         };
         if p.contains_key("content") {
             return Err(AnvilError::Validation(format!(
-                "containers.compose.{name}: set exactly one of `file` and `content`"
+                "{prefix}.{name}: set exactly one of `file` and `content`"
             )));
         }
         if include_escapes_config_dir(&file) {
             eprintln!(
-                "anvil: warning: compose file path {file:?} is absolute or contains '..'; \
+                "anvil: warning: {kind} path {file:?} is absolute or contains '..'; \
                  prefer a path relative to the config file"
             );
         }
@@ -455,6 +446,39 @@ fn resolve_compose_files(table: &mut Table, dir: &Path) -> Result<()> {
         p.insert("content".into(), Value::String(text));
     }
     Ok(())
+}
+
+/// CR16: `[containers.compose.<n>] file = "..."` becomes `content` here, read
+/// relative to the TOML file that names it and held to the include trust
+/// checks (owner, not group/world-writable, no symlink). Exactly one of
+/// `file`/`content` per file; a missing `content` is serde's error.
+fn resolve_compose_files(table: &mut Table, dir: &Path) -> Result<()> {
+    let Some(Value::Table(projects)) = table
+        .get_mut("containers")
+        .and_then(|c| c.as_table_mut())
+        .and_then(|c| c.get_mut("compose"))
+    else {
+        return Ok(());
+    };
+    resolve_file_entries(projects, "containers.compose", "compose file", dir)
+}
+
+/// `[restic.pre_backup_scripts.<n>] file = "..."` becomes `content` here,
+/// using the same relative-path and trust rules as compose files.
+fn resolve_restic_hook_files(table: &mut Table, dir: &Path) -> Result<()> {
+    let Some(Value::Table(scripts)) = table
+        .get_mut("restic")
+        .and_then(|r| r.as_table_mut())
+        .and_then(|r| r.get_mut("pre_backup_scripts"))
+    else {
+        return Ok(());
+    };
+    resolve_file_entries(
+        scripts,
+        "restic.pre_backup_scripts",
+        "pre-backup script",
+        dir,
+    )
 }
 
 /// Extract and remove the `include` array, returning the list of paths.
@@ -590,6 +614,7 @@ fn resolve_custom_profile(name: &str, dir: &Path, uid: Option<u32>) -> Result<Ta
     table.remove("profile");
     table.remove("include");
     resolve_compose_files(&mut table, dir)?;
+    resolve_restic_hook_files(&mut table, dir)?;
     Ok(table)
 }
 
@@ -1573,6 +1598,101 @@ mod tests {
             t["containers"]["compose"]["web"]["content"].as_str(),
             Some(YAML)
         );
+    }
+
+    const HOOK_SH: &str =
+        "#!/usr/bin/env bash\nset -euo pipefail\necho \"${UNSET_HOOK_VAR:-ok}\"\n";
+
+    fn restic_hook_main(dir: &Path, body: &str) -> PathBuf {
+        write(
+            dir,
+            "main.toml",
+            &format!(
+                "{HOST}[restic]\nrepository = \"/srv/restic\"\npassword = \"pw\"\n\
+                 [restic.pre_backup_scripts.db-dumps]\n{body}"
+            ),
+        )
+    }
+
+    #[test]
+    fn restic_hook_file_is_read_relative_and_skips_env_expansion() {
+        let dir = tmp();
+        std::fs::create_dir(dir.join("scripts")).unwrap();
+        std::fs::set_permissions(dir.join("scripts"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        secure_write(&dir.join("scripts"), "dump.sh", HOOK_SH);
+        let c = load(restic_hook_main(&dir, "file = \"scripts/dump.sh\"\n")).expect("loads");
+        let got = &c.restic.unwrap().pre_backup_scripts["db-dumps"].content;
+        assert_eq!(got, HOOK_SH);
+    }
+
+    #[test]
+    fn restic_hook_file_in_include_and_profile_resolve_locally() {
+        let dir = tmp();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_write(&sub, "dump.sh", HOOK_SH);
+        secure_write(
+            &sub,
+            "frag.toml",
+            "[restic.pre_backup_scripts.db-dumps]\nfile = \"dump.sh\"\n",
+        );
+        write(
+            &dir,
+            "main.toml",
+            &format!(
+                "include = [\"sub/frag.toml\"]\n{HOST}[restic]\nrepository = \"/srv/restic\"\npassword = \"pw\"\n"
+            ),
+        );
+        let c = load(dir.join("main.toml")).unwrap();
+        assert_eq!(
+            c.restic.unwrap().pre_backup_scripts["db-dumps"].content,
+            HOOK_SH
+        );
+
+        let pdir = profiles_dir("restic-hook-file");
+        secure_write(&pdir, "dump.sh", HOOK_SH);
+        secure_write(
+            &pdir,
+            "team.toml",
+            "[restic.pre_backup_scripts.db-dumps]\nfile = \"dump.sh\"\n",
+        );
+        let t = resolve_custom_profile("team", &pdir, crate::plugin::invoking_uid()).unwrap();
+        assert_eq!(
+            t["restic"]["pre_backup_scripts"]["db-dumps"]["content"].as_str(),
+            Some(HOOK_SH)
+        );
+    }
+
+    #[test]
+    fn restic_hook_file_rejects_both_keys_symlink_writable_and_non_string() {
+        let dir = tmp();
+        secure_write(&dir, "dump.sh", HOOK_SH);
+        let err = load(restic_hook_main(
+            &dir,
+            "file = \"dump.sh\"\ncontent = \"#!/bin/sh\"\n",
+        ))
+        .expect_err("both keys");
+        assert!(err.to_string().contains("exactly one"), "{err}");
+
+        let err = load(restic_hook_main(&tmp(), "file = 1\n")).expect_err("non-string");
+        assert!(err.to_string().contains("must be a string"), "{err}");
+
+        let sdir = tmp();
+        let real = secure_write(&sdir, "real.sh", HOOK_SH);
+        std::os::unix::fs::symlink(&real, sdir.join("dump.sh")).unwrap();
+        let err = load(restic_hook_main(&sdir, "file = \"dump.sh\"\n")).expect_err("symlink");
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        let wdir = tmp();
+        let wf = secure_write(&wdir, "dump.sh", HOOK_SH);
+        std::fs::set_permissions(&wf, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let err = load(restic_hook_main(&wdir, "file = \"dump.sh\"\n")).expect_err("writable");
+        assert!(err.to_string().contains("writable"), "{err}");
+
+        let err = load(restic_hook_main(&tmp(), "file = \"missing.sh\"\n")).expect_err("missing");
+        assert!(err.to_string().contains("missing.sh"), "{err}");
     }
 
     #[test]

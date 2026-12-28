@@ -124,12 +124,34 @@ pub fn validate(c: &ResticSection) -> Result<()> {
             "absolute executable paths without spaces or special characters",
         );
     }
+    for (name, script) in &c.pre_backup_scripts {
+        let name_ok = !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'));
+        if !name_ok {
+            return bad(
+                &format!("pre_backup_scripts.{name}"),
+                "a non-empty name using only letters, digits, '_' or '-'",
+            );
+        }
+        if script.content.trim().is_empty() || script.content.contains('\0') {
+            return bad(
+                &format!("pre_backup_scripts.{name}.content"),
+                "non-empty text free of NUL bytes",
+            );
+        }
+    }
     Ok(())
 }
 
 impl ResticModule {
     pub fn new(cfg: ResticSection) -> Self {
         Self { cfg }
+    }
+
+    pub fn hook_path(name: &str) -> String {
+        format!("/usr/local/libexec/anvil/restic-pre-{name}")
     }
 
     /// The env file: bash `export` lines with every value shell-escaped, so
@@ -208,9 +230,15 @@ impl ResticModule {
     pub fn service_content(&self) -> String {
         let hooks: String = self
             .cfg
-            .pre_backup
-            .iter()
-            .map(|h| format!("ExecStartPre={h}\n"))
+            .pre_backup_scripts
+            .keys()
+            .map(|name| format!("ExecStartPre={}\n", Self::hook_path(name)))
+            .chain(
+                self.cfg
+                    .pre_backup
+                    .iter()
+                    .map(|h| format!("ExecStartPre={h}\n")),
+            )
             .collect();
         format!(
             "# Managed by anvil — do not edit by hand\n\
@@ -419,7 +447,7 @@ impl Module for ResticModule {
         // The generator is a bash builtin printf: the secrets never reach an argv.
         let env_gen = format!("printf '%s' {}", shell_escape(&self.env_content()));
         let secrets = std::iter::once(&self.cfg.password).chain(self.cfg.env.values());
-        secrets
+        let d = secrets
             .fold(Declaration::new("restic"), |d, v| d.secret(v))
             .command(self.install_command())
             .command(self.repository_command())
@@ -455,14 +483,26 @@ impl Module for ResticModule {
                 self.service_content(),
                 "0644",
                 "root:root",
-            ))
-            .file(ManagedFile::new(
-                TIMER_PATH,
-                self.timer_content(),
-                "0644",
-                "root:root",
-            ))
-            .rollback_script(Self::rollback_script())
+            ));
+        let d = d.file(ManagedFile::new(
+            TIMER_PATH,
+            self.timer_content(),
+            "0644",
+            "root:root",
+        ));
+        let d = self
+            .cfg
+            .pre_backup_scripts
+            .iter()
+            .fold(d, |d, (name, script)| {
+                d.file(ManagedFile::new(
+                    Self::hook_path(name),
+                    script.content.clone(),
+                    "0750",
+                    "root:root",
+                ))
+            });
+        d.rollback_script(Self::rollback_script())
             .guarded_reload(self.guard())
     }
 }
@@ -612,6 +652,64 @@ mod tests {
         );
         let t = m.timer_content();
         assert!(t.contains("OnCalendar=daily\n") && t.contains("Persistent=true"));
+    }
+
+    #[test]
+    fn pre_backup_scripts_deploy_executable_and_run_before_backup() {
+        let body = "#!/usr/bin/env bash\nset -euo pipefail\necho \"${TMP:-ok}\"\n";
+        let m = module(|c| {
+            c.pre_backup_scripts.insert(
+                "01-dump_db".into(),
+                crate::config::schema::ResticHookScript {
+                    content: body.into(),
+                },
+            );
+            c.pre_backup = vec!["/usr/local/bin/external-hook".into()];
+        });
+        validate(&m.cfg).expect("valid hook script");
+        assert!(
+            !format!("{:?}", m.cfg).contains("echo"),
+            "Debug lists script names, not bodies"
+        );
+        assert!(format!("{:?}", m.cfg).contains("01-dump_db"));
+
+        let d = m.declaration();
+        let path = "/usr/local/libexec/anvil/restic-pre-01-dump_db";
+        let f = d.files.iter().find(|f| f.path == path).expect("hook file");
+        assert_eq!(f.static_content(), Some(body));
+        assert_eq!((f.mode.as_str(), f.owner.as_str()), ("0750", "root:root"));
+
+        let s = m.service_content();
+        let deployed = s.find(&format!("ExecStartPre={path}\n")).unwrap();
+        let external = s
+            .find("ExecStartPre=/usr/local/bin/external-hook\n")
+            .unwrap();
+        let backup = s.find(" backup --tag anvil").unwrap();
+        assert!(deployed < external && external < backup, "{s}");
+
+        // Reject unsafe hook names and empty / NUL-bearing script bodies.
+        for bad in ["", "bad/name", "../escape", "has space", "has.dot"] {
+            let c = section(|c| {
+                c.pre_backup_scripts.insert(
+                    bad.into(),
+                    crate::config::schema::ResticHookScript {
+                        content: "#!/bin/sh\n".into(),
+                    },
+                );
+            });
+            assert!(validate(&c).is_err(), "bad hook name {bad:?} must fail");
+        }
+        for bad_body in ["", "   \n", "#!/bin/sh\n\0"] {
+            let c = section(|c| {
+                c.pre_backup_scripts.insert(
+                    "ok".into(),
+                    crate::config::schema::ResticHookScript {
+                        content: bad_body.into(),
+                    },
+                );
+            });
+            assert!(validate(&c).is_err(), "bad body {bad_body:?} must fail");
+        }
     }
 
     #[test]
