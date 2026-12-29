@@ -5,6 +5,9 @@ regular `Declaration`: the engine renders its probe/apply/rollback scripts,
 manages `.anvil.bak` backups and `diff` for declared files, enforces guarded
 reloads with auto-revert, and exposes the plugin as `plugin::<name>`.
 
+For a complete, runnable example you can validate locally, see
+[`examples/plugin-redis/`](../examples/plugin-redis/server.toml).
+
 ## Discovery and `--plugin-dir`
 
 By default, anvil scans `~/.config/anvil/plugins/<name>/` (honoring

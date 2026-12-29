@@ -1,0 +1,20 @@
+name = "redis-local"
+description = "loopback Redis cache"
+section = "redis_local"
+after = ["firewall"]
+
+[[commands]]
+describe = "install redis-server"
+check = "dpkg -s {{pkg}} >/dev/null 2>&1"
+apply = "DEBIAN_FRONTEND=noninteractive apt-get install -y {{pkg}}"
+
+[[files]]
+path = "/etc/redis/anvil.conf"
+template = "redis.conf.tmpl"
+mode = "0640"
+owner = "redis:redis"
+
+[reload]
+describe = "reload redis"
+validate = "redis-server /etc/redis/anvil.conf --test-memory 1 >/dev/null"
+reload = "systemctl enable --now redis-server && systemctl restart redis-server"

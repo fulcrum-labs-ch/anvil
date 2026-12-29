@@ -7255,3 +7255,119 @@ fn explicit_plugin_dir_takes_precedence_over_default_plugins_dir() {
     assert!(!stdout.contains("from-xdg"), "{stdout}");
     assert!(stderr.contains("already defined"), "{stderr}");
 }
+
+#[test]
+fn plugin_example_validates_diffs_and_renders_clean_scripts() {
+    // Copy examples/plugin-redis into a clean temp dir with explicit 0755/0644
+    // modes so a group-writable checkout umask (0002) never flakes the trust check.
+    let src = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/plugin-redis"
+    ));
+    let xdg = config_home("plugin-example");
+    let work = tmpdir().join("plugin-redis-copy");
+    let pdir = work.join("plugins").join("redis-local");
+    std::fs::create_dir_all(&pdir).unwrap();
+    set_mode(&work, 0o755);
+    set_mode(&work.join("plugins"), 0o755);
+    set_mode(&pdir, 0o755);
+
+    let cfg = work.join("server.toml");
+    write_secure(
+        &cfg,
+        &std::fs::read_to_string(src.join("server.toml")).unwrap(),
+    );
+    for file in ["plugin.toml", "redis.conf.tmpl", "rollback.sh"] {
+        let body = std::fs::read_to_string(src.join("plugins/redis-local").join(file)).unwrap();
+        write_secure(&pdir.join(file), &body);
+    }
+
+    let plugins_dir = work.join("plugins");
+    let pdir_s = plugins_dir.to_str().unwrap();
+    let cfg_s = cfg.to_str().unwrap();
+
+    let list = anvil_with_home(
+        &xdg,
+        &[
+            "plugins",
+            "list",
+            "--plugin-dir",
+            pdir_s,
+            "--output",
+            "json",
+        ],
+    );
+    assert!(list.status.success());
+    let arr: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let p = arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "redis-local")
+        .expect("redis-local discovered");
+    assert_eq!(p["status"], "valid");
+    assert_eq!(p["files"], 1);
+    assert_eq!(p["commands"], 1);
+    assert_eq!(p["has_reload"], true);
+    assert_eq!(p["has_rollback"], true);
+
+    let val = anvil_with_home(&xdg, &["validate", "--plugin-dir", pdir_s, "-c", cfg_s]);
+    assert!(
+        val.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+    let val_out = String::from_utf8_lossy(&val.stdout);
+    assert!(
+        val_out.contains("plugin::redis-local -> updates"),
+        "{val_out}"
+    );
+
+    let diff = Command::new(bin())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("PATH", fake_ssh("plugin-example-diff", "exit 0"))
+        .env("FAKE_DIFF_ABSENT", "1")
+        .args([
+            "diff",
+            "--plugin-dir",
+            pdir_s,
+            "--only",
+            "plugin::redis-local",
+            "--output",
+            "json",
+            "-c",
+            cfg_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        diff.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let diff_v: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    let body = diff_v[0]["files"][0]["diff"].as_str().unwrap();
+    assert!(body.contains("+bind 127.0.0.1"), "{body}");
+    assert!(body.contains("+maxmemory 256mb"), "{body}");
+
+    for sub in ["apply", "rollback"] {
+        let out = anvil_with_home(
+            &xdg,
+            &[
+                sub,
+                "--dry-run",
+                "--plugin-dir",
+                pdir_s,
+                "--only",
+                "plugin::redis-local",
+                "-c",
+                cfg_s,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{sub} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

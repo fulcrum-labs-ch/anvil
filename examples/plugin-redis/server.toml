@@ -1,0 +1,27 @@
+# examples/plugin-redis/server.toml — hardening plus a declarative out-of-tree plugin.
+# Start: existing admin with key SSH + NOPASSWD sudo.
+# Edit: host address, SSH account, and [redis_local] values.
+# Verify: `anvil --plugin-dir examples/plugin-redis/plugins check -c examples/plugin-redis/server.toml`
+#
+#   anvil --plugin-dir examples/plugin-redis/plugins plugins list
+#   anvil --plugin-dir examples/plugin-redis/plugins validate -c examples/plugin-redis/server.toml
+#   anvil --plugin-dir examples/plugin-redis/plugins diff     -c examples/plugin-redis/server.toml
+#   anvil --plugin-dir examples/plugin-redis/plugins apply    -c examples/plugin-redis/server.toml --dry-run
+#
+# If git cloned with a group-writable umask (0002), tighten permissions first:
+#   chmod -R go-w examples/plugin-redis/plugins
+profile = "minimal"
+
+[host]
+address = "203.0.113.10"
+user = "admin"
+port = 22
+
+[sshd]
+allow_users = ["admin"]
+
+# Bound by examples/plugin-redis/plugins/redis-local/plugin.toml.
+[redis_local]
+pkg = "redis-server"
+bind = "127.0.0.1"
+maxmemory = "256mb"
