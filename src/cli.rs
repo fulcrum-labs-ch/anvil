@@ -183,6 +183,10 @@ const DEFAULT_CONFIG: &str = "harden.toml";
     about = "Fulcrum Anvil — declarative Linux server hardening"
 )]
 pub struct Cli {
+    /// Extra plugin directory to search (repeatable; takes precedence over
+    /// ~/.config/anvil/plugins and enforces the same trust checks).
+    #[arg(long = "plugin-dir", global = true, value_name = "DIR")]
+    pub plugin_dir: Vec<PathBuf>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -528,32 +532,55 @@ pub fn run() -> Result<i32> {
 }
 
 fn dispatch(cli: Cli) -> Result<i32> {
+    let plugin_dirs = cli.plugin_dir;
     match cli.command {
-        Commands::Validate(a) => cmd_validate(&a.config),
+        Commands::Validate(a) => cmd_validate(&a.config, &plugin_dirs),
         Commands::Init(a) => cmd_init(a),
-        Commands::Apply(a) => cmd_apply(a),
-        Commands::Check(a) => cmd_check(a),
+        Commands::Apply(a) => cmd_apply(a, &plugin_dirs),
+        Commands::Check(a) => cmd_check(a, &plugin_dirs),
         Commands::Profiles(a) => cmd_profiles(a),
-        Commands::Diff(a) => cmd_diff(a),
-        Commands::Rollback(a) => cmd_rollback(a),
-        Commands::Status(a) => cmd_status(a),
-        Commands::Score(a) => cmd_score(a),
-        Commands::Report(a) => cmd_report(a),
-        Commands::Doctor(a) => cmd_doctor(a),
-        Commands::Plugins(a) => cmd_plugins(a),
+        Commands::Diff(a) => cmd_diff(a, &plugin_dirs),
+        Commands::Rollback(a) => cmd_rollback(a, &plugin_dirs),
+        Commands::Status(a) => cmd_status(a, &plugin_dirs),
+        Commands::Score(a) => cmd_score(a, &plugin_dirs),
+        Commands::Report(a) => cmd_report(a, &plugin_dirs),
+        Commands::Doctor(a) => cmd_doctor(a, &plugin_dirs),
+        Commands::Plugins(a) => cmd_plugins(a, &plugin_dirs),
     }
 }
 
+/// Build the ordered list of plugin search directories: explicit `--plugin-dir`
+/// paths first (each must exist and be readable so typos fail loudly), followed
+/// by the user's default plugin directory when an absolute config home exists.
+fn resolve_plugin_dirs(extra: &[PathBuf]) -> crate::error::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::with_capacity(extra.len() + 1);
+    for dir in extra {
+        std::fs::read_dir(dir).map_err(|e| {
+            AnvilError::Usage(format!(
+                "--plugin-dir {}: must be an existing readable directory ({e})",
+                dir.display()
+            ))
+        })?;
+        dirs.push(dir.clone());
+    }
+    if let Some(default) = plugin::default_plugins_dir() {
+        dirs.push(default);
+    }
+    Ok(dirs)
+}
+
 /// Load + validate a config, returning it together with the enabled plugins.
-/// Plugins are discovered from the default plugin directory, their
-/// bound sections are extracted during load, and each enabled plugin's
-/// scripts are substituted into a ready [`plugin::EnabledPlugin`]. Skipped
-/// (malformed/insecure) plugins are warned about on stderr — discovery never
-/// aborts (R93).
-fn load_config(path: &PathBuf) -> Result<(Config, Vec<plugin::EnabledPlugin>)> {
-    let discovery = plugin::default_plugins_dir()
-        .map(|d| plugin::discover(&d))
-        .unwrap_or_default();
+/// Plugins are discovered from any `--plugin-dir` directories followed by the
+/// default plugin directory, their bound sections are extracted during load,
+/// and each enabled plugin's scripts/templates are substituted into a ready
+/// [`plugin::EnabledPlugin`]. Skipped (malformed/insecure) plugins are warned
+/// about on stderr — discovery never aborts (R93).
+fn load_config(
+    path: &PathBuf,
+    plugin_dirs: &[PathBuf],
+) -> Result<(Config, Vec<plugin::EnabledPlugin>)> {
+    let dirs = resolve_plugin_dirs(plugin_dirs)?;
+    let discovery = plugin::discover_dirs(&dirs);
     warn_skipped(&discovery.skipped);
     let sections: Vec<String> = discovery
         .plugins
@@ -591,8 +618,8 @@ fn warn_skipped(skipped: &[plugin::SkippedPlugin]) {
     }
 }
 
-fn cmd_validate(path: &PathBuf) -> Result<i32> {
-    match load_config(path) {
+fn cmd_validate(path: &PathBuf, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    match load_config(path, plugin_dirs) {
         Ok((cfg, plugins)) => {
             // Building the plan also enforces ordering safety.
             let plan = Plan::build_with_plugins(&cfg, &plugins)?;
@@ -700,13 +727,20 @@ fn cmd_profiles(args: ProfilesArgs) -> Result<i32> {
 
 // --- plugins --------------------------------------------------------
 
-fn cmd_plugins(args: PluginsArgs) -> Result<i32> {
+fn cmd_plugins(args: PluginsArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
     match args.command {
         PluginsCmd::List(a) => {
-            let dir = plugin::default_plugins_dir();
-            let d = dir.as_deref().map(plugin::discover).unwrap_or_default();
+            let dirs = resolve_plugin_dirs(plugin_dirs)?;
+            let d = plugin::discover_dirs(&dirs);
             if a.output == OutputFormat::Human {
-                println!("plugins directory: {}", shown_dir(dir.as_deref()));
+                if plugin_dirs.is_empty() {
+                    let default = plugin::default_plugins_dir();
+                    println!("plugins directory: {}", shown_dir(default.as_deref()));
+                } else {
+                    for dir in &dirs {
+                        println!("plugins directory: {}", dir.display());
+                    }
+                }
                 if d.plugins.is_empty() && d.skipped.is_empty() {
                     println!("  (no plugins discovered)");
                 }
@@ -755,6 +789,11 @@ fn cmd_plugins(args: PluginsArgs) -> Result<i32> {
                             "order": p.order,
                             "before": p.before,
                             "after": p.after,
+                            "files": p.files.len(),
+                            "commands": p.commands.len(),
+                            "has_reload": p.reload.is_some(),
+                            "has_rollback": p.rollback_sh.is_some(),
+                            "local": p.local,
                             "path": p.dir.display().to_string(),
                         })
                     })
@@ -1500,8 +1539,8 @@ fn apply_host(
     }
 }
 
-fn cmd_apply(args: ApplyArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_apply(args: ApplyArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
     // The firewall-after-sshd edge (R56) lives only in ordering, so
@@ -2409,8 +2448,8 @@ fn nothing_to_do<'a>(
 
 // --- check ---------------------------------------------------------------
 
-fn cmd_check(args: CheckArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_check(args: CheckArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
 
@@ -3469,12 +3508,12 @@ fn probe_fleet(
     })
 }
 
-fn cmd_status(args: FanoutArgs) -> Result<i32> {
+fn cmd_status(args: FanoutArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
     eprintln!(
         "warning: `anvil status` is deprecated and will be removed; use `anvil check` \
          (drift exits 3, probe failures exit 1)"
     );
-    let (cfg, plugins) = load_config(&args.config)?;
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
@@ -3592,8 +3631,8 @@ fn file_diff_for(
     diff::file_diff(&t.path, current, stat, desired, &t.mode, &t.owner)
 }
 
-fn cmd_diff(args: DiffArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_diff(args: DiffArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
 
@@ -3761,8 +3800,8 @@ fn score_passes(index: Option<u32>, threshold: Option<u32>) -> bool {
     }
 }
 
-fn cmd_score(args: ScoreArgs) -> Result<i32> {
-    let (cfg, _plugins) = load_config(&args.config)?;
+fn cmd_score(args: ScoreArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, _plugins) = load_config(&args.config, plugin_dirs)?;
     let script = lynis::audit_script();
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
@@ -4262,8 +4301,8 @@ fn read_listed(
     }
 }
 
-fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_rollback(args: RollbackArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
     if let Some(key) = &args.item {
         return rollback_item(&args, &cfg, &plan, key);
@@ -4924,8 +4963,8 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
 
 // --- report -------------------------------------------------------
 
-fn cmd_report(args: ReportArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_report(args: ReportArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = Plan::build_with_plugins(&cfg, &plugins)?;
 
     let enabled: Vec<String> = cfg
@@ -5000,8 +5039,8 @@ fn cmd_report(args: ReportArgs) -> Result<i32> {
 /// run uses (`ssh … sudo -n bash -s` for non-root), so success implies both
 /// reachability and usable passwordless sudo. Exit is non-zero if any check
 /// fails.
-fn cmd_doctor(args: DoctorArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_doctor(args: DoctorArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = Plan::build_with_plugins(&cfg, &plugins)?;
     let timeout = args.timeout.map(Duration::from_secs);
     let hosts = args.host_filter.select(&cfg.hosts())?;
@@ -7340,5 +7379,32 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
             super::probe_json("m", &ProbeOutcome::Failed("e".into())),
             json!({ "module": "m", "status": "failed", "error": "e" })
         );
+    }
+
+    #[test]
+    fn resolve_plugin_dirs_validates_explicit_dirs_and_orders_before_default() {
+        let base = std::env::temp_dir().join(format!("anvil-pdirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let empty = super::resolve_plugin_dirs(&[]).unwrap();
+        assert_eq!(
+            empty,
+            crate::plugin::default_plugins_dir()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+
+        let with_extra = super::resolve_plugin_dirs(std::slice::from_ref(&base)).unwrap();
+        assert_eq!(with_extra.first(), Some(&base));
+        if let Some(def) = crate::plugin::default_plugins_dir() {
+            assert_eq!(with_extra.last(), Some(&def));
+        }
+
+        let missing = base.join("does-not-exist");
+        let err = super::resolve_plugin_dirs(&[missing]).unwrap_err();
+        assert!(err.to_string().contains("--plugin-dir"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
