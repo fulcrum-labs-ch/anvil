@@ -7307,7 +7307,7 @@ fn plugin_example_validates_diffs_and_renders_clean_scripts() {
         .expect("redis-local discovered");
     assert_eq!(p["status"], "valid");
     assert_eq!(p["files"], 1);
-    assert_eq!(p["commands"], 1);
+    assert_eq!(p["commands"], 2);
     assert_eq!(p["has_reload"], true);
     assert_eq!(p["has_rollback"], true);
 
@@ -7369,6 +7369,25 @@ fn plugin_example_validates_diffs_and_renders_clean_scripts() {
             "{sub} stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("--test-memory"),
+            "{sub} must not use broken --test-memory validator:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("include /etc/redis/anvil.conf"),
+            "{sub} missing redis.conf include handling:\n{stdout}"
+        );
+        if sub == "rollback" {
+            assert!(
+                stdout.contains("grep -vxF"),
+                "rollback must strip anvil include from redis.conf:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("systemctl stop redis-server"),
+                "rollback must stop redis-server:\n{stdout}"
+            );
+        }
     }
 }
 
