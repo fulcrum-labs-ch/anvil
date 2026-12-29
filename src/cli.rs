@@ -3637,8 +3637,10 @@ fn collect_diff_targets(mods: &[&dyn Module]) -> Vec<DiffTarget> {
 }
 
 /// [`diff::file_diff`] for one target against the host's read results; a path
-/// missing from the read is absent. Redacts any registered secrets from the
-/// rendered diff text before display (human and JSON alike).
+/// missing from the read is absent. Computes the [`FileChange`] verdict from
+/// unredacted content and stat so secret rotation never looks up to date, then
+/// redacts registered secrets on both sides before unified-diff prefixes
+/// (`+`, `-`, ` `) are added so multiline secrets never leak across lines.
 fn file_diff_for(
     t: &DiffTarget,
     desired: &str,
@@ -3647,8 +3649,30 @@ fn file_diff_for(
     let (current, stat) = remote
         .get(&t.path)
         .map_or((&RemoteFile::Absent, None), |(f, s)| (f, s.as_ref()));
-    let (change, text) = diff::file_diff(&t.path, current, stat, desired, &t.mode, &t.owner);
-    (change, crate::engine::redact_text(&t.secrets, &text))
+    let content_change = FileChange::classify(current, desired);
+    let redacted_current = match current {
+        RemoteFile::Present(s) => RemoteFile::Present(crate::engine::redact_text(&t.secrets, s)),
+        other => other.clone(),
+    };
+    let redacted_desired = crate::engine::redact_text(&t.secrets, desired);
+    let (redacted_change, mut text) = diff::file_diff(
+        &t.path,
+        &redacted_current,
+        stat,
+        &redacted_desired,
+        &t.mode,
+        &t.owner,
+    );
+    if content_change == FileChange::None {
+        return (redacted_change, text);
+    }
+    if FileChange::classify(&redacted_current, &redacted_desired) == FileChange::None {
+        text.push_str(&format!(
+            "--- a/{0} (current)\n+++ b/{0} (desired)\n(content differs only in redacted secrets)\n",
+            t.path
+        ));
+    }
+    (content_change, text)
 }
 
 fn cmd_diff(args: DiffArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
@@ -6315,6 +6339,146 @@ mod tests {
         // The computed file is present but has no local desired content.
         assert_eq!(targets[1].path, "/etc/b.conf");
         assert!(targets[1].desired.is_none());
+    }
+
+    #[test]
+    fn file_diff_for_redacts_multiline_secrets_and_preserves_change_verdicts() {
+        let secret = "SECRET-LINE-ONE\nSECRET-LINE-TWO";
+        let rotated = "NEW-SECRET-ONE\nNEW-SECRET-TWO";
+        let target = |secrets: Vec<&str>| super::DiffTarget {
+            module: "plugin::secret-app",
+            path: "/etc/secret-app.conf".into(),
+            desired: None,
+            mode: "0600".into(),
+            owner: "root:root".into(),
+            secrets: secrets.into_iter().map(String::from).collect(),
+        };
+
+        // (a) Absent remote file (Create, `+` lines): multiline secret must be
+        // redacted before diff prefixes are added so neither line leaks.
+        let t = target(vec![secret]);
+        let desired = format!("header=1\nkey={secret}\nfooter=2\n");
+        let empty: HashMap<String, (RemoteFile, Option<RemoteStat>)> = HashMap::new();
+        let (change, text) = super::file_diff_for(&t, &desired, &empty);
+        assert_eq!(change, FileChange::Create);
+        assert!(!text.contains("SECRET-LINE-ONE"), "leaked line 1:\n{text}");
+        assert!(!text.contains("SECRET-LINE-TWO"), "leaked line 2:\n{text}");
+        assert!(text.contains("+key=<redacted>\n"), "{text}");
+        assert!(text.contains("+header=1\n"), "{text}");
+        assert!(text.contains("+footer=2\n"), "{text}");
+        assert!(
+            !text.contains("redacted secrets"),
+            "unexpected fallback:\n{text}"
+        );
+
+        // (b) Modified remote file containing multiline secrets on both context
+        // (` `) and removed (`-`) lines, plus a single-line secret on an added
+        // (`+`) line: none of the secret lines may leak.
+        let removed_secret = "OLD-LINE-ALPHA\nOLD-LINE-BETA";
+        let single_secret = "SINGLE-SECRET-99";
+        let t_mod = target(vec![secret, removed_secret, single_secret]);
+        let current_body = format!("ctx={secret}\nold={removed_secret}\nval=before\n");
+        let desired_mod = format!("ctx={secret}\nnew={single_secret}\nval=after\n");
+        let remote_mod = HashMap::from([(
+            t_mod.path.clone(),
+            (RemoteFile::Present(current_body), None),
+        )]);
+        let (change, text) = super::file_diff_for(&t_mod, &desired_mod, &remote_mod);
+        assert_eq!(change, FileChange::Modify);
+        for leaked in [
+            "SECRET-LINE-ONE",
+            "SECRET-LINE-TWO",
+            "OLD-LINE-ALPHA",
+            "OLD-LINE-BETA",
+            single_secret,
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}:\n{text}");
+        }
+        assert!(text.contains(" ctx=<redacted>\n"), "context line:\n{text}");
+        assert!(text.contains("-old=<redacted>\n"), "removed line:\n{text}");
+        assert!(text.contains("+new=<redacted>\n"), "added line:\n{text}");
+        assert!(
+            !text.contains("redacted secrets"),
+            "unexpected fallback:\n{text}"
+        );
+
+        // (c) Rotated secret: current and desired differ only in registered
+        // secrets, so both redact to identical text. The verdict must stay
+        // FileChange::Modify (computed unredacted), neither secret leaks, and a
+        // fallback note explains the diff instead of emitting an empty body.
+        let t_rot = target(vec![secret, rotated]);
+        let cur_rot = format!("key={secret}\n");
+        let des_rot = format!("key={rotated}\n");
+        let remote_rot = HashMap::from([(
+            t_rot.path.clone(),
+            (RemoteFile::Present(cur_rot.clone()), None),
+        )]);
+        let (change, text) = super::file_diff_for(&t_rot, &des_rot, &remote_rot);
+        assert_eq!(change, FileChange::Modify);
+        for leaked in [
+            "SECRET-LINE-ONE",
+            "SECRET-LINE-TWO",
+            "NEW-SECRET-ONE",
+            "NEW-SECRET-TWO",
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}:\n{text}");
+        }
+        assert!(
+            text.contains("(content differs only in redacted secrets)"),
+            "expected redacted-only fallback:\n{text}"
+        );
+
+        // Rotated secret + mode drift: preserves both the mode line and the
+        // redacted-content note.
+        let remote_rot_mode = HashMap::from([(
+            t_rot.path.clone(),
+            (
+                RemoteFile::Present(cur_rot),
+                Some(RemoteStat {
+                    mode: "644".into(),
+                    owner: "root:root".into(),
+                }),
+            ),
+        )]);
+        let (change, text) = super::file_diff_for(&t_rot, &des_rot, &remote_rot_mode);
+        assert_eq!(change, FileChange::Modify);
+        assert!(text.contains("mode: 644 -> 600\n"), "{text}");
+        assert!(
+            text.contains("(content differs only in redacted secrets)"),
+            "{text}"
+        );
+
+        // (d) Unchanged file (matching content and stat): stays FileChange::None
+        // with empty diff text (never triggers the redacted-only fallback).
+        let remote_same = HashMap::from([(
+            t.path.clone(),
+            (
+                RemoteFile::Present(desired.clone()),
+                Some(RemoteStat {
+                    mode: "600".into(),
+                    owner: "root:root".into(),
+                }),
+            ),
+        )]);
+        let (change, text) = super::file_diff_for(&t, &desired, &remote_same);
+        assert_eq!(change, FileChange::None);
+        assert_eq!(text, "");
+
+        // (e) Mode/owner-only drift on a file whose content is unchanged:
+        // stays FileChange::Modify with mode/owner lines and no content note.
+        let remote_mode_only = HashMap::from([(
+            t.path.clone(),
+            (
+                RemoteFile::Present(desired.clone()),
+                Some(RemoteStat {
+                    mode: "644".into(),
+                    owner: "bob:bob".into(),
+                }),
+            ),
+        )]);
+        let (change, text) = super::file_diff_for(&t, &desired, &remote_mode_only);
+        assert_eq!(change, FileChange::Modify);
+        assert_eq!(text, "mode: 644 -> 600\nowner: bob:bob -> root:root\n");
     }
 
     #[test]

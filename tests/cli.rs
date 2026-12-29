@@ -7474,6 +7474,83 @@ fn declarative_plugin_secrets_are_redacted_in_diff_dry_run_and_check_hints_keep_
     );
 }
 
+#[test]
+fn declarative_plugin_multiline_secrets_are_redacted_in_diff() {
+    let xdg = config_home("plugin-multiline-secret-diff");
+    let extra = tmpdir().join("mlsec-plugins");
+    let pdir = extra.join("pem-app");
+    std::fs::create_dir_all(&pdir).unwrap();
+    set_mode(&extra, 0o755);
+    set_mode(&pdir, 0o755);
+    write_secure(
+        &pdir.join("plugin.toml"),
+        r#"
+            name = "pem-app"
+            section = "pem_app"
+            secrets = ["tls_key"]
+            multiline = ["tls_key"]
+
+            [[files]]
+            path = "/etc/pem-app.key"
+            template = "key.tmpl"
+            mode = "0600"
+            owner = "root:root"
+        "#,
+    );
+    write_secure(&pdir.join("key.tmpl"), "header=1\n{{tls_key}}\nfooter=2\n");
+
+    let cfg = xdg.join("harden.toml");
+    let line1 = "MULTILINE-SECRET-LINE-1";
+    let line2 = "MULTILINE-SECRET-LINE-2";
+    write_secure(
+        &cfg,
+        &format!(
+            "[host]\naddress = \"10.0.0.1\"\nuser = \"admin\"\n[pem_app]\ntls_key = \"\"\"\n{line1}\n{line2}\"\"\"\n"
+        ),
+    );
+    let extra_s = extra.to_str().unwrap();
+    let cfg_s = cfg.to_str().unwrap();
+
+    for (label, extra_args) in [("human", &[][..]), ("json", &["--output", "json"][..])] {
+        let mut args = vec!["diff", "--plugin-dir", extra_s, "-c", cfg_s];
+        args.extend_from_slice(extra_args);
+        let out = Command::new(bin())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("PATH", fake_ssh(&format!("pmlsec-diff-{label}"), "exit 0"))
+            .env("FAKE_DIFF_ABSENT", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(line1),
+            "{label} leaked multiline secret line 1: {stdout}"
+        );
+        assert!(
+            !stdout.contains(line2),
+            "{label} leaked multiline secret line 2: {stdout}"
+        );
+        assert!(
+            stdout.contains("<redacted>"),
+            "{label} missing redaction marker: {stdout}"
+        );
+        if label == "json" {
+            let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let file = &v[0]["files"][0];
+            assert_eq!(file["change"], "create", "{v}");
+            let diff = file["diff"].as_str().unwrap();
+            assert!(diff.contains("+<redacted>\n"), "{diff}");
+            assert!(!diff.contains(line1), "{diff}");
+            assert!(!diff.contains(line2), "{diff}");
+        }
+    }
+}
+
 fn base64_encode(input: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = input.as_bytes();
