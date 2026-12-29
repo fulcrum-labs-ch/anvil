@@ -500,6 +500,12 @@ fn valid_target_path(path: &str) -> std::result::Result<(), String> {
             "file path {path:?} targets /etc/pam.d/ (PAM files may not be overwritten directly)"
         ));
     }
+    if path.ends_with(crate::engine::BACKUP_SUFFIX) {
+        return Err(format!(
+            "file path {path:?} ends with {} (reserved for anvil backups)",
+            crate::engine::BACKUP_SUFFIX
+        ));
+    }
     Ok(())
 }
 
@@ -511,6 +517,7 @@ fn valid_file_mode(mode: &str) -> bool {
 
 fn valid_owner_part(s: &str) -> bool {
     !s.is_empty()
+        && !s.bytes().all(|b| b.is_ascii_digit())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
@@ -594,7 +601,16 @@ fn load_manifest_commands(
                 inline
             }
             (None, Some(rel)) => {
-                read_trusted_relative_file(dir, &format!("commands[{i}].apply_file"), &rel, uid)?
+                let body = read_trusted_relative_file(
+                    dir,
+                    &format!("commands[{i}].apply_file"),
+                    &rel,
+                    uid,
+                )?;
+                if body.trim().is_empty() {
+                    return Err(format!("commands[{i}].apply_file must not be empty"));
+                }
+                body
             }
             _ => {
                 return Err(format!(
@@ -610,12 +626,18 @@ fn load_manifest_commands(
                 }
                 Some(inline)
             }
-            (None, Some(rel)) => Some(read_trusted_relative_file(
-                dir,
-                &format!("commands[{i}].check_file"),
-                &rel,
-                uid,
-            )?),
+            (None, Some(rel)) => {
+                let body = read_trusted_relative_file(
+                    dir,
+                    &format!("commands[{i}].check_file"),
+                    &rel,
+                    uid,
+                )?;
+                if body.trim().is_empty() {
+                    return Err(format!("commands[{i}].check_file must not be empty"));
+                }
+                Some(body)
+            }
             (Some(_), Some(_)) => {
                 return Err(format!(
                     "commands[{i}]: set at most one of `check` and `check_file`"
@@ -941,8 +963,17 @@ pub struct EnabledPlugin {
     pub declaration: Declaration,
 }
 
+/// Run `script` in a strict child `bash -euo pipefail` via stdin (single-quoted
+/// heredoc) so substituted secrets never appear in `/proc/<pid>/cmdline` argv,
+/// `set -e` works inside `if` conditions, and a stray `exit` stays inside the
+/// child process.
 fn wrap_strict_bash(script: &str) -> String {
-    format!("bash -euo pipefail -c {}", shell_escape(script))
+    let mut delim = "__ANVIL_PLUGIN_SCRIPT__".to_string();
+    while script.contains(&delim) {
+        delim.push('_');
+    }
+    let body = script.trim_end_matches('\n');
+    format!("{{ bash -euo pipefail <<'{delim}'\n{body}\n{delim}\n}}")
 }
 
 fn wrap_subshell(script: &str) -> String {
@@ -1541,10 +1572,14 @@ mod tests {
         // The engine renders probe/apply from the substituted scripts.
         let probe = e.declaration.render_probe();
         let apply = e.declaration.render_apply();
-        let check = shell_escape("test -x /usr/bin/backup && grep -q '/srv/data' /etc/b.conf\n");
         assert!(
-            probe.contains(&format!("bash -euo pipefail -c {check}")),
+            probe.contains("bash -euo pipefail <<'")
+                && probe.contains("test -x /usr/bin/backup && grep -q '/srv/data' /etc/b.conf"),
             "{probe}"
+        );
+        assert!(
+            !probe.contains("bash -euo pipefail -c"),
+            "probe must not pass script via -c argv: {probe}"
         );
         assert!(!probe.contains("install-backup"), "probe never converges");
         assert!(
@@ -1871,7 +1906,7 @@ mod tests {
 
         assert_eq!(decl.commands.len(), 2);
         assert_eq!(decl.commands[0].describe, "install redis-server");
-        assert!(decl.commands[0].detect.contains("bash -euo pipefail -c"));
+        assert!(decl.commands[0].detect.contains("bash -euo pipefail <<'"));
         assert!(decl.commands[0]
             .converge
             .contains("apt-get install -y 'redis-server'"));
@@ -1882,8 +1917,8 @@ mod tests {
 
         let reload = decl.reload.as_ref().expect("reload guard");
         assert_eq!(reload.describe, "reload redis");
-        assert!(reload.validate.contains("bash -euo pipefail -c"));
-        assert!(reload.reload.contains("bash -euo pipefail -c"));
+        assert!(reload.validate.contains("bash -euo pipefail <<'"));
+        assert!(reload.reload.contains("bash -euo pipefail <<'"));
         assert!(reload.reload.contains("systemctl restart"));
         assert!(decl
             .after_revert
@@ -2148,6 +2183,11 @@ mod tests {
                 "pam-path",
                 "[[files]]\npath = \"/etc/pam.d/common-auth\"\nsource = \"f\"\n",
                 "pam.d",
+            ),
+            (
+                "bak-path",
+                "[[files]]\npath = \"/etc/app.conf.anvil.bak\"\nsource = \"f\"\n",
+                ".anvil.bak",
             ),
             (
                 "dup-path",
@@ -2551,7 +2591,19 @@ mod tests {
         for ok in ["root:root", "redis:", "app_1-2.3:staff_0"] {
             assert!(valid_file_owner(ok), "{ok}");
         }
-        for bad in ["", "root", ":root", "bad;u:root", "root:bad:g", "u/x:root"] {
+        for bad in [
+            "",
+            "root",
+            ":root",
+            "bad;u:root",
+            "root:bad:g",
+            "u/x:root",
+            "0:0",
+            "1000:1000",
+            "root:0",
+            "0:root",
+            "1000:",
+        ] {
             assert!(!valid_file_owner(bad), "{bad}");
         }
 
@@ -2650,6 +2702,75 @@ mod tests {
         assert!(matches!(
             crate::engine::parse_probe(&String::from_utf8_lossy(&out.stdout)),
             crate::engine::Verdict::Drifted(_)
+        ));
+    }
+
+    #[test]
+    fn empty_apply_file_and_check_file_are_skipped() {
+        let base = tmp("empty-cmd-files");
+        let empty_apply = make_declarative_plugin(
+            &base,
+            "empty-apply",
+            "name = \"empty-apply\"\nsection = \"empty_apply\"\n[[commands]]\ndescribe = \"x\"\napply_file = \"a.sh\"\n",
+        );
+        write(&empty_apply.join("a.sh"), "   \n\t\n");
+
+        let empty_check = make_declarative_plugin(
+            &base,
+            "empty-check",
+            "name = \"empty-check\"\nsection = \"empty_check\"\n[[commands]]\ndescribe = \"x\"\ncheck_file = \"c.sh\"\napply = \"true\"\n",
+        );
+        write(&empty_check.join("c.sh"), "");
+
+        let d = discover(&base);
+        assert!(d.plugins.is_empty(), "valid: {:?}", d.plugins);
+        let reason = |n: &str| {
+            d.skipped
+                .iter()
+                .find(|s| s.name == n)
+                .unwrap_or_else(|| panic!("{n} not skipped"))
+                .reason
+                .clone()
+        };
+        assert!(
+            reason("empty-apply").contains("apply_file"),
+            "{}",
+            reason("empty-apply")
+        );
+        assert!(
+            reason("empty-check").contains("check_file"),
+            "{}",
+            reason("empty-check")
+        );
+    }
+
+    #[test]
+    fn strict_bash_uses_stdin_heredoc_and_avoids_delimiter_collisions() {
+        let script = "echo __ANVIL_PLUGIN_SCRIPT__ && true\n";
+        let wrapped = wrap_strict_bash(script);
+        assert!(
+            !wrapped.contains(" -c "),
+            "must pass script via stdin, not -c argv: {wrapped}"
+        );
+        assert!(wrapped.contains("bash -euo pipefail <<'"), "{wrapped}");
+        assert!(
+            wrapped.contains("__ANVIL_PLUGIN_SCRIPT___"),
+            "delimiter extended on collision: {wrapped}"
+        );
+        let probe = sample_plugin(Some(script))
+            .enable(&values(&[("target", "t")]))
+            .unwrap()
+            .declaration
+            .render_probe();
+        let out = bash(&[], &probe);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(matches!(
+            crate::engine::parse_probe(&String::from_utf8_lossy(&out.stdout)),
+            crate::engine::Verdict::Aligned
         ));
     }
 }

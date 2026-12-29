@@ -7371,3 +7371,130 @@ fn plugin_example_validates_diffs_and_renders_clean_scripts() {
         );
     }
 }
+
+#[test]
+fn declarative_plugin_secrets_are_redacted_in_diff_dry_run_and_check_hints_keep_plugin_dir() {
+    let xdg = config_home("plugin-secret-diff");
+    let extra = tmpdir().join("sec-plugins");
+    let pdir = extra.join("secret-app");
+    std::fs::create_dir_all(&pdir).unwrap();
+    set_mode(&extra, 0o755);
+    set_mode(&pdir, 0o755);
+    write_secure(
+        &pdir.join("plugin.toml"),
+        r#"
+            name = "secret-app"
+            section = "secret_app"
+            secrets = ["api_key"]
+
+            [[files]]
+            path = "/etc/secret-app.conf"
+            template = "app.conf.tmpl"
+            mode = "0600"
+            owner = "root:root"
+        "#,
+    );
+    write_secure(&pdir.join("app.conf.tmpl"), "key={{api_key}}\n");
+
+    let cfg = xdg.join("harden.toml");
+    let secret = "SUPERSECRET-TOKEN-42";
+    write_secure(
+        &cfg,
+        &format!(
+            "[host]\naddress = \"10.0.0.1\"\nuser = \"admin\"\n[secret_app]\napi_key = \"{secret}\"\n"
+        ),
+    );
+    let extra_s = extra.to_str().unwrap();
+    let cfg_s = cfg.to_str().unwrap();
+    let b64_payload = base64_encode(&format!("key={secret}\n"));
+
+    // 1. `diff` (human and JSON) must redact secrets from file templates.
+    for (label, extra_args) in [("human", &[][..]), ("json", &["--output", "json"][..])] {
+        let mut args = vec!["diff", "--plugin-dir", extra_s, "-c", cfg_s];
+        args.extend_from_slice(extra_args);
+        let out = Command::new(bin())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("PATH", fake_ssh(&format!("psec-diff-{label}"), "exit 0"))
+            .env("FAKE_DIFF_ABSENT", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains(secret), "{label} leaked secret: {stdout}");
+        assert!(
+            stdout.contains("<redacted>"),
+            "{label} missing redaction marker: {stdout}"
+        );
+    }
+
+    // 2. `apply --dry-run` (human and JSON) must redact base64-embedded secret files.
+    for (label, extra_args) in [("human", &[][..]), ("json", &["--output", "json"][..])] {
+        let mut args = vec!["apply", "--dry-run", "--plugin-dir", extra_s, "-c", cfg_s];
+        args.extend_from_slice(extra_args);
+        let out = anvil_with_home(&xdg, &args);
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(secret),
+            "{label} leaked raw secret: {stdout}"
+        );
+        assert!(
+            !stdout.contains(&b64_payload),
+            "{label} leaked base64 secret: {stdout}"
+        );
+        assert!(
+            stdout.contains("<redacted>"),
+            "{label} missing redaction marker: {stdout}"
+        );
+    }
+
+    // 3. `check --plugin-dir` printed diff hint must include `--plugin-dir` so running it works.
+    let check = Command::new(bin())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env(
+            "PATH",
+            fake_ssh(
+                "psec-check-hint",
+                "printf 'DRIFTED: /etc/secret-app.conf missing\\n'; exit 0",
+            ),
+        )
+        .args(["check", "--plugin-dir", extra_s, "-c", cfg_s])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(3));
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check_out.contains(&format!("--plugin-dir '{extra_s}'")),
+        "check diff hint must preserve --plugin-dir: {check_out}"
+    );
+}
+
+fn base64_encode(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}

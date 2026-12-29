@@ -1620,7 +1620,7 @@ fn cmd_apply(args: ApplyArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
     let timeout = args.timeout.map(Duration::from_secs);
     // Every host's registry first (#39): the apps to remove are decided once,
     // for all hosts, before anything changes.
-    let in_config = InConfig::of(&plan, &args.config);
+    let in_config = InConfig::of(&plan, &args.config, plugin_dirs);
     // At a terminal, the plan comes first (#52): one read-only probe pass
     // over the selection, shown before the one question. `--yes` skips it,
     // and without a terminal nothing is asked or probed twice.
@@ -1659,7 +1659,7 @@ fn cmd_apply(args: ApplyArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
                     h.recorded.as_ref(),
                     &installs,
                     &diffable,
-                    &diff_target(&args.config, &h.host),
+                    &diff_target(&args.config, &h.host, plugin_dirs),
                 )
             })
             .collect();
@@ -2223,10 +2223,11 @@ struct InConfig<'a> {
     /// Per module in the order that declares items, their keys (#51).
     items: BTreeMap<String, BTreeSet<String>>,
     config: &'a Path,
+    plugin_dirs: &'a [PathBuf],
 }
 
 impl<'a> InConfig<'a> {
-    fn of(plan: &'a Plan, config: &'a Path) -> Self {
+    fn of(plan: &'a Plan, config: &'a Path, plugin_dirs: &'a [PathBuf]) -> Self {
         let items = plan
             .modules
             .iter()
@@ -2245,6 +2246,7 @@ impl<'a> InConfig<'a> {
             order: &plan.order,
             items,
             config,
+            plugin_dirs,
         }
     }
 }
@@ -2266,11 +2268,7 @@ fn read_registry(
     cfg: &InConfig,
     timeout: Option<Duration>,
 ) -> std::result::Result<(Vec<Left>, BTreeSet<String>), String> {
-    let target = format!(
-        " -c {} --host {}",
-        crate::escape::shell_escape(&cfg.config.to_string_lossy()),
-        crate::escape::shell_escape(&host.address)
-    );
+    let target = diff_target(cfg.config, &host.address, cfg.plugin_dirs);
     match exec_script(host, &registry::render_list(), false, timeout) {
         Ok(out) if registry::completed(out.success(), &out.stdout) => {
             let listing = registry::parse_listing(&out.stdout);
@@ -2361,11 +2359,22 @@ fn diffable<'a>(modules: &[&'a dyn Module]) -> BTreeSet<&'a str> {
         .collect()
 }
 
-/// ` -c <config> --host <host>`, escaped: makes a suggested command act on
-/// what was inspected.
-fn diff_target(config: &Path, host: &str) -> String {
+/// Ordered, shell-escaped ` --plugin-dir <dir>` flags for generated commands.
+fn plugin_dir_flags(plugin_dirs: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for dir in plugin_dirs {
+        out.push_str(" --plugin-dir ");
+        out.push_str(&crate::escape::shell_escape(&dir.to_string_lossy()));
+    }
+    out
+}
+
+/// `[ --plugin-dir <dir>...] -c <config> --host <host>`, escaped: makes a
+/// suggested command act on what was inspected.
+fn diff_target(config: &Path, host: &str, plugin_dirs: &[PathBuf]) -> String {
     format!(
-        " -c {} --host {}",
+        "{} -c {} --host {}",
+        plugin_dir_flags(plugin_dirs),
         crate::escape::shell_escape(&config.to_string_lossy()),
         crate::escape::shell_escape(host)
     )
@@ -2461,7 +2470,7 @@ fn cmd_check(args: CheckArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
         &modules,
         args.parallel,
         args.timeout,
-        Some(&InConfig::of(&plan, &args.config)),
+        Some(&InConfig::of(&plan, &args.config, plugin_dirs)),
         progress_at(args.output, args.parallel, hosts.len()),
         // The report says again what the lines above the live line said;
         // piped elsewhere, it does not show here and they stay.
@@ -2496,7 +2505,7 @@ fn cmd_check(args: CheckArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
                 h.recorded.as_ref(),
                 &installs,
                 &diffable,
-                &diff_target(&args.config, &h.host),
+                &diff_target(&args.config, &h.host, plugin_dirs),
             )
         })
         .collect();
@@ -2517,7 +2526,7 @@ fn cmd_check(args: CheckArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
                     connect: h.connect,
                 };
                 let host = several.then_some(h.host.as_str());
-                (report, diff_hint(&args.config, rows, host))
+                (report, diff_hint(&args.config, rows, host, plugin_dirs))
             })
             .collect();
         // What apply would do with each module (#52).
@@ -2800,7 +2809,12 @@ fn report_row(
 /// The command of the one hint under a host's report: the `diff` that shows
 /// the files of every changing module, runnable as printed. `host` only when
 /// the config has several; `config` as the operator gave it.
-fn diff_hint(config: &Path, rows: &[PlanRow], host: Option<&str>) -> Option<String> {
+fn diff_hint(
+    config: &Path,
+    rows: &[PlanRow],
+    host: Option<&str>,
+    plugin_dirs: &[PathBuf],
+) -> Option<String> {
     let ids: Vec<&str> = rows
         .iter()
         .filter(|r| r.hint.is_some())
@@ -2814,7 +2828,8 @@ fn diff_hint(config: &Path, rows: &[PlanRow], host: Option<&str>) -> Option<Stri
     });
     // Module ids are letters, digits, `_`, `-` and `:`: nothing to escape.
     Some(format!(
-        "anvil diff -c {} --only {}{host}",
+        "anvil diff{} -c {} --only {}{host}",
+        plugin_dir_flags(plugin_dirs),
         crate::escape::shell_escape(&config.to_string_lossy()),
         ids.join(",")
     ))
@@ -3522,7 +3537,7 @@ fn cmd_status(args: FanoutArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
         &selected(&plan, &[]),
         args.parallel,
         args.timeout,
-        Some(&InConfig::of(&plan, &args.config)),
+        Some(&InConfig::of(&plan, &args.config, plugin_dirs)),
         progress_at(args.output, args.parallel, hosts.len()),
         false,
     );
@@ -3582,6 +3597,7 @@ struct DiffTarget {
     desired: Option<String>,
     mode: String,
     owner: String,
+    secrets: Vec<String>,
 }
 
 /// Collect every managed file of every selected module (R89: use the declared
@@ -3593,6 +3609,7 @@ fn collect_diff_targets(mods: &[&dyn Module]) -> Vec<DiffTarget> {
         .flat_map(|m| {
             let id = m.id();
             let decl = m.declaration();
+            let secrets = decl.secrets.clone();
             let files = if decl.runs_locally {
                 Vec::new()
             } else {
@@ -3612,6 +3629,7 @@ fn collect_diff_targets(mods: &[&dyn Module]) -> Vec<DiffTarget> {
                     desired,
                     mode: f.mode,
                     owner: f.owner,
+                    secrets: secrets.clone(),
                 })
             })
         })
@@ -3619,7 +3637,8 @@ fn collect_diff_targets(mods: &[&dyn Module]) -> Vec<DiffTarget> {
 }
 
 /// [`diff::file_diff`] for one target against the host's read results; a path
-/// missing from the read is absent.
+/// missing from the read is absent. Redacts any registered secrets from the
+/// rendered diff text before display (human and JSON alike).
 fn file_diff_for(
     t: &DiffTarget,
     desired: &str,
@@ -3628,7 +3647,8 @@ fn file_diff_for(
     let (current, stat) = remote
         .get(&t.path)
         .map_or((&RemoteFile::Absent, None), |(f, s)| (f, s.as_ref()));
-    diff::file_diff(&t.path, current, stat, desired, &t.mode, &t.owner)
+    let (change, text) = diff::file_diff(&t.path, current, stat, desired, &t.mode, &t.owner);
+    (change, crate::engine::redact_text(&t.secrets, &text))
 }
 
 fn cmd_diff(args: DiffArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
@@ -3649,7 +3669,7 @@ fn cmd_diff(args: DiffArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
     let hosts = args.host_filter.select(&cfg.hosts())?;
     let timeout = args.timeout.map(Duration::from_secs);
     // Every host's registry first: an empty plan needs all of them (#39).
-    let in_config = InConfig::of(&plan, &args.config);
+    let in_config = InConfig::of(&plan, &args.config, plugin_dirs);
     let lefts: Vec<_> = hosts
         .iter()
         .map(|h| read_left(h, &in_config, timeout))
@@ -5160,6 +5180,7 @@ mod tests {
             order: plan,
             items: BTreeMap::new(),
             config: Path::new("c"),
+            plugin_dirs: &[],
         };
         for (m, k) in declared {
             cfg.items
@@ -6405,8 +6426,16 @@ mod tests {
         );
         assert_eq!(super::left_text(&Ok(Vec::new())), "");
         assert_eq!(
-            super::diff_target(Path::new("my c.toml"), "h'1"),
+            super::diff_target(Path::new("my c.toml"), "h'1", &[]),
             " -c 'my c.toml' --host 'h'\\''1'"
+        );
+        assert_eq!(
+            super::diff_target(
+                Path::new("c.toml"),
+                "h1",
+                &[PathBuf::from("dir a"), PathBuf::from("dir'b")],
+            ),
+            " --plugin-dir 'dir a' --plugin-dir 'dir'\\''b' -c 'c.toml' --host 'h1'"
         );
     }
 
@@ -6744,19 +6773,31 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
         rows[2].hint = Some("x".into());
         // One host in the config: the command needs no --host.
         assert_eq!(
-            super::diff_hint(Path::new("harden.toml"), &rows, None).as_deref(),
+            super::diff_hint(Path::new("harden.toml"), &rows, None, &[]).as_deref(),
             Some("anvil diff -c 'harden.toml' --only caddy,vector")
         );
         assert_eq!(
-            super::diff_hint(Path::new("harden.toml"), &rows, Some("203.0.113.10")).as_deref(),
+            super::diff_hint(Path::new("harden.toml"), &rows, Some("203.0.113.10"), &[]).as_deref(),
             Some(
                 "anvil diff -c 'harden.toml' --only caddy,vector \
                  --host '203.0.113.10'"
             )
         );
+        assert_eq!(
+            super::diff_hint(
+                Path::new("harden.toml"),
+                &rows[..1],
+                None,
+                &[PathBuf::from("./p 1"), PathBuf::from("./p2")],
+            )
+            .as_deref(),
+            Some(
+                "anvil diff --plugin-dir './p 1' --plugin-dir './p2' -c 'harden.toml' --only caddy"
+            )
+        );
         // A path and a host the shell would split or expand: quoted.
         assert_eq!(
-            super::diff_hint(Path::new("my c's.toml"), &rows[..1], Some("h'1")).as_deref(),
+            super::diff_hint(Path::new("my c's.toml"), &rows[..1], Some("h'1"), &[]).as_deref(),
             Some(
                 "anvil diff -c 'my c'\\''s.toml' --only caddy \
                  --host 'h'\\''1'"
@@ -6764,11 +6805,11 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
         );
         // Nothing with files changes: no hint.
         assert_eq!(
-            super::diff_hint(Path::new("c.toml"), &rows[3..], None),
+            super::diff_hint(Path::new("c.toml"), &rows[3..], None, &[]),
             None
         );
         assert_eq!(
-            super::diff_hint(Path::new("c.toml"), &rows[1..2], None),
+            super::diff_hint(Path::new("c.toml"), &rows[1..2], None, &[]),
             None
         );
     }

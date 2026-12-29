@@ -104,17 +104,19 @@ Each `[[files]]` entry becomes an engine `ManagedFile`:
 - `anvil rollback` restores backups and removes files anvil created.
 - Set exactly one of `template` (relative path, `{{VAR}}` substituted) or
   `source` (relative path, copied verbatim).
-- `path` must be a normalized absolute path, unique within the plugin, and
-  cannot target `/etc/pam.d/`.
+- `path` must be a normalized absolute path, unique within the plugin, cannot
+  target `/etc/pam.d/`, and cannot end in `.anvil.bak`.
 - `mode` must be 3 or 4 octal digits without setuid/setgid/sticky bits
-  (`000`–`0777`). `owner` must be `user:group` or `user:`.
+  (`000`–`0777`). `owner` must be a named `user:group` or `user:` (numeric
+  UID/GID values are rejected).
 
 ### Guarded reload (`[reload]`) and `rollback.sh`
 
 - `[reload]` attaches an engine `ReloadGuard`: after files are written,
-  `validate` and `reload` run in strict `bash -euo pipefail -c` children. If
-  either fails, the engine reverts every file created or modified during that
-  run and runs optional `after_revert`.
+  `validate` and `reload` run in strict `bash -euo pipefail` children fed via
+  stdin (so secrets never appear in process arguments). If either fails, the
+  engine reverts every file created or modified during that run and runs
+  optional `after_revert`.
 - Optional `rollback.sh` runs in a subshell after managed files are restored or
   removed, and before `[reload]` re-runs with the restored config.
 - If a plugin registers secrets (explicitly via `secrets` or automatically via
