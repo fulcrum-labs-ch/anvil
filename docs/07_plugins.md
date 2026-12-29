@@ -56,14 +56,23 @@ section = "redis_local"        # the config table this plugin binds
 order = 60                     # optional ordering hints…
 before = ["updates"]
 after = ["firewall"]
-secrets = ["password"]         # keys whose values --dry-run masks
+secrets = ["password"]         # keys whose values diff and --dry-run mask
 multiline = ["extra_conf"]     # keys allowed to contain newlines in file templates
 local = false                  # true = run on operator machine (no [[files]] or [reload])
 
 [[commands]]
 describe = "install redis-server"
-check = "dpkg -s redis-server >/dev/null 2>&1"   # or check_file = "scripts/check.sh"
+check = "dpkg -s {{pkg}} >/dev/null 2>&1"   # or check_file = "scripts/check.sh"
 apply = "DEBIAN_FRONTEND=noninteractive apt-get install -y {{pkg}}"  # or apply_file = "..."
+
+[[commands]]
+describe = "include /etc/redis/anvil.conf in redis.conf"
+check = "grep -qxF 'include /etc/redis/anvil.conf' /etc/redis/redis.conf 2>/dev/null"
+apply = '''
+[ -e /etc/redis/redis.conf.anvil.bak ] || cp -a /etc/redis/redis.conf /etc/redis/redis.conf.anvil.bak
+[ -z "$(tail -c 1 /etc/redis/redis.conf)" ] || printf '\n' >> /etc/redis/redis.conf
+printf 'include /etc/redis/anvil.conf\n' >> /etc/redis/redis.conf
+'''
 
 [[files]]
 path = "/etc/redis/anvil.conf"
@@ -75,11 +84,22 @@ owner = "redis:redis"                            # optional, default "root:root"
 path = "/etc/redis/static.conf"
 source = "static.conf"                           # copied verbatim (no {{VAR}} substitution)
 
+# redis-server has no --test-config flag (unlike sshd -t / nginx -t), so validate
+# checks the binary, redis.conf, and /etc/redis/anvil.conf only when included
+# (rollback removes anvil.conf and its include before [reload] re-runs).
 [reload]
 describe = "reload redis"                        # optional, default "reload <name>"
-validate = "redis-server /etc/redis/anvil.conf --test-memory 1 >/dev/null"
+validate = '''
+command -v redis-server >/dev/null
+test -f /etc/redis/redis.conf
+test -r /etc/redis/redis.conf
+if grep -qxF 'include /etc/redis/anvil.conf' /etc/redis/redis.conf; then
+  test -f /etc/redis/anvil.conf
+  test -r /etc/redis/anvil.conf
+fi
+'''
 reload = "systemctl enable --now redis-server && systemctl restart redis-server"
-after_revert = "systemctl daemon-reload 2>/dev/null || true"  # optional
+after_revert = "systemctl restart redis-server 2>/dev/null || true"  # optional
 ```
 
 `section` is the TOML table in the *user's* config that enables the plugin —
@@ -105,7 +125,9 @@ Each `[[files]]` entry becomes an engine `ManagedFile`:
 - Set exactly one of `template` (relative path, `{{VAR}}` substituted) or
   `source` (relative path, copied verbatim).
 - `path` must be a normalized absolute path, unique within the plugin, cannot
-  target `/etc/pam.d/`, and cannot end in `.anvil.bak`.
+  target `/etc/pam.d/`, and cannot have `.anvil.bak` on any path segment
+  (neither the filename nor any parent directory, e.g.
+  `/etc/app.conf.anvil.bak/child`).
 - `mode` must be 3 or 4 octal digits without setuid/setgid/sticky bits
   (`000`–`0777`). `owner` must be a named `user:group` or `user:` (numeric
   UID/GID values are rejected).
@@ -113,10 +135,12 @@ Each `[[files]]` entry becomes an engine `ManagedFile`:
 ### Guarded reload (`[reload]`) and `rollback.sh`
 
 - `[reload]` attaches an engine `ReloadGuard`: after files are written,
-  `validate` and `reload` run in strict `bash -euo pipefail` children fed via
-  stdin (so secrets never appear in process arguments). If either fails, the
-  engine reverts every file created or modified during that run and runs
-  optional `after_revert`.
+  `validate` and `reload` run in strict `bash -euo pipefail` children fed on a
+  dedicated file descriptor with stdin isolated
+  (`bash -euo pipefail /dev/fd/3 </dev/null 3<<'...'` — no `-c` argv so secrets
+  never appear in process arguments, and commands that read stdin cannot
+  consume the remaining script). If either fails, the engine reverts every file
+  created or modified during that run and runs optional `after_revert`.
 - Optional `rollback.sh` runs in a subshell after managed files are restored or
   removed, and before `[reload]` re-runs with the restored config.
 - If a plugin registers secrets (explicitly via `secrets` or automatically via
@@ -130,8 +154,12 @@ Each `[[files]]` entry becomes an engine `ManagedFile`:
 
 `check` / `check.sh` is the *detect* expression: exit `0` when converged,
 non-zero when drifted. Without a check, the command always converges. Both
-`check` and `[reload]` commands run in their own `bash -euo pipefail -c`, so
-any failing line is caught; `apply` and `rollback.sh` run in a subshell.
+`check` and `[reload]` commands run in their own strict `bash -euo pipefail`
+child fed on a dedicated file descriptor with stdin redirected from `/dev/null`
+(`bash -euo pipefail /dev/fd/3 </dev/null 3<<'...'` — no `-c` argv so secrets
+never appear in process arguments, and commands cannot consume the remaining
+script), so any failing line is caught; `apply` and `rollback.sh` run in a
+subshell.
 
 `check` must be **total**: a buggy check that exits non-zero is read as drift
 and triggers `apply`.
@@ -147,8 +175,10 @@ Guarantees:
 - Substituted values are **shell-escaped** — a value like `$(rm -rf /)` arrives
   as inert text — **provided the placeholder is unquoted.** Write `{{target}}`,
   not `"{{target}}"` or `'{{target}}'`.
-- A placeholder inside an open single or double quote on its line is a **hard
-  error** at load time.
+- A placeholder inside an open single or double quote on its line, or inside an
+  expanding (unquoted) heredoc body (`<<EOF` / `<<-EOF`, where bash would still
+  expand `$(...)` inside single quotes), is a **hard error** at load time. Use
+  `[[files]]` with `template = "..."` to render config files safely instead.
 - An undefined variable or non-scalar value (array/table) is a **hard error**
   at load time, never an empty string.
 

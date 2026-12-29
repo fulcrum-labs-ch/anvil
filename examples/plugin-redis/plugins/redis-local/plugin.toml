@@ -8,13 +8,59 @@ describe = "install redis-server"
 check = "dpkg -s {{pkg}} >/dev/null 2>&1"
 apply = "DEBIAN_FRONTEND=noninteractive apt-get install -y {{pkg}}"
 
+# Ubuntu's redis-server.service starts `/usr/bin/redis-server /etc/redis/redis.conf`.
+# Keep the stock file intact and append an include for our managed drop-in so
+# bind/maxmemory overrides take effect on reload.
+[[commands]]
+describe = "include /etc/redis/anvil.conf in redis.conf"
+check = "grep -qxF 'include /etc/redis/anvil.conf' /etc/redis/redis.conf 2>/dev/null"
+apply = '''
+conf=/etc/redis/redis.conf
+test -f "$conf"
+test ! -L "$conf"
+[ -e "$conf.anvil.bak" ] || cp -a "$conf" "$conf.anvil.bak"
+[ -z "$(tail -c 1 "$conf")" ] || printf '\n' >> "$conf"
+printf 'include /etc/redis/anvil.conf\n' >> "$conf"
+'''
+
 [[files]]
 path = "/etc/redis/anvil.conf"
 template = "redis.conf.tmpl"
 mode = "0640"
 owner = "redis:redis"
 
+# redis-server has no --test-config / dry-run flag (unlike `sshd -t` or `nginx -t`;
+# `--test-memory` only works as argv[1] and runs a RAM test, not config validation).
+# Validate checks the binary and /etc/redis/redis.conf, and validates
+# /etc/redis/anvil.conf only when redis.conf includes it — so both apply (present)
+# and rollback (anvil.conf and its include removed before [reload] runs) work cleanly.
+# Any invalid directive value still fails `systemctl restart`, which triggers auto-revert.
 [reload]
 describe = "reload redis"
-validate = "redis-server /etc/redis/anvil.conf --test-memory 1 >/dev/null"
+validate = '''
+command -v redis-server >/dev/null
+test -f /etc/redis/redis.conf
+test -r /etc/redis/redis.conf
+if grep -qxF 'include /etc/redis/anvil.conf' /etc/redis/redis.conf; then
+  test -f /etc/redis/anvil.conf
+  test -r /etc/redis/anvil.conf
+  grep -Eq '^bind[[:space:]]+[^[:space:]]' /etc/redis/anvil.conf
+  grep -Eq '^maxmemory[[:space:]]+[^[:space:]]' /etc/redis/anvil.conf
+fi
+'''
 reload = "systemctl enable --now redis-server && systemctl restart redis-server"
+after_revert = '''
+conf=/etc/redis/redis.conf
+inc='include /etc/redis/anvil.conf'
+if [ ! -e /etc/redis/anvil.conf ] && [ -f "$conf" ] && [ ! -L "$conf" ] && grep -qxF "$inc" "$conf"; then
+  if tmp=$(mktemp /etc/redis/.redis.conf.anvil.XXXXXX); then
+    trap 'rm -f "$tmp"' EXIT
+    rc=0
+    grep -vxF "$inc" "$conf" > "$tmp" || rc=$?
+    if [ "$rc" -le 1 ] && chown --reference="$conf" "$tmp" && chmod --reference="$conf" "$tmp"; then
+      mv -f -T "$tmp" "$conf"
+    fi
+  fi
+fi
+systemctl restart redis-server 2>/dev/null || true
+'''
