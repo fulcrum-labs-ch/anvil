@@ -19,7 +19,7 @@
 //! string. A malformed or insecure plugin is skipped with a warning and a
 //! reason — discovery never aborts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -494,16 +494,16 @@ fn valid_target_path(path: &str) -> std::result::Result<(), String> {
                 "invalid file path {path:?} (must be normalized without '.' or '..')"
             ));
         }
+        if seg.ends_with(crate::engine::BACKUP_SUFFIX) {
+            return Err(format!(
+                "file path {path:?} contains a segment ending with {} (reserved for anvil backups)",
+                crate::engine::BACKUP_SUFFIX
+            ));
+        }
     }
     if path == "/etc/pam.d" || path.starts_with("/etc/pam.d/") {
         return Err(format!(
             "file path {path:?} targets /etc/pam.d/ (PAM files may not be overwritten directly)"
-        ));
-    }
-    if path.ends_with(crate::engine::BACKUP_SUFFIX) {
-        return Err(format!(
-            "file path {path:?} ends with {} (reserved for anvil backups)",
-            crate::engine::BACKUP_SUFFIX
         ));
     }
     Ok(())
@@ -849,51 +849,181 @@ fn open_quote(line: &str) -> Option<&'static str> {
     q.map(|c| if c == '"' { "double" } else { "single" })
 }
 
+struct Heredoc {
+    delim: String,
+    strip_tabs: bool,
+    expanding: bool,
+}
+
+impl Heredoc {
+    fn closes(&self, line: &str) -> bool {
+        let candidate = if self.strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        candidate == self.delim
+    }
+}
+
+/// Parse a heredoc operator's optional `-` and delimiter word right after `<<`.
+/// Any quoting (`'`, `"`, `\`) in the delimiter word suppresses body expansion.
+fn parse_heredoc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Heredoc> {
+    let strip_tabs = chars.next_if_eq(&'-').is_some();
+    while chars.next_if(|&c| c == ' ' || c == '\t').is_some() {}
+
+    let mut delim = String::new();
+    let mut quoted = false;
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    while let Some(&c) = chars.peek() {
+        if esc {
+            chars.next();
+            delim.push(c);
+            esc = false;
+            continue;
+        }
+        if quote.is_none() && matches!(c, ' ' | '\t' | ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+            break;
+        }
+        chars.next();
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => delim.push(c),
+            (_, '\\') => {
+                quoted = true;
+                esc = true;
+            }
+            (None, '\'' | '"') => {
+                quoted = true;
+                quote = Some(c);
+            }
+            _ => delim.push(c),
+        }
+    }
+    (!delim.is_empty()).then_some(Heredoc {
+        delim,
+        strip_tabs,
+        expanding: !quoted,
+    })
+}
+
+/// Scan one non-heredoc command line for heredoc redirections (`<<` / `<<-`,
+/// ignoring `<<<` here-strings, `#` comments, quotes, and escaped `<`) and
+/// append them to `pending` in bash's FIFO body order.
+fn scan_heredocs(line: &str, pending: &mut VecDeque<Heredoc>) {
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    let mut at_word_start = true;
+    while let Some(c) = chars.next() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        let was_word_start = at_word_start;
+        at_word_start = false;
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => esc = true,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '#') if was_word_start => break,
+            (None, '<') => {
+                let mut count = 1usize;
+                while chars.next_if_eq(&'<').is_some() {
+                    count += 1;
+                }
+                if count == 2 {
+                    if let Some(hd) = parse_heredoc(&mut chars) {
+                        pending.push_back(hd);
+                    }
+                }
+            }
+            (None, ' ' | '\t' | ';' | '&' | '|' | '>' | '(' | ')') => {
+                at_word_start = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Substitute `{{VAR}}` placeholders in a plugin script from the bound config
 /// section's keys. Every value passes through [`shell_escape`] (R55/R93); an
 /// undefined variable is a hard error, never an empty string (R93), and so is
-/// a placeholder inside an open double quote on its line. Text that
-/// merely looks like a placeholder but has no well-formed `{{name}}` shape is
-/// left untouched.
+/// a placeholder inside quotes or an expanding (unquoted) heredoc body. Text
+/// that merely looks like a placeholder but has no well-formed `{{name}}`
+/// shape is left untouched.
 pub fn substitute(context: &str, script: &str, values: &Table) -> Result<String> {
     let mut out = String::with_capacity(script.len());
-    let mut rest = script;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        match after.find("}}") {
-            // A placeholder name: same charset as the TOML bare keys we accept.
-            Some(end) if valid_name(&after[..end]) => {
-                let name = &after[..end];
-                // shell_escape's single quotes are literal inside "…", where
-                // `$(…)` still expands: refuse rather than render unsafely.
-                let pos = script.len() - rest.len() + start;
-                let line = &script[script[..pos].rfind('\n').map_or(0, |i| i + 1)..pos];
-                // Inside '…' the escaped value's own quotes close/reopen the
-                // string and leave it bare, so single quotes are refused too.
-                if let Some(q) = open_quote(line) {
-                    return Err(AnvilError::Validation(format!(
-                        "{context}: placeholder {{{{{name}}}}} sits inside {q} quotes — \
-                         placeholders must be unquoted (the value is already shell-escaped)"
-                    )));
+    let mut pending: VecDeque<Heredoc> = VecDeque::new();
+    for raw_line in script.split_inclusive('\n') {
+        let line_body = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        if pending.front().is_some_and(|hd| hd.closes(line_body)) {
+            pending.pop_front();
+            out.push_str(raw_line);
+            continue;
+        }
+        let mut line_out = String::with_capacity(raw_line.len());
+        let mut rest = raw_line;
+        while let Some((before, after)) = rest.split_once("{{") {
+            line_out.push_str(before);
+            match after.split_once("}}") {
+                // A placeholder name: same charset as the TOML bare keys we accept.
+                Some((name, tail)) if valid_name(name) => {
+                    if let Some(hd) = pending.front() {
+                        if hd.expanding {
+                            return Err(AnvilError::Validation(format!(
+                                "{context}: placeholder {{{{{name}}}}} sits inside an expanding \
+                                 heredoc (`<<{}`) — quote the heredoc delimiter (e.g. `<<'{}'`) \
+                                 or use a [[files]] template",
+                                hd.delim, hd.delim
+                            )));
+                        }
+                    } else if let Some(q) = open_quote(&line_out) {
+                        // shell_escape's single quotes are literal inside "…", where
+                        // `$(…)` still expands; inside '…' the escaped value's own
+                        // quotes close/reopen the string and leave it bare.
+                        return Err(AnvilError::Validation(format!(
+                            "{context}: placeholder {{{{{name}}}}} sits inside {q} quotes — \
+                             placeholders must be unquoted (the value is already shell-escaped)"
+                        )));
+                    }
+                    let value = values.get(name).ok_or_else(|| {
+                        AnvilError::Validation(format!(
+                            "{context}: undefined placeholder {{{{{name}}}}} — the bound config \
+                             section does not define `{name}` (undefined variables are an error, \
+                             never an empty string)"
+                        ))
+                    })?;
+                    line_out.push_str(&shell_escape(&scalar_str(context, name, value)?));
+                    rest = tail;
                 }
-                let value = values.get(name).ok_or_else(|| {
-                    AnvilError::Validation(format!(
-                        "{context}: undefined placeholder {{{{{name}}}}} — the bound config \
-                         section does not define `{name}` (undefined variables are an error, \
-                         never an empty string)"
-                    ))
-                })?;
-                out.push_str(&shell_escape(&scalar_str(context, name, value)?));
-                rest = &after[end + 2..];
-            }
-            _ => {
-                out.push_str("{{");
-                rest = after;
+                _ => {
+                    line_out.push_str("{{");
+                    rest = after;
+                }
             }
         }
+        line_out.push_str(rest);
+
+        let line_out_body = line_out.strip_suffix('\n').unwrap_or(&line_out);
+        if let Some(hd) = pending.front() {
+            // Inside a quoted heredoc, a substituted value containing a line
+            // matching the delimiter would close the heredoc early and inject
+            // shell commands on the following lines.
+            if line_out_body.split('\n').any(|l| hd.closes(l)) {
+                return Err(AnvilError::Validation(format!(
+                    "{context}: substituted value inside heredoc contains its closing \
+                     delimiter {:?}",
+                    hd.delim
+                )));
+            }
+        } else {
+            scan_heredocs(line_out_body, &mut pending);
+        }
+        out.push_str(&line_out);
     }
-    out.push_str(rest);
     Ok(out)
 }
 
@@ -961,17 +1091,18 @@ pub struct EnabledPlugin {
     pub declaration: Declaration,
 }
 
-/// Run `script` in a strict child `bash -euo pipefail` via stdin (single-quoted
-/// heredoc) so substituted secrets never appear in `/proc/<pid>/cmdline` argv,
-/// `set -e` works inside `if` conditions, and a stray `exit` stays inside the
-/// child process.
+/// Run `script` in a strict child `bash -euo pipefail` via a dedicated file
+/// descriptor (`/dev/fd/3`, with stdin isolated to `/dev/null`) so substituted
+/// secrets never appear in `/proc/<pid>/cmdline` argv, commands that read stdin
+/// cannot consume the remaining script lines, `set -e` works inside `if`
+/// conditions, and a stray `exit` stays inside the child process.
 fn wrap_strict_bash(script: &str) -> String {
     let mut delim = "__ANVIL_PLUGIN_SCRIPT__".to_string();
     while script.contains(&delim) {
         delim.push('_');
     }
     let body = script.trim_end_matches('\n');
-    format!("{{ bash -euo pipefail <<'{delim}'\n{body}\n{delim}\n}}")
+    format!("{{ bash -euo pipefail /dev/fd/3 </dev/null 3<<'{delim}'\n{body}\n{delim}\n}}")
 }
 
 fn wrap_subshell(script: &str) -> String {
@@ -1571,7 +1702,7 @@ mod tests {
         let probe = e.declaration.render_probe();
         let apply = e.declaration.render_apply();
         assert!(
-            probe.contains("bash -euo pipefail <<'")
+            probe.contains("bash -euo pipefail /dev/fd/3 </dev/null 3<<'")
                 && probe.contains("test -x /usr/bin/backup && grep -q '/srv/data' /etc/b.conf"),
             "{probe}"
         );
@@ -1904,7 +2035,9 @@ mod tests {
 
         assert_eq!(decl.commands.len(), 2);
         assert_eq!(decl.commands[0].describe, "install redis-server");
-        assert!(decl.commands[0].detect.contains("bash -euo pipefail <<'"));
+        assert!(decl.commands[0]
+            .detect
+            .contains("bash -euo pipefail /dev/fd/3 </dev/null 3<<'"));
         assert!(decl.commands[0]
             .converge
             .contains("apt-get install -y 'redis-server'"));
@@ -1915,8 +2048,12 @@ mod tests {
 
         let reload = decl.reload.as_ref().expect("reload guard");
         assert_eq!(reload.describe, "reload redis");
-        assert!(reload.validate.contains("bash -euo pipefail <<'"));
-        assert!(reload.reload.contains("bash -euo pipefail <<'"));
+        assert!(reload
+            .validate
+            .contains("bash -euo pipefail /dev/fd/3 </dev/null 3<<'"));
+        assert!(reload
+            .reload
+            .contains("bash -euo pipefail /dev/fd/3 </dev/null 3<<'"));
         assert!(reload.reload.contains("systemctl restart"));
         assert!(decl
             .after_revert
@@ -2185,6 +2322,11 @@ mod tests {
             (
                 "bak-path",
                 "[[files]]\npath = \"/etc/app.conf.anvil.bak\"\nsource = \"f\"\n",
+                ".anvil.bak",
+            ),
+            (
+                "bak-dir-path",
+                "[[files]]\npath = \"/etc/app.conf.anvil.bak/child\"\nsource = \"f\"\n",
                 ".anvil.bak",
             ),
             (
@@ -2564,7 +2706,8 @@ mod tests {
 
     #[test]
     fn validators_cover_edge_cases_for_paths_modes_owners_and_relative_files() {
-        // Target paths: control chars, empty/dot segments, bare /etc/pam.d.
+        // Target paths: control chars, empty/dot segments, bare /etc/pam.d,
+        // and any path segment ending with `.anvil.bak`.
         for bad in [
             "/etc/a\0b",
             "/etc/a\nb",
@@ -2572,10 +2715,14 @@ mod tests {
             "/etc//a",
             "/etc/./a",
             "/etc/pam.d",
+            "/etc/app.conf.anvil.bak",
+            "/etc/app.conf.anvil.bak/child",
+            "/etc/app.conf.anvil.bak/sub/child",
         ] {
             assert!(valid_target_path(bad).is_err(), "{bad:?}");
         }
         assert!(valid_target_path("/etc/pam.d-extra/foo").is_ok());
+        assert!(valid_target_path("/etc/app.anvil.bak.conf").is_ok());
 
         // Modes: 3 and 4 octal digits up to 0777 only.
         for ok in ["000", "644", "0644", "0777", "777"] {
@@ -2750,7 +2897,10 @@ mod tests {
             !wrapped.contains(" -c "),
             "must pass script via stdin, not -c argv: {wrapped}"
         );
-        assert!(wrapped.contains("bash -euo pipefail <<'"), "{wrapped}");
+        assert!(
+            wrapped.contains("bash -euo pipefail /dev/fd/3 </dev/null 3<<'"),
+            "{wrapped}"
+        );
         assert!(
             wrapped.contains("__ANVIL_PLUGIN_SCRIPT___"),
             "delimiter extended on collision: {wrapped}"
@@ -2770,5 +2920,279 @@ mod tests {
             crate::engine::parse_probe(&String::from_utf8_lossy(&out.stdout)),
             crate::engine::Verdict::Aligned
         ));
+    }
+
+    #[test]
+    fn strict_bash_isolates_stdin_from_script_body() {
+        // Commands reading stdin (e.g. `cat >/dev/null`) must not consume the
+        // remaining script lines and turn a failing check/validate into OK.
+        let stdin_draining_fail = "cat >/dev/null\nfalse\n";
+        let stdin_draining_ok = "cat >/dev/null\ntrue\n";
+
+        let probe_fail = sample_plugin(Some(stdin_draining_fail))
+            .enable(&values(&[("target", "t")]))
+            .unwrap()
+            .declaration
+            .render_probe();
+        let out = bash(&[], &probe_fail);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            matches!(
+                crate::engine::parse_probe(&String::from_utf8_lossy(&out.stdout)),
+                crate::engine::Verdict::Drifted(_)
+            ),
+            "stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+
+        let probe_ok = sample_plugin(Some(stdin_draining_ok))
+            .enable(&values(&[("target", "t")]))
+            .unwrap()
+            .declaration
+            .render_probe();
+        let out = bash(&[], &probe_ok);
+        assert!(matches!(
+            crate::engine::parse_probe(&String::from_utf8_lossy(&out.stdout)),
+            crate::engine::Verdict::Aligned
+        ));
+
+        // Declarative [[commands]] check and [reload] validate/reload must also
+        // isolate stdin and render valid probe/apply/rollback bash.
+        let base = tmp("stdin-iso");
+        make_declarative_plugin(
+            &base,
+            "stdin-iso",
+            r#"
+                name = "stdin-iso"
+                section = "stdin_iso"
+                [[commands]]
+                describe = "check draining stdin"
+                check = "cat >/dev/null\nfalse\n"
+                apply = "true"
+                [reload]
+                validate = "cat >/dev/null\nfalse\n"
+                reload = "cat >/dev/null\ntrue\n"
+            "#,
+        );
+        let d = discover(&base);
+        assert!(d.skipped.is_empty(), "skipped: {:?}", d.skipped);
+        let decl = d.plugins[0].enable(&Table::new()).unwrap().declaration;
+        for (kind, script) in [
+            ("probe", decl.render_probe()),
+            ("apply", decl.render_apply()),
+            ("rollback", decl.render_rollback()),
+        ] {
+            let out = bash(&["-n"], &script);
+            assert!(
+                out.status.success(),
+                "{kind} failed bash -n: {}\n---\n{script}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let probe_out = bash(&[], &decl.render_probe());
+        assert!(matches!(
+            crate::engine::parse_probe(&String::from_utf8_lossy(&probe_out.stdout)),
+            crate::engine::Verdict::Drifted(_)
+        ));
+        let val_out = bash(&[], &decl.reload.as_ref().unwrap().validate);
+        assert!(
+            !val_out.status.success(),
+            "validate reading stdin must still run `false` and fail"
+        );
+    }
+
+    #[test]
+    fn expanding_heredoc_placeholders_are_rejected_while_quoted_and_closed_work() {
+        let hostile = values(&[("v", "$(printf PWNED)")]);
+
+        // Unquoted (expanding) heredocs: bash expands `$(...)` even inside
+        // shell_escape's single quotes, so placeholders must be refused.
+        for (label, script) in [
+            ("basic <<EOF", "cat <<EOF\n{{v}}\nEOF\n"),
+            ("tab-strip <<-EOF", "cat <<-EOF\n\t{{v}}\n\tEOF\n"),
+            ("space after <<", "cat << EOF\n{{v}}\nEOF\n"),
+            ("tab after <<", "cat <<\tEOF\n{{v}}\nEOF\n"),
+            (
+                "tab terminator does not close <<EOF",
+                "cat <<EOF\n\tEOF\n{{v}}\nEOF\n",
+            ),
+            (
+                "space terminator does not close <<-EOF",
+                "cat <<-EOF\n  EOF\n{{v}}\n\tEOF\n",
+            ),
+            (
+                "mid-word hash before heredoc",
+                "echo foo#bar <<EOF\n{{v}}\nEOF\n",
+            ),
+            (
+                "escaped quote in double quotes",
+                "echo \"\\\"\" <<EOF\n{{v}}\nEOF\n",
+            ),
+            (
+                "backslash inside single quotes",
+                "echo '\\' <<EOF\n{{v}}\nEOF\n",
+            ),
+            (
+                "single-quoted << then real <<",
+                "echo '<<FAKE' <<EOF\n{{v}}\nEOF\n",
+            ),
+            (
+                "double-quoted << then real <<",
+                "echo \"<<FAKE\" <<EOF\n{{v}}\nEOF\n",
+            ),
+            (
+                "second heredoc on line is expanding",
+                "{ cat; cat <&4; } <<'A' 4<<B\n{{v}}\nA\n{{v}}\nB\n",
+            ),
+            (
+                "closed <<'E\\OF' followed by expanding heredoc",
+                "cat <<'E\\OF'\nhello\nE\\OF\ncat <<EXP\n{{v}}\nEXP\n",
+            ),
+            (
+                "closed <<'END MARK' followed by expanding heredoc",
+                "cat <<'END MARK'\nhello\nEND MARK\ncat <<EXP\n{{v}}\nEXP\n",
+            ),
+            (
+                "closed <<\\\\EOF followed by expanding heredoc",
+                "cat <<\\\\EOF\nhello\n\\EOF\ncat <<EXP\n{{v}}\nEXP\n",
+            ),
+        ] {
+            let err = substitute("plugin p apply.sh", script, &hostile)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("expanding heredoc") && err.contains("{{v}}"),
+                "{label}: {err}"
+            );
+        }
+
+        // Quoted heredocs do not expand command substitutions: verify both
+        // substitution and live bash execution with a hostile value.
+        for (label, script) in [
+            ("single-quoted", "cat <<'EOF'\n{{v}}\nEOF\n"),
+            ("double-quoted", "cat <<\"EOF\"\n{{v}}\nEOF\n"),
+            ("backslash-quoted", "cat <<\\EOF\n{{v}}\nEOF\n"),
+            (
+                "tab-stripped single-quoted",
+                "cat <<-'EOF'\n\t{{v}}\n\tEOF\n",
+            ),
+            (
+                "quoted delim with space",
+                "cat <<'END MARK'\n{{v}}\nEND MARK\n",
+            ),
+            (
+                "single-quoted delim with backslash",
+                "cat <<'E\\OF'\n{{v}}\nE\\OF\n",
+            ),
+            ("escaped backslash delim", "cat <<\\\\EOF\n{{v}}\n\\EOF\n"),
+        ] {
+            let rendered =
+                substitute("c", script, &hostile).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let out = bash(&[], &rendered);
+            assert!(
+                out.status.success(),
+                "{label}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !stdout.contains("PWNED\n") && stdout.contains("'$(printf PWNED)'"),
+                "{label}: hostile payload expanded! stdout={stdout:?}\nscript={rendered}"
+            );
+        }
+
+        // Quoted heredoc body with apostrophe is literal text, not a bash quote.
+        let ok = substitute("c", "cat <<'EOF'\nit's {{v}}\nEOF\n", &hostile).unwrap();
+        assert!(ok.contains("it's '$(printf PWNED)'"), "{ok}");
+
+        // Value that injects the heredoc's own closing delimiter inside a quoted
+        // heredoc would terminate it early and execute trailing lines: refused.
+        let break_vals = values(&[("v", "x\nEOF\nprintf PWNED #")]);
+        let err = substitute("c", "cat <<'EOF'\n{{v}}\nEOF\n", &break_vals)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("closing delimiter"), "{err}");
+
+        // Closed heredocs (both <<EOF and <<-EOF with tab-indented terminator),
+        // comments, here-strings, quoted/escaped `<<`, and redirections after the
+        // delimiter all allow normal `{{v}}` substitution on following lines.
+        let plain = values(&[("v", "ok")]);
+        for (label, script, expected) in [
+            (
+                "after closed <<EOF",
+                "cat <<EOF\nhello\nEOF\necho {{v}}\n",
+                "cat <<EOF\nhello\nEOF\necho 'ok'\n",
+            ),
+            (
+                "after closed <<-EOF",
+                "cat <<-EOF\n\thello\n\tEOF\necho {{v}}\n",
+                "cat <<-EOF\n\thello\n\tEOF\necho 'ok'\n",
+            ),
+            (
+                "after <<EOF with redirect",
+                "cat <<EOF >/dev/null\nhello\nEOF\necho {{v}}\n",
+                "cat <<EOF >/dev/null\nhello\nEOF\necho 'ok'\n",
+            ),
+            (
+                "after <<'EOF' with redirect",
+                "cat <<'EOF' >/dev/null\n{{v}}\nEOF\necho {{v}}\n",
+                "cat <<'EOF' >/dev/null\n'ok'\nEOF\necho 'ok'\n",
+            ),
+            (
+                "after <<\"EOF\" with redirect",
+                "cat <<\"EOF\" >/dev/null\n{{v}}\nEOF\necho {{v}}\n",
+                "cat <<\"EOF\" >/dev/null\n'ok'\nEOF\necho 'ok'\n",
+            ),
+            (
+                "after <<\\EOF with redirect",
+                "cat <<\\EOF >/dev/null\n{{v}}\nEOF\necho {{v}}\n",
+                "cat <<\\EOF >/dev/null\n'ok'\nEOF\necho 'ok'\n",
+            ),
+            (
+                "two quoted heredocs on one line",
+                "{ cat; cat <&4; } <<'A' 4<<'B'\n{{v}}\nA\n{{v}}\nB\necho {{v}}\n",
+                "{ cat; cat <&4; } <<'A' 4<<'B'\n'ok'\nA\n'ok'\nB\necho 'ok'\n",
+            ),
+            (
+                "here-string <<<",
+                "grep ok <<< {{v}}\necho {{v}}\n",
+                "grep ok <<< 'ok'\necho 'ok'\n",
+            ),
+            (
+                "input redirect <",
+                "cat < /dev/null\necho {{v}}\n",
+                "cat < /dev/null\necho 'ok'\n",
+            ),
+            (
+                "comment at line start",
+                "# cat <<EOF\necho {{v}}\n",
+                "# cat <<EOF\necho 'ok'\n",
+            ),
+            (
+                "comment after space",
+                "echo hi # <<EOF\necho {{v}}\n",
+                "echo hi # <<EOF\necho 'ok'\n",
+            ),
+            (
+                "quoted and escaped <<",
+                "echo '<<EOF'\necho \"<<EOF\"\necho \\<<EOF\necho {{v}}\n",
+                "echo '<<EOF'\necho \"<<EOF\"\necho \\<<EOF\necho 'ok'\n",
+            ),
+            (
+                "bare << at EOL",
+                "echo <<\necho {{v}}\n",
+                "echo <<\necho 'ok'\n",
+            ),
+        ] {
+            assert_eq!(
+                substitute("c", script, &plain).unwrap_or_else(|e| panic!("{label}: {e}")),
+                expected,
+                "{label}"
+            );
+        }
     }
 }
