@@ -6986,3 +6986,611 @@ fn rollback_of_an_item_of_the_login_account_is_refused() {
         );
     }
 }
+
+#[test]
+fn plugin_dir_discovers_lists_diffs_applies_and_rolls_back_declarative_plugin() {
+    let xdg = config_home("plugin-dir-e2e");
+    let extra = tmpdir().join("repo-plugins");
+    let pdir = extra.join("redis-local");
+    std::fs::create_dir_all(&pdir).unwrap();
+    set_mode(&extra, 0o755);
+    set_mode(&pdir, 0o755);
+    write_secure(
+        &pdir.join("plugin.toml"),
+        r#"
+            name = "redis-local"
+            description = "local redis cache"
+            section = "redis_local"
+            after = ["sshd"]
+
+            [[files]]
+            path = "/etc/redis/anvil.conf"
+            template = "redis.conf.tmpl"
+            mode = "0640"
+            owner = "redis:redis"
+
+            [[commands]]
+            describe = "install redis-server"
+            check = "dpkg -s redis-server >/dev/null 2>&1"
+            apply = "apt-get install -y {{pkg}}"
+
+            [reload]
+            describe = "reload redis"
+            validate = "redis-server --test-memory 1"
+            reload = "systemctl restart redis-server"
+        "#,
+    );
+    write_secure(&pdir.join("redis.conf.tmpl"), "bind {{bind}}\n");
+    write_secure(&pdir.join("rollback.sh"), "systemctl stop redis-server\n");
+
+    let extra_s = extra.to_str().unwrap();
+
+    // 1. `plugins list --plugin-dir` (human + JSON)
+    let list_human = anvil_with_home(&xdg, &["plugins", "list", "--plugin-dir", extra_s]);
+    assert!(
+        list_human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list_human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&list_human.stdout);
+    assert!(stdout.contains(extra_s), "{stdout}");
+    assert!(stdout.contains("redis-local"), "{stdout}");
+    assert!(stdout.contains("section=redis_local"), "{stdout}");
+
+    let list_json = anvil_with_home(
+        &xdg,
+        &[
+            "plugins",
+            "list",
+            "--plugin-dir",
+            extra_s,
+            "--output",
+            "json",
+        ],
+    );
+    assert!(list_json.status.success());
+    let arr: serde_json::Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    let p = arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "redis-local")
+        .expect("redis-local in json");
+    assert_eq!(p["status"], "valid");
+    assert_eq!(p["files"], 1);
+    assert_eq!(p["commands"], 1);
+    assert_eq!(p["has_reload"], true);
+    assert_eq!(p["has_rollback"], true);
+    assert_eq!(p["local"], false);
+
+    // 2. Config enabling `[redis_local]`
+    let cfg = xdg.join("harden.toml");
+    write_secure(
+        &cfg,
+        r#"
+            [host]
+            address = "10.0.0.1"
+            user = "admin"
+            [sshd]
+            [redis_local]
+            bind = "127.0.0.1"
+            pkg = "redis-server"
+        "#,
+    );
+    let cfg_s = cfg.to_str().unwrap();
+
+    // 3. `validate --plugin-dir`
+    let val = anvil_with_home(&xdg, &["validate", "--plugin-dir", extra_s, "-c", cfg_s]);
+    assert!(
+        val.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+    let val_out = String::from_utf8_lossy(&val.stdout);
+    assert!(val_out.contains("sshd -> plugin::redis-local"), "{val_out}");
+
+    // 4. `apply --dry-run` with `--plugin-dir` placed BEFORE the subcommand (global flag)
+    let apply = anvil_with_home(
+        &xdg,
+        &["--plugin-dir", extra_s, "apply", "--dry-run", "-c", cfg_s],
+    );
+    assert!(
+        apply.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let apply_out = String::from_utf8_lossy(&apply.stdout);
+    assert!(
+        apply_out.contains("module: plugin::redis-local"),
+        "{apply_out}"
+    );
+    assert!(apply_out.contains("/etc/redis/anvil.conf"), "{apply_out}");
+    assert!(
+        apply_out.contains("apt-get install -y 'redis-server'"),
+        "{apply_out}"
+    );
+    assert!(
+        apply_out.contains("guarded reload: reload redis"),
+        "{apply_out}"
+    );
+
+    // 5. `rollback --dry-run --plugin-dir` includes file restore, rollback.sh, and reload
+    let rb = anvil_with_home(
+        &xdg,
+        &[
+            "rollback",
+            "--dry-run",
+            "--plugin-dir",
+            extra_s,
+            "--only",
+            "plugin::redis-local",
+            "-c",
+            cfg_s,
+        ],
+    );
+    assert!(
+        rb.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    let rb_out = String::from_utf8_lossy(&rb.stdout);
+    assert!(
+        rb_out.contains("rollback: /etc/redis/anvil.conf"),
+        "{rb_out}"
+    );
+    assert!(rb_out.contains("systemctl stop redis-server"), "{rb_out}");
+    assert!(
+        rb_out.contains("reload with the restored config: reload redis"),
+        "{rb_out}"
+    );
+
+    // 6. `diff --plugin-dir` produces a real unified diff for the plugin's ManagedFile
+    let diff = Command::new(bin())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("PATH", fake_ssh("plugin-diff", "exit 0"))
+        .env("FAKE_DIFF_ABSENT", "1")
+        .args([
+            "diff",
+            "--plugin-dir",
+            extra_s,
+            "--only",
+            "plugin::redis-local",
+            "--output",
+            "json",
+            "-c",
+            cfg_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        diff.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let diff_v: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    let files = diff_v[0]["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1, "{diff_v}");
+    assert_eq!(files[0]["module"], "plugin::redis-local");
+    assert_eq!(files[0]["path"], "/etc/redis/anvil.conf");
+    assert_eq!(files[0]["change"], "create");
+    assert!(
+        files[0]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+bind 127.0.0.1"),
+        "{files:?}"
+    );
+}
+
+#[test]
+fn missing_explicit_plugin_dir_fails_loudly() {
+    let xdg = config_home("plugin-dir-missing");
+    let missing = xdg.join("does-not-exist");
+    let missing_s = missing.to_str().unwrap();
+
+    let list = anvil_with_home(&xdg, &["plugins", "list", "--plugin-dir", missing_s]);
+    assert_eq!(list.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&list.stderr);
+    assert!(stderr.contains("--plugin-dir"), "{stderr}");
+
+    let cfg = one_host_cfg(&xdg, "harden.toml");
+    let val = anvil_with_home(
+        &xdg,
+        &[
+            "validate",
+            "--plugin-dir",
+            missing_s,
+            "-c",
+            cfg.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(val.status.code(), Some(1));
+    let val_err = String::from_utf8_lossy(&val.stderr);
+    assert!(val_err.contains("--plugin-dir"), "{val_err}");
+}
+
+#[test]
+fn explicit_plugin_dir_takes_precedence_over_default_plugins_dir() {
+    let xdg = config_home("plugin-dir-precedence");
+    // Put `demo` in XDG default plugins dir.
+    make_plugin(
+        &xdg,
+        "demo",
+        "name = \"demo\"\nsection = \"demo_cfg\"\n",
+        "echo from-xdg\n",
+        None,
+    );
+    // Put another `demo` in explicit --plugin-dir.
+    let extra = tmpdir().join("override-plugins");
+    let pdir = extra.join("demo");
+    std::fs::create_dir_all(&pdir).unwrap();
+    set_mode(&extra, 0o755);
+    set_mode(&pdir, 0o755);
+    write_secure(
+        &pdir.join("plugin.toml"),
+        "name = \"demo\"\nsection = \"demo_cfg\"\n",
+    );
+    write_secure(&pdir.join("apply.sh"), "echo from-extra\n");
+
+    let cfg = xdg.join("harden.toml");
+    write_secure(
+        &cfg,
+        "[host]\naddress = \"10.0.0.1\"\nuser = \"admin\"\n[demo_cfg]\n",
+    );
+    let dry = anvil_with_home(
+        &xdg,
+        &[
+            "apply",
+            "--dry-run",
+            "--plugin-dir",
+            extra.to_str().unwrap(),
+            "-c",
+            cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(dry.status.success());
+    let stdout = String::from_utf8_lossy(&dry.stdout);
+    let stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(stdout.contains("from-extra"), "{stdout}");
+    assert!(!stdout.contains("from-xdg"), "{stdout}");
+    assert!(stderr.contains("already defined"), "{stderr}");
+}
+
+#[test]
+fn plugin_example_validates_diffs_and_renders_clean_scripts() {
+    // Copy examples/plugin-redis into a clean temp dir with explicit 0755/0644
+    // modes so a group-writable checkout umask (0002) never flakes the trust check.
+    let src = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/plugin-redis"
+    ));
+    let xdg = config_home("plugin-example");
+    let work = tmpdir().join("plugin-redis-copy");
+    let pdir = work.join("plugins").join("redis-local");
+    std::fs::create_dir_all(&pdir).unwrap();
+    set_mode(&work, 0o755);
+    set_mode(&work.join("plugins"), 0o755);
+    set_mode(&pdir, 0o755);
+
+    let cfg = work.join("server.toml");
+    write_secure(
+        &cfg,
+        &std::fs::read_to_string(src.join("server.toml")).unwrap(),
+    );
+    for file in ["plugin.toml", "redis.conf.tmpl", "rollback.sh"] {
+        let body = std::fs::read_to_string(src.join("plugins/redis-local").join(file)).unwrap();
+        write_secure(&pdir.join(file), &body);
+    }
+
+    let plugins_dir = work.join("plugins");
+    let pdir_s = plugins_dir.to_str().unwrap();
+    let cfg_s = cfg.to_str().unwrap();
+
+    let list = anvil_with_home(
+        &xdg,
+        &[
+            "plugins",
+            "list",
+            "--plugin-dir",
+            pdir_s,
+            "--output",
+            "json",
+        ],
+    );
+    assert!(list.status.success());
+    let arr: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let p = arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "redis-local")
+        .expect("redis-local discovered");
+    assert_eq!(p["status"], "valid");
+    assert_eq!(p["files"], 1);
+    assert_eq!(p["commands"], 2);
+    assert_eq!(p["has_reload"], true);
+    assert_eq!(p["has_rollback"], true);
+
+    let val = anvil_with_home(&xdg, &["validate", "--plugin-dir", pdir_s, "-c", cfg_s]);
+    assert!(
+        val.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+    let val_out = String::from_utf8_lossy(&val.stdout);
+    assert!(
+        val_out.contains("plugin::redis-local -> updates"),
+        "{val_out}"
+    );
+
+    let diff = Command::new(bin())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("PATH", fake_ssh("plugin-example-diff", "exit 0"))
+        .env("FAKE_DIFF_ABSENT", "1")
+        .args([
+            "diff",
+            "--plugin-dir",
+            pdir_s,
+            "--only",
+            "plugin::redis-local",
+            "--output",
+            "json",
+            "-c",
+            cfg_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        diff.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let diff_v: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    let body = diff_v[0]["files"][0]["diff"].as_str().unwrap();
+    assert!(body.contains("+bind 127.0.0.1"), "{body}");
+    assert!(body.contains("+maxmemory 256mb"), "{body}");
+
+    for sub in ["apply", "rollback"] {
+        let out = anvil_with_home(
+            &xdg,
+            &[
+                sub,
+                "--dry-run",
+                "--plugin-dir",
+                pdir_s,
+                "--only",
+                "plugin::redis-local",
+                "-c",
+                cfg_s,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{sub} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("--test-memory"),
+            "{sub} must not use broken --test-memory validator:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("include /etc/redis/anvil.conf"),
+            "{sub} missing redis.conf include handling:\n{stdout}"
+        );
+        if sub == "rollback" {
+            assert!(
+                stdout.contains("grep -vxF"),
+                "rollback must strip anvil include from redis.conf:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("systemctl stop redis-server"),
+                "rollback must stop redis-server:\n{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn declarative_plugin_secrets_are_redacted_in_diff_dry_run_and_check_hints_keep_plugin_dir() {
+    let xdg = config_home("plugin-secret-diff");
+    let extra = tmpdir().join("sec-plugins");
+    let pdir = extra.join("secret-app");
+    std::fs::create_dir_all(&pdir).unwrap();
+    set_mode(&extra, 0o755);
+    set_mode(&pdir, 0o755);
+    write_secure(
+        &pdir.join("plugin.toml"),
+        r#"
+            name = "secret-app"
+            section = "secret_app"
+            secrets = ["api_key"]
+
+            [[files]]
+            path = "/etc/secret-app.conf"
+            template = "app.conf.tmpl"
+            mode = "0600"
+            owner = "root:root"
+        "#,
+    );
+    write_secure(&pdir.join("app.conf.tmpl"), "key={{api_key}}\n");
+
+    let cfg = xdg.join("harden.toml");
+    let secret = "SUPERSECRET-TOKEN-42";
+    write_secure(
+        &cfg,
+        &format!(
+            "[host]\naddress = \"10.0.0.1\"\nuser = \"admin\"\n[secret_app]\napi_key = \"{secret}\"\n"
+        ),
+    );
+    let extra_s = extra.to_str().unwrap();
+    let cfg_s = cfg.to_str().unwrap();
+    let b64_payload = base64_encode(&format!("key={secret}\n"));
+
+    // 1. `diff` (human and JSON) must redact secrets from file templates.
+    for (label, extra_args) in [("human", &[][..]), ("json", &["--output", "json"][..])] {
+        let mut args = vec!["diff", "--plugin-dir", extra_s, "-c", cfg_s];
+        args.extend_from_slice(extra_args);
+        let out = Command::new(bin())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("PATH", fake_ssh(&format!("psec-diff-{label}"), "exit 0"))
+            .env("FAKE_DIFF_ABSENT", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains(secret), "{label} leaked secret: {stdout}");
+        assert!(
+            stdout.contains("<redacted>"),
+            "{label} missing redaction marker: {stdout}"
+        );
+    }
+
+    // 2. `apply --dry-run` (human and JSON) must redact base64-embedded secret files.
+    for (label, extra_args) in [("human", &[][..]), ("json", &["--output", "json"][..])] {
+        let mut args = vec!["apply", "--dry-run", "--plugin-dir", extra_s, "-c", cfg_s];
+        args.extend_from_slice(extra_args);
+        let out = anvil_with_home(&xdg, &args);
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(secret),
+            "{label} leaked raw secret: {stdout}"
+        );
+        assert!(
+            !stdout.contains(&b64_payload),
+            "{label} leaked base64 secret: {stdout}"
+        );
+        assert!(
+            stdout.contains("<redacted>"),
+            "{label} missing redaction marker: {stdout}"
+        );
+    }
+
+    // 3. `check --plugin-dir` printed diff hint must include `--plugin-dir` so running it works.
+    let check = Command::new(bin())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env(
+            "PATH",
+            fake_ssh(
+                "psec-check-hint",
+                "printf 'DRIFTED: /etc/secret-app.conf missing\\n'; exit 0",
+            ),
+        )
+        .args(["check", "--plugin-dir", extra_s, "-c", cfg_s])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(3));
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check_out.contains(&format!("--plugin-dir '{extra_s}'")),
+        "check diff hint must preserve --plugin-dir: {check_out}"
+    );
+}
+
+#[test]
+fn declarative_plugin_multiline_secrets_are_redacted_in_diff() {
+    let xdg = config_home("plugin-multiline-secret-diff");
+    let extra = tmpdir().join("mlsec-plugins");
+    let pdir = extra.join("pem-app");
+    std::fs::create_dir_all(&pdir).unwrap();
+    set_mode(&extra, 0o755);
+    set_mode(&pdir, 0o755);
+    write_secure(
+        &pdir.join("plugin.toml"),
+        r#"
+            name = "pem-app"
+            section = "pem_app"
+            secrets = ["tls_key"]
+            multiline = ["tls_key"]
+
+            [[files]]
+            path = "/etc/pem-app.key"
+            template = "key.tmpl"
+            mode = "0600"
+            owner = "root:root"
+        "#,
+    );
+    write_secure(&pdir.join("key.tmpl"), "header=1\n{{tls_key}}\nfooter=2\n");
+
+    let cfg = xdg.join("harden.toml");
+    let line1 = "MULTILINE-SECRET-LINE-1";
+    let line2 = "MULTILINE-SECRET-LINE-2";
+    write_secure(
+        &cfg,
+        &format!(
+            "[host]\naddress = \"10.0.0.1\"\nuser = \"admin\"\n[pem_app]\ntls_key = \"\"\"\n{line1}\n{line2}\"\"\"\n"
+        ),
+    );
+    let extra_s = extra.to_str().unwrap();
+    let cfg_s = cfg.to_str().unwrap();
+
+    for (label, extra_args) in [("human", &[][..]), ("json", &["--output", "json"][..])] {
+        let mut args = vec!["diff", "--plugin-dir", extra_s, "-c", cfg_s];
+        args.extend_from_slice(extra_args);
+        let out = Command::new(bin())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("PATH", fake_ssh(&format!("pmlsec-diff-{label}"), "exit 0"))
+            .env("FAKE_DIFF_ABSENT", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(line1),
+            "{label} leaked multiline secret line 1: {stdout}"
+        );
+        assert!(
+            !stdout.contains(line2),
+            "{label} leaked multiline secret line 2: {stdout}"
+        );
+        assert!(
+            stdout.contains("<redacted>"),
+            "{label} missing redaction marker: {stdout}"
+        );
+        if label == "json" {
+            let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let file = &v[0]["files"][0];
+            assert_eq!(file["change"], "create", "{v}");
+            let diff = file["diff"].as_str().unwrap();
+            assert!(diff.contains("+<redacted>\n"), "{diff}");
+            assert!(!diff.contains(line1), "{diff}");
+            assert!(!diff.contains(line2), "{diff}");
+        }
+    }
+}
+
+fn base64_encode(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}

@@ -553,35 +553,22 @@ impl Declaration {
     /// `script` with every registered secret masked, for display: escaped
     /// twice (a generator printing escaped lines), once, then raw — each also
     /// inside a larger escaped string, so the surrounding quotes are not needed.
-    /// Every byte any form matches in `script` is hidden, and each hidden run
-    /// becomes one `<redacted>`: a secret that overlaps or contains another
-    /// never leaves part of either visible, whatever the order (#58).
+    /// Any base64 payload of a static [`ManagedFile`] whose content carries a
+    /// registered secret is masked as well so dry-run scripts never expose a
+    /// decodable copy. Every byte any form matches in `script` is hidden, and
+    /// each hidden run becomes one `<redacted>`: a secret that overlaps or
+    /// contains another never leaves part of either visible, whatever the order
+    /// (#58).
     pub fn redact(&self, script: &str) -> String {
-        let inner = |e: String| e[1..e.len() - 1].to_string();
-        let mut hide = vec![false; script.len()];
-        for v in &self.secrets {
-            for f in [
-                inner(shell_escape(&shell_escape(v))),
-                inner(shell_escape(v)),
-                v.clone(),
-            ] {
-                // Every start, not `match_indices`: it skips overlapping matches.
-                for (i, _) in script.char_indices() {
-                    if script[i..].starts_with(f.as_str()) {
-                        hide[i..i + f.len()].fill(true);
-                    }
+        let mut literals: Vec<String> = Vec::new();
+        for f in self.whole().files {
+            if let Some(content) = f.static_content() {
+                if redact_text(&self.secrets, content) != content {
+                    literals.push(b64(content));
                 }
             }
         }
-        let mut out = String::new();
-        for (i, c) in script.char_indices() {
-            if !hide[i] {
-                out.push(c);
-            } else if i == 0 || !hide[i - 1] {
-                out.push_str("<redacted>");
-            }
-        }
-        out
+        redact_text_with_literals(&self.secrets, &literals, script)
     }
 
     /// See [`Declaration::rollback_not_stored`].
@@ -616,6 +603,46 @@ impl Declaration {
         self.runs_locally = true;
         self
     }
+}
+
+/// Mask every registered secret in `text` (double-escaped, single-escaped, and
+/// raw forms), collapsing overlapping matches into a single `<redacted>`.
+pub(crate) fn redact_text(secrets: &[String], text: &str) -> String {
+    redact_text_with_literals(secrets, &[], text)
+}
+
+fn redact_text_with_literals(secrets: &[String], literals: &[String], text: &str) -> String {
+    let inner = |e: String| e[1..e.len() - 1].to_string();
+    let mut hide = vec![false; text.len()];
+    let mut mark = |needle: &str| {
+        // Every start, not `match_indices`: it skips overlapping matches.
+        for (i, _) in text.char_indices() {
+            if text[i..].starts_with(needle) {
+                hide[i..i + needle.len()].fill(true);
+            }
+        }
+    };
+    for v in secrets {
+        for f in [
+            inner(shell_escape(&shell_escape(v))),
+            inner(shell_escape(v)),
+            v.clone(),
+        ] {
+            mark(&f);
+        }
+    }
+    for lit in literals {
+        mark(lit);
+    }
+    let mut out = String::new();
+    for (i, c) in text.char_indices() {
+        if !hide[i] {
+            out.push(c);
+        } else if i == 0 || !hide[i - 1] {
+            out.push_str("<redacted>");
+        }
+    }
+    out
 }
 
 // --- Typed results (R16, R98) ----------------------------------------------
@@ -1963,6 +1990,47 @@ mod tests {
         // Overlapping occurrences of one secret (#58 review).
         let d = sample().secret("abcdabcd");
         assert_eq!(d.redact("x abcdabcdabcd y"), "x <redacted> y");
+    }
+
+    #[test]
+    fn redact_masks_base64_encoded_static_file_containing_a_secret() {
+        let secret = "TOPSECRET-VAL-99";
+        let secret_body = format!("api_key={secret}\n");
+        let public_body = "bind=127.0.0.1\n";
+        let d = Declaration::new("demo")
+            .file(ManagedFile::new(
+                "/etc/secret.conf",
+                &secret_body,
+                "0600",
+                "root:root",
+            ))
+            .file(ManagedFile::new(
+                "/etc/public.conf",
+                public_body,
+                "0644",
+                "root:root",
+            ))
+            .secret(secret);
+        let secret_b64 = b64(&secret_body);
+        let public_b64 = b64(public_body);
+
+        for script in [d.render_apply(), d.render_probe()] {
+            assert!(script.contains(&secret_b64), "raw script embeds real bytes");
+            let shown = d.redact(&script);
+            assert!(
+                !shown.contains(&secret_b64),
+                "base64 payload carrying secret must be redacted: {shown}"
+            );
+            assert!(!shown.contains(secret), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+            assert!(
+                shown.contains(&public_b64),
+                "non-secret static file payload stays visible: {shown}"
+            );
+        }
+        // Boundary positions: secret at the very end (and alone) still collapses once.
+        assert_eq!(d.redact(&format!("key={secret}")), "key=<redacted>");
+        assert_eq!(d.redact(secret), "<redacted>");
     }
 
     #[test]

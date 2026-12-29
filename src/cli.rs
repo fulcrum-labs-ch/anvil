@@ -183,6 +183,10 @@ const DEFAULT_CONFIG: &str = "harden.toml";
     about = "Fulcrum Anvil — declarative Linux server hardening"
 )]
 pub struct Cli {
+    /// Extra plugin directory to search (repeatable; takes precedence over
+    /// ~/.config/anvil/plugins and enforces the same trust checks).
+    #[arg(long = "plugin-dir", global = true, value_name = "DIR")]
+    pub plugin_dir: Vec<PathBuf>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -528,32 +532,55 @@ pub fn run() -> Result<i32> {
 }
 
 fn dispatch(cli: Cli) -> Result<i32> {
+    let plugin_dirs = cli.plugin_dir;
     match cli.command {
-        Commands::Validate(a) => cmd_validate(&a.config),
+        Commands::Validate(a) => cmd_validate(&a.config, &plugin_dirs),
         Commands::Init(a) => cmd_init(a),
-        Commands::Apply(a) => cmd_apply(a),
-        Commands::Check(a) => cmd_check(a),
+        Commands::Apply(a) => cmd_apply(a, &plugin_dirs),
+        Commands::Check(a) => cmd_check(a, &plugin_dirs),
         Commands::Profiles(a) => cmd_profiles(a),
-        Commands::Diff(a) => cmd_diff(a),
-        Commands::Rollback(a) => cmd_rollback(a),
-        Commands::Status(a) => cmd_status(a),
-        Commands::Score(a) => cmd_score(a),
-        Commands::Report(a) => cmd_report(a),
-        Commands::Doctor(a) => cmd_doctor(a),
-        Commands::Plugins(a) => cmd_plugins(a),
+        Commands::Diff(a) => cmd_diff(a, &plugin_dirs),
+        Commands::Rollback(a) => cmd_rollback(a, &plugin_dirs),
+        Commands::Status(a) => cmd_status(a, &plugin_dirs),
+        Commands::Score(a) => cmd_score(a, &plugin_dirs),
+        Commands::Report(a) => cmd_report(a, &plugin_dirs),
+        Commands::Doctor(a) => cmd_doctor(a, &plugin_dirs),
+        Commands::Plugins(a) => cmd_plugins(a, &plugin_dirs),
     }
 }
 
+/// Build the ordered list of plugin search directories: explicit `--plugin-dir`
+/// paths first (each must exist and be readable so typos fail loudly), followed
+/// by the user's default plugin directory when an absolute config home exists.
+fn resolve_plugin_dirs(extra: &[PathBuf]) -> crate::error::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::with_capacity(extra.len() + 1);
+    for dir in extra {
+        std::fs::read_dir(dir).map_err(|e| {
+            AnvilError::Usage(format!(
+                "--plugin-dir {}: must be an existing readable directory ({e})",
+                dir.display()
+            ))
+        })?;
+        dirs.push(dir.clone());
+    }
+    if let Some(default) = plugin::default_plugins_dir() {
+        dirs.push(default);
+    }
+    Ok(dirs)
+}
+
 /// Load + validate a config, returning it together with the enabled plugins.
-/// Plugins are discovered from the default plugin directory, their
-/// bound sections are extracted during load, and each enabled plugin's
-/// scripts are substituted into a ready [`plugin::EnabledPlugin`]. Skipped
-/// (malformed/insecure) plugins are warned about on stderr — discovery never
-/// aborts (R93).
-fn load_config(path: &PathBuf) -> Result<(Config, Vec<plugin::EnabledPlugin>)> {
-    let discovery = plugin::default_plugins_dir()
-        .map(|d| plugin::discover(&d))
-        .unwrap_or_default();
+/// Plugins are discovered from any `--plugin-dir` directories followed by the
+/// default plugin directory, their bound sections are extracted during load,
+/// and each enabled plugin's scripts/templates are substituted into a ready
+/// [`plugin::EnabledPlugin`]. Skipped (malformed/insecure) plugins are warned
+/// about on stderr — discovery never aborts (R93).
+fn load_config(
+    path: &PathBuf,
+    plugin_dirs: &[PathBuf],
+) -> Result<(Config, Vec<plugin::EnabledPlugin>)> {
+    let dirs = resolve_plugin_dirs(plugin_dirs)?;
+    let discovery = plugin::discover_dirs(&dirs);
     warn_skipped(&discovery.skipped);
     let sections: Vec<String> = discovery
         .plugins
@@ -591,8 +618,8 @@ fn warn_skipped(skipped: &[plugin::SkippedPlugin]) {
     }
 }
 
-fn cmd_validate(path: &PathBuf) -> Result<i32> {
-    match load_config(path) {
+fn cmd_validate(path: &PathBuf, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    match load_config(path, plugin_dirs) {
         Ok((cfg, plugins)) => {
             // Building the plan also enforces ordering safety.
             let plan = Plan::build_with_plugins(&cfg, &plugins)?;
@@ -700,13 +727,20 @@ fn cmd_profiles(args: ProfilesArgs) -> Result<i32> {
 
 // --- plugins --------------------------------------------------------
 
-fn cmd_plugins(args: PluginsArgs) -> Result<i32> {
+fn cmd_plugins(args: PluginsArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
     match args.command {
         PluginsCmd::List(a) => {
-            let dir = plugin::default_plugins_dir();
-            let d = dir.as_deref().map(plugin::discover).unwrap_or_default();
+            let dirs = resolve_plugin_dirs(plugin_dirs)?;
+            let d = plugin::discover_dirs(&dirs);
             if a.output == OutputFormat::Human {
-                println!("plugins directory: {}", shown_dir(dir.as_deref()));
+                if plugin_dirs.is_empty() {
+                    let default = plugin::default_plugins_dir();
+                    println!("plugins directory: {}", shown_dir(default.as_deref()));
+                } else {
+                    for dir in &dirs {
+                        println!("plugins directory: {}", dir.display());
+                    }
+                }
                 if d.plugins.is_empty() && d.skipped.is_empty() {
                     println!("  (no plugins discovered)");
                 }
@@ -755,6 +789,11 @@ fn cmd_plugins(args: PluginsArgs) -> Result<i32> {
                             "order": p.order,
                             "before": p.before,
                             "after": p.after,
+                            "files": p.files.len(),
+                            "commands": p.commands.len(),
+                            "has_reload": p.reload.is_some(),
+                            "has_rollback": p.rollback_sh.is_some(),
+                            "local": p.local,
                             "path": p.dir.display().to_string(),
                         })
                     })
@@ -1500,8 +1539,8 @@ fn apply_host(
     }
 }
 
-fn cmd_apply(args: ApplyArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_apply(args: ApplyArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
     // The firewall-after-sshd edge (R56) lives only in ordering, so
@@ -1581,7 +1620,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
     let timeout = args.timeout.map(Duration::from_secs);
     // Every host's registry first (#39): the apps to remove are decided once,
     // for all hosts, before anything changes.
-    let in_config = InConfig::of(&plan, &args.config);
+    let in_config = InConfig::of(&plan, &args.config, plugin_dirs);
     // At a terminal, the plan comes first (#52): one read-only probe pass
     // over the selection, shown before the one question. `--yes` skips it,
     // and without a terminal nothing is asked or probed twice.
@@ -1620,7 +1659,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<i32> {
                     h.recorded.as_ref(),
                     &installs,
                     &diffable,
-                    &diff_target(&args.config, &h.host),
+                    &diff_target(&args.config, &h.host, plugin_dirs),
                 )
             })
             .collect();
@@ -2184,10 +2223,11 @@ struct InConfig<'a> {
     /// Per module in the order that declares items, their keys (#51).
     items: BTreeMap<String, BTreeSet<String>>,
     config: &'a Path,
+    plugin_dirs: &'a [PathBuf],
 }
 
 impl<'a> InConfig<'a> {
-    fn of(plan: &'a Plan, config: &'a Path) -> Self {
+    fn of(plan: &'a Plan, config: &'a Path, plugin_dirs: &'a [PathBuf]) -> Self {
         let items = plan
             .modules
             .iter()
@@ -2206,6 +2246,7 @@ impl<'a> InConfig<'a> {
             order: &plan.order,
             items,
             config,
+            plugin_dirs,
         }
     }
 }
@@ -2227,11 +2268,7 @@ fn read_registry(
     cfg: &InConfig,
     timeout: Option<Duration>,
 ) -> std::result::Result<(Vec<Left>, BTreeSet<String>), String> {
-    let target = format!(
-        " -c {} --host {}",
-        crate::escape::shell_escape(&cfg.config.to_string_lossy()),
-        crate::escape::shell_escape(&host.address)
-    );
+    let target = diff_target(cfg.config, &host.address, cfg.plugin_dirs);
     match exec_script(host, &registry::render_list(), false, timeout) {
         Ok(out) if registry::completed(out.success(), &out.stdout) => {
             let listing = registry::parse_listing(&out.stdout);
@@ -2322,11 +2359,22 @@ fn diffable<'a>(modules: &[&'a dyn Module]) -> BTreeSet<&'a str> {
         .collect()
 }
 
-/// ` -c <config> --host <host>`, escaped: makes a suggested command act on
-/// what was inspected.
-fn diff_target(config: &Path, host: &str) -> String {
+/// Ordered, shell-escaped ` --plugin-dir <dir>` flags for generated commands.
+fn plugin_dir_flags(plugin_dirs: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for dir in plugin_dirs {
+        out.push_str(" --plugin-dir ");
+        out.push_str(&crate::escape::shell_escape(&dir.to_string_lossy()));
+    }
+    out
+}
+
+/// `[ --plugin-dir <dir>...] -c <config> --host <host>`, escaped: makes a
+/// suggested command act on what was inspected.
+fn diff_target(config: &Path, host: &str, plugin_dirs: &[PathBuf]) -> String {
     format!(
-        " -c {} --host {}",
+        "{} -c {} --host {}",
+        plugin_dir_flags(plugin_dirs),
         crate::escape::shell_escape(&config.to_string_lossy()),
         crate::escape::shell_escape(host)
     )
@@ -2409,8 +2457,8 @@ fn nothing_to_do<'a>(
 
 // --- check ---------------------------------------------------------------
 
-fn cmd_check(args: CheckArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_check(args: CheckArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
 
@@ -2422,7 +2470,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         &modules,
         args.parallel,
         args.timeout,
-        Some(&InConfig::of(&plan, &args.config)),
+        Some(&InConfig::of(&plan, &args.config, plugin_dirs)),
         progress_at(args.output, args.parallel, hosts.len()),
         // The report says again what the lines above the live line said;
         // piped elsewhere, it does not show here and they stay.
@@ -2457,7 +2505,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
                 h.recorded.as_ref(),
                 &installs,
                 &diffable,
-                &diff_target(&args.config, &h.host),
+                &diff_target(&args.config, &h.host, plugin_dirs),
             )
         })
         .collect();
@@ -2478,7 +2526,7 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
                     connect: h.connect,
                 };
                 let host = several.then_some(h.host.as_str());
-                (report, diff_hint(&args.config, rows, host))
+                (report, diff_hint(&args.config, rows, host, plugin_dirs))
             })
             .collect();
         // What apply would do with each module (#52).
@@ -2761,7 +2809,12 @@ fn report_row(
 /// The command of the one hint under a host's report: the `diff` that shows
 /// the files of every changing module, runnable as printed. `host` only when
 /// the config has several; `config` as the operator gave it.
-fn diff_hint(config: &Path, rows: &[PlanRow], host: Option<&str>) -> Option<String> {
+fn diff_hint(
+    config: &Path,
+    rows: &[PlanRow],
+    host: Option<&str>,
+    plugin_dirs: &[PathBuf],
+) -> Option<String> {
     let ids: Vec<&str> = rows
         .iter()
         .filter(|r| r.hint.is_some())
@@ -2775,7 +2828,8 @@ fn diff_hint(config: &Path, rows: &[PlanRow], host: Option<&str>) -> Option<Stri
     });
     // Module ids are letters, digits, `_`, `-` and `:`: nothing to escape.
     Some(format!(
-        "anvil diff -c {} --only {}{host}",
+        "anvil diff{} -c {} --only {}{host}",
+        plugin_dir_flags(plugin_dirs),
         crate::escape::shell_escape(&config.to_string_lossy()),
         ids.join(",")
     ))
@@ -3469,12 +3523,12 @@ fn probe_fleet(
     })
 }
 
-fn cmd_status(args: FanoutArgs) -> Result<i32> {
+fn cmd_status(args: FanoutArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
     eprintln!(
         "warning: `anvil status` is deprecated and will be removed; use `anvil check` \
          (drift exits 3, probe failures exit 1)"
     );
-    let (cfg, plugins) = load_config(&args.config)?;
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
@@ -3483,7 +3537,7 @@ fn cmd_status(args: FanoutArgs) -> Result<i32> {
         &selected(&plan, &[]),
         args.parallel,
         args.timeout,
-        Some(&InConfig::of(&plan, &args.config)),
+        Some(&InConfig::of(&plan, &args.config, plugin_dirs)),
         progress_at(args.output, args.parallel, hosts.len()),
         false,
     );
@@ -3543,6 +3597,7 @@ struct DiffTarget {
     desired: Option<String>,
     mode: String,
     owner: String,
+    secrets: Vec<String>,
 }
 
 /// Collect every managed file of every selected module (R89: use the declared
@@ -3554,6 +3609,7 @@ fn collect_diff_targets(mods: &[&dyn Module]) -> Vec<DiffTarget> {
         .flat_map(|m| {
             let id = m.id();
             let decl = m.declaration();
+            let secrets = decl.secrets.clone();
             let files = if decl.runs_locally {
                 Vec::new()
             } else {
@@ -3573,6 +3629,7 @@ fn collect_diff_targets(mods: &[&dyn Module]) -> Vec<DiffTarget> {
                     desired,
                     mode: f.mode,
                     owner: f.owner,
+                    secrets: secrets.clone(),
                 })
             })
         })
@@ -3580,7 +3637,10 @@ fn collect_diff_targets(mods: &[&dyn Module]) -> Vec<DiffTarget> {
 }
 
 /// [`diff::file_diff`] for one target against the host's read results; a path
-/// missing from the read is absent.
+/// missing from the read is absent. Computes the [`FileChange`] verdict from
+/// unredacted content and stat so secret rotation never looks up to date, then
+/// redacts registered secrets on both sides before unified-diff prefixes
+/// (`+`, `-`, ` `) are added so multiline secrets never leak across lines.
 fn file_diff_for(
     t: &DiffTarget,
     desired: &str,
@@ -3589,11 +3649,34 @@ fn file_diff_for(
     let (current, stat) = remote
         .get(&t.path)
         .map_or((&RemoteFile::Absent, None), |(f, s)| (f, s.as_ref()));
-    diff::file_diff(&t.path, current, stat, desired, &t.mode, &t.owner)
+    let content_change = FileChange::classify(current, desired);
+    let redacted_current = match current {
+        RemoteFile::Present(s) => RemoteFile::Present(crate::engine::redact_text(&t.secrets, s)),
+        other => other.clone(),
+    };
+    let redacted_desired = crate::engine::redact_text(&t.secrets, desired);
+    let (redacted_change, mut text) = diff::file_diff(
+        &t.path,
+        &redacted_current,
+        stat,
+        &redacted_desired,
+        &t.mode,
+        &t.owner,
+    );
+    if content_change == FileChange::None {
+        return (redacted_change, text);
+    }
+    if FileChange::classify(&redacted_current, &redacted_desired) == FileChange::None {
+        text.push_str(&format!(
+            "--- a/{0} (current)\n+++ b/{0} (desired)\n(content differs only in redacted secrets)\n",
+            t.path
+        ));
+    }
+    (content_change, text)
 }
 
-fn cmd_diff(args: DiffArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_diff(args: DiffArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
     let only = resolve_only(&plan, &args.only)?;
 
@@ -3610,7 +3693,7 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
     let hosts = args.host_filter.select(&cfg.hosts())?;
     let timeout = args.timeout.map(Duration::from_secs);
     // Every host's registry first: an empty plan needs all of them (#39).
-    let in_config = InConfig::of(&plan, &args.config);
+    let in_config = InConfig::of(&plan, &args.config, plugin_dirs);
     let lefts: Vec<_> = hosts
         .iter()
         .map(|h| read_left(h, &in_config, timeout))
@@ -3761,8 +3844,8 @@ fn score_passes(index: Option<u32>, threshold: Option<u32>) -> bool {
     }
 }
 
-fn cmd_score(args: ScoreArgs) -> Result<i32> {
-    let (cfg, _plugins) = load_config(&args.config)?;
+fn cmd_score(args: ScoreArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, _plugins) = load_config(&args.config, plugin_dirs)?;
     let script = lynis::audit_script();
 
     let hosts = args.host_filter.select(&cfg.hosts())?;
@@ -4262,8 +4345,8 @@ fn read_listed(
     }
 }
 
-fn cmd_rollback(args: RollbackArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_rollback(args: RollbackArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = build_plan(&cfg, &plugins)?;
     if let Some(key) = &args.item {
         return rollback_item(&args, &cfg, &plan, key);
@@ -4924,8 +5007,8 @@ fn rollback_item(args: &RollbackArgs, cfg: &Config, plan: &Plan, key: &str) -> R
 
 // --- report -------------------------------------------------------
 
-fn cmd_report(args: ReportArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_report(args: ReportArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = Plan::build_with_plugins(&cfg, &plugins)?;
 
     let enabled: Vec<String> = cfg
@@ -5000,8 +5083,8 @@ fn cmd_report(args: ReportArgs) -> Result<i32> {
 /// run uses (`ssh … sudo -n bash -s` for non-root), so success implies both
 /// reachability and usable passwordless sudo. Exit is non-zero if any check
 /// fails.
-fn cmd_doctor(args: DoctorArgs) -> Result<i32> {
-    let (cfg, plugins) = load_config(&args.config)?;
+fn cmd_doctor(args: DoctorArgs, plugin_dirs: &[PathBuf]) -> Result<i32> {
+    let (cfg, plugins) = load_config(&args.config, plugin_dirs)?;
     let plan = Plan::build_with_plugins(&cfg, &plugins)?;
     let timeout = args.timeout.map(Duration::from_secs);
     let hosts = args.host_filter.select(&cfg.hosts())?;
@@ -5121,6 +5204,7 @@ mod tests {
             order: plan,
             items: BTreeMap::new(),
             config: Path::new("c"),
+            plugin_dirs: &[],
         };
         for (m, k) in declared {
             cfg.items
@@ -6258,6 +6342,146 @@ mod tests {
     }
 
     #[test]
+    fn file_diff_for_redacts_multiline_secrets_and_preserves_change_verdicts() {
+        let secret = "SECRET-LINE-ONE\nSECRET-LINE-TWO";
+        let rotated = "NEW-SECRET-ONE\nNEW-SECRET-TWO";
+        let target = |secrets: Vec<&str>| super::DiffTarget {
+            module: "plugin::secret-app",
+            path: "/etc/secret-app.conf".into(),
+            desired: None,
+            mode: "0600".into(),
+            owner: "root:root".into(),
+            secrets: secrets.into_iter().map(String::from).collect(),
+        };
+
+        // (a) Absent remote file (Create, `+` lines): multiline secret must be
+        // redacted before diff prefixes are added so neither line leaks.
+        let t = target(vec![secret]);
+        let desired = format!("header=1\nkey={secret}\nfooter=2\n");
+        let empty: HashMap<String, (RemoteFile, Option<RemoteStat>)> = HashMap::new();
+        let (change, text) = super::file_diff_for(&t, &desired, &empty);
+        assert_eq!(change, FileChange::Create);
+        assert!(!text.contains("SECRET-LINE-ONE"), "leaked line 1:\n{text}");
+        assert!(!text.contains("SECRET-LINE-TWO"), "leaked line 2:\n{text}");
+        assert!(text.contains("+key=<redacted>\n"), "{text}");
+        assert!(text.contains("+header=1\n"), "{text}");
+        assert!(text.contains("+footer=2\n"), "{text}");
+        assert!(
+            !text.contains("redacted secrets"),
+            "unexpected fallback:\n{text}"
+        );
+
+        // (b) Modified remote file containing multiline secrets on both context
+        // (` `) and removed (`-`) lines, plus a single-line secret on an added
+        // (`+`) line: none of the secret lines may leak.
+        let removed_secret = "OLD-LINE-ALPHA\nOLD-LINE-BETA";
+        let single_secret = "SINGLE-SECRET-99";
+        let t_mod = target(vec![secret, removed_secret, single_secret]);
+        let current_body = format!("ctx={secret}\nold={removed_secret}\nval=before\n");
+        let desired_mod = format!("ctx={secret}\nnew={single_secret}\nval=after\n");
+        let remote_mod = HashMap::from([(
+            t_mod.path.clone(),
+            (RemoteFile::Present(current_body), None),
+        )]);
+        let (change, text) = super::file_diff_for(&t_mod, &desired_mod, &remote_mod);
+        assert_eq!(change, FileChange::Modify);
+        for leaked in [
+            "SECRET-LINE-ONE",
+            "SECRET-LINE-TWO",
+            "OLD-LINE-ALPHA",
+            "OLD-LINE-BETA",
+            single_secret,
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}:\n{text}");
+        }
+        assert!(text.contains(" ctx=<redacted>\n"), "context line:\n{text}");
+        assert!(text.contains("-old=<redacted>\n"), "removed line:\n{text}");
+        assert!(text.contains("+new=<redacted>\n"), "added line:\n{text}");
+        assert!(
+            !text.contains("redacted secrets"),
+            "unexpected fallback:\n{text}"
+        );
+
+        // (c) Rotated secret: current and desired differ only in registered
+        // secrets, so both redact to identical text. The verdict must stay
+        // FileChange::Modify (computed unredacted), neither secret leaks, and a
+        // fallback note explains the diff instead of emitting an empty body.
+        let t_rot = target(vec![secret, rotated]);
+        let cur_rot = format!("key={secret}\n");
+        let des_rot = format!("key={rotated}\n");
+        let remote_rot = HashMap::from([(
+            t_rot.path.clone(),
+            (RemoteFile::Present(cur_rot.clone()), None),
+        )]);
+        let (change, text) = super::file_diff_for(&t_rot, &des_rot, &remote_rot);
+        assert_eq!(change, FileChange::Modify);
+        for leaked in [
+            "SECRET-LINE-ONE",
+            "SECRET-LINE-TWO",
+            "NEW-SECRET-ONE",
+            "NEW-SECRET-TWO",
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}:\n{text}");
+        }
+        assert!(
+            text.contains("(content differs only in redacted secrets)"),
+            "expected redacted-only fallback:\n{text}"
+        );
+
+        // Rotated secret + mode drift: preserves both the mode line and the
+        // redacted-content note.
+        let remote_rot_mode = HashMap::from([(
+            t_rot.path.clone(),
+            (
+                RemoteFile::Present(cur_rot),
+                Some(RemoteStat {
+                    mode: "644".into(),
+                    owner: "root:root".into(),
+                }),
+            ),
+        )]);
+        let (change, text) = super::file_diff_for(&t_rot, &des_rot, &remote_rot_mode);
+        assert_eq!(change, FileChange::Modify);
+        assert!(text.contains("mode: 644 -> 600\n"), "{text}");
+        assert!(
+            text.contains("(content differs only in redacted secrets)"),
+            "{text}"
+        );
+
+        // (d) Unchanged file (matching content and stat): stays FileChange::None
+        // with empty diff text (never triggers the redacted-only fallback).
+        let remote_same = HashMap::from([(
+            t.path.clone(),
+            (
+                RemoteFile::Present(desired.clone()),
+                Some(RemoteStat {
+                    mode: "600".into(),
+                    owner: "root:root".into(),
+                }),
+            ),
+        )]);
+        let (change, text) = super::file_diff_for(&t, &desired, &remote_same);
+        assert_eq!(change, FileChange::None);
+        assert_eq!(text, "");
+
+        // (e) Mode/owner-only drift on a file whose content is unchanged:
+        // stays FileChange::Modify with mode/owner lines and no content note.
+        let remote_mode_only = HashMap::from([(
+            t.path.clone(),
+            (
+                RemoteFile::Present(desired.clone()),
+                Some(RemoteStat {
+                    mode: "644".into(),
+                    owner: "bob:bob".into(),
+                }),
+            ),
+        )]);
+        let (change, text) = super::file_diff_for(&t, &desired, &remote_mode_only);
+        assert_eq!(change, FileChange::Modify);
+        assert_eq!(text, "mode: 644 -> 600\nowner: bob:bob -> root:root\n");
+    }
+
+    #[test]
     fn init_full_plan_respects_safety() {
         let body: String = render_init(None, true)
             .lines()
@@ -6366,8 +6590,16 @@ mod tests {
         );
         assert_eq!(super::left_text(&Ok(Vec::new())), "");
         assert_eq!(
-            super::diff_target(Path::new("my c.toml"), "h'1"),
+            super::diff_target(Path::new("my c.toml"), "h'1", &[]),
             " -c 'my c.toml' --host 'h'\\''1'"
+        );
+        assert_eq!(
+            super::diff_target(
+                Path::new("c.toml"),
+                "h1",
+                &[PathBuf::from("dir a"), PathBuf::from("dir'b")],
+            ),
+            " --plugin-dir 'dir a' --plugin-dir 'dir'\\''b' -c 'c.toml' --host 'h1'"
         );
     }
 
@@ -6705,19 +6937,31 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
         rows[2].hint = Some("x".into());
         // One host in the config: the command needs no --host.
         assert_eq!(
-            super::diff_hint(Path::new("harden.toml"), &rows, None).as_deref(),
+            super::diff_hint(Path::new("harden.toml"), &rows, None, &[]).as_deref(),
             Some("anvil diff -c 'harden.toml' --only caddy,vector")
         );
         assert_eq!(
-            super::diff_hint(Path::new("harden.toml"), &rows, Some("203.0.113.10")).as_deref(),
+            super::diff_hint(Path::new("harden.toml"), &rows, Some("203.0.113.10"), &[]).as_deref(),
             Some(
                 "anvil diff -c 'harden.toml' --only caddy,vector \
                  --host '203.0.113.10'"
             )
         );
+        assert_eq!(
+            super::diff_hint(
+                Path::new("harden.toml"),
+                &rows[..1],
+                None,
+                &[PathBuf::from("./p 1"), PathBuf::from("./p2")],
+            )
+            .as_deref(),
+            Some(
+                "anvil diff --plugin-dir './p 1' --plugin-dir './p2' -c 'harden.toml' --only caddy"
+            )
+        );
         // A path and a host the shell would split or expand: quoted.
         assert_eq!(
-            super::diff_hint(Path::new("my c's.toml"), &rows[..1], Some("h'1")).as_deref(),
+            super::diff_hint(Path::new("my c's.toml"), &rows[..1], Some("h'1"), &[]).as_deref(),
             Some(
                 "anvil diff -c 'my c'\\''s.toml' --only caddy \
                  --host 'h'\\''1'"
@@ -6725,11 +6969,11 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
         );
         // Nothing with files changes: no hint.
         assert_eq!(
-            super::diff_hint(Path::new("c.toml"), &rows[3..], None),
+            super::diff_hint(Path::new("c.toml"), &rows[3..], None, &[]),
             None
         );
         assert_eq!(
-            super::diff_hint(Path::new("c.toml"), &rows[1..2], None),
+            super::diff_hint(Path::new("c.toml"), &rows[1..2], None, &[]),
             None
         );
     }
@@ -7340,5 +7584,32 @@ See the file changes: anvil diff -c 'c.toml' --only caddy
             super::probe_json("m", &ProbeOutcome::Failed("e".into())),
             json!({ "module": "m", "status": "failed", "error": "e" })
         );
+    }
+
+    #[test]
+    fn resolve_plugin_dirs_validates_explicit_dirs_and_orders_before_default() {
+        let base = std::env::temp_dir().join(format!("anvil-pdirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let empty = super::resolve_plugin_dirs(&[]).unwrap();
+        assert_eq!(
+            empty,
+            crate::plugin::default_plugins_dir()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+
+        let with_extra = super::resolve_plugin_dirs(std::slice::from_ref(&base)).unwrap();
+        assert_eq!(with_extra.first(), Some(&base));
+        if let Some(def) = crate::plugin::default_plugins_dir() {
+            assert_eq!(with_extra.last(), Some(&def));
+        }
+
+        let missing = base.join("does-not-exist");
+        let err = super::resolve_plugin_dirs(&[missing]).unwrap_err();
+        assert!(err.to_string().contains("--plugin-dir"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -66,4 +66,11 @@ add `--dry-run` to `apply`.
 - **[Persistent Forgejo runner](forgejo-runner.toml)** — an external Forgejo,
   runner UUID/token and trusted jobs. [Guide](../docs/modules/forgejo-runner.md)
 
+## Extend with plugins
+
+- **[Declarative out-of-tree plugin (`redis-local`)](plugin-redis/server.toml)** —
+  a runnable plugin directory ([`plugin.toml`](plugin-redis/plugins/redis-local/plugin.toml),
+  template file, guarded reload, and `rollback.sh`) loaded via
+  `--plugin-dir examples/plugin-redis/plugins`. [Plugin guide](../docs/07_plugins.md)
+
 For coding agents, start with the [coding agents guide](../docs/modules/coding-agents.md).

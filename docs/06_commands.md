@@ -18,6 +18,7 @@ aborts the others; the exit code reflects the aggregate.
 | `--dry-run` | apply, rollback | print the exact scripts; nothing connects (`rollback --only` a module that left the config connects to show what its host stored) |
 | `--remove-apps` | apply | remove apps that left the config without asking (CI) |
 | `--yes`, `-y` | apply | at a terminal: skip the plan and its question. Never removes an app; that stays `--remove-apps` |
+| `--plugin-dir DIR` | global (repeatable) | search an extra plugin directory before `~/.config/anvil/plugins` (must exist; same trust checks) |
 
 ## Exit codes
 
