@@ -909,12 +909,10 @@ pub fn substitute_template(
 ) -> Result<String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        match after.find("}}") {
-            Some(end) if valid_name(&after[..end]) => {
-                let name = &after[..end];
+    while let Some((before, after)) = rest.split_once("{{") {
+        out.push_str(before);
+        match after.split_once("}}") {
+            Some((name, tail)) if valid_name(name) => {
                 let value = values.get(name).ok_or_else(|| {
                     AnvilError::Validation(format!(
                         "{context}: undefined placeholder {{{{{name}}}}} — the bound config \
@@ -937,7 +935,7 @@ pub fn substitute_template(
                     )));
                 }
                 out.push_str(&rendered);
-                rest = &after[end + 2..];
+                rest = tail;
             }
             _ => {
                 out.push_str("{{");
