@@ -397,21 +397,40 @@ validated with `crowdsec -t` before the reload.
 
 | Field | Default |
 |---|---|
-| `rule_set` | `"cis-level1"` — the only set shipped today; admissible names and rule bodies are locked to each other, and the rules file header names the set installed |
-| `exclude_file_event_auids` | `[]` — numeric login UIDs (`1000..4294967295`, at most 16) excluded **only** from the high-churn `access` (`-EACCES`/`-EPERM`) and `delete` (`unlink`/`rename`) rules (`-F auid!=<uid>`), sorted and deduplicated deterministically |
+| `rule_set` | `"cis-level1"` — the only set shipped today; admissible names and rule bodies are locked to each other, and the rules file header names the set installed. Covers CIS level-1 plus modern Ubuntu 26.04 syscalls (`finit_module`, `renameat2`, `openat2`, `fchmodat2` when supported by `libaudit`, `chown`/`xattr`, `fsmount`/`move_mount`/`open_tree`/`mount_setattr`) and deploy-time-guarded (`[ -e ]`) watches for `/usr/bin/kmod`, `sudo-rs`/`su`/`pkexec`/`newuidmap`/`newgidmap`, audit config/logs, `sshd_config`, cron, systemd, netplan, and `faillock` |
+| `exclude_delete_auids` | `[]` — numeric login UIDs (`1000..4294967295`, at most 16) quieted via Tier 2 `-a never,exit ... -F uid!=0 -F euid!=0` for non-root `delete` (`unlink`/`rename`/`renameat2`) events **only outside** Tier 1 sensitive dirs, sorted and deduplicated |
+| `exclude_access_auids` | `[]` — numeric login UIDs (`1000..4294967295`, at most 16) quieted via Tier 2 `-a never,exit ... -F uid!=0 -F euid!=0` for non-root `access` (`-EACCES`/`-EPERM`) events **only outside** Tier 1 sensitive dirs, sorted and deduplicated |
+| `sensitive_paths` | `[]` — extra absolute host directory paths (at most 32; no `..`, `.`, `//`, whitespace, quotes, or shell metacharacters) added to Tier 1 alongside the built-in defaults (`/etc`, `/root`, `/var/log`, `/var/backups`, `/usr/local`, `/opt`, `/var/lib/docker`), guarded at deploy time with `[ -d ]` |
+| `extra_watches` | `[]` — extra absolute host file or directory paths (at most 32; same strict path validation) emitted before Tier 2 as `-w <path> -p wa -k sensitive` (catches both unlink/rename and in-place writes), guarded at deploy time with `[ -e ]` |
 | `max_log_file_mb` | unset — optional override (`8..=1024`) for `max_log_file` in `/etc/audit/auditd.conf`; unset leaves the distro setting alone |
 | `num_logs` | unset — optional override (`2..=100`) for `num_logs` in `/etc/audit/auditd.conf`; unset leaves the distro setting alone |
 
-On hosts running rootless containers or dedicated unprivileged build/CI service
-accounts (`auid >= 1000`), high-churn workloads can flood the `access` and
-`delete` rules and rotate out small default `auditd.conf` rings. Listing those
-accounts' numeric UIDs in `exclude_file_event_auids` (for example
-`exclude_file_event_auids = [1500, 2000]`) scopes the exclusion strictly to
-those two rule groups while keeping every other CIS rule (`identity`,
-`privileged`, `scope`, `perm_mod`, `mounts`, `modules`, …) intact. When
-`max_log_file_mb` or `num_logs` is set, anvil edits only those keys in place
-in `/etc/audit/auditd.conf` (preserving the rest of the distro file and backing
-it up for rollback) and reloads `auditd`.
+Linux's audit `exit` list is **first-match-wins** (and `99-anvil.rules` starts
+with `-D` to reset earlier drop-ins). On hosts running rootless containers or
+dedicated unprivileged build/CI accounts (`auid >= 1000`), high-churn workloads
+can flood `access` and `delete` rules and rotate out small default `auditd.conf`
+rings. When `exclude_delete_auids` and/or `exclude_access_auids` is non-empty
+(for example `exclude_delete_auids = [1500]`,
+`sensitive_paths = ["/srv/app-data"]`, `extra_watches = ["/home/builder/.ssh"]`),
+anvil emits the `access`/`delete` rules in three tiers after all CIS and
+operator watches:
+
+1. **Tier 1 (`always,exit` on sensitive dirs):** audits every existing directory
+   in the built-in defaults plus `sensitive_paths` for all `auid >= 1000`, so
+   recon or tampering against sensitive paths is never suppressed.
+2. **Tier 2 (`never,exit`, non-root only):** suppresses only the configured
+   `auid`s and only the configured event kind (`delete` vs `access`), always
+   guarded with `-F uid!=0 -F euid!=0` so post-privilege-escalation root actions
+   inheriting the caller's `auid` are never blinded.
+3. **Tier 3 (broad CIS `always,exit`):** standard broad rules without
+   `-F auid!=<uid>`, catching every other `auid >= 1000` and any escalated root
+   process everywhere on the host.
+
+All other CIS rules (`identity`, `privileged`, `scope`, `perm_mod`, `mounts`,
+`modules`, `audit-config`, `sshd`, `cron`, `systemd`, …) stay untouched for
+every UID. When `max_log_file_mb` or `num_logs` is set, anvil edits only those
+keys in place in `/etc/audit/auditd.conf` (preserving the rest of the distro
+file and backing it up for rollback) and reloads `auditd`.
 
 ### `[journald]`
 

@@ -165,14 +165,21 @@ These constraints are **hard edges** that no `order_override` or
   `min(ram / 2, 8192)` MiB, `zstd`, priority `100`) and starting
   `dev-zram0.swap`. Rollback stops `zram0`, removes the drop-in, reloads
   systemd, and keeps the package installed.
-- **auditd** — CIS level-1 rules at `/etc/audit/rules.d/99-anvil.rules`,
+- **auditd** — CIS level-1 rules (including modern Linux / Ubuntu 26.04
+  syscalls such as `finit_module`, `renameat2`, `openat2`, `fchmodat2`,
+  `chown`/`xattr`, `fsmount`/`move_mount`/`open_tree`/`mount_setattr`, plus
+  deploy-time-guarded watches for `/usr/bin/kmod`, `sudo-rs`/`su`/`pkexec`/
+  `newuidmap`/`newgidmap`, `/etc/audit/`, `/var/log/audit/`, `sshd_config`,
+  cron, systemd, netplan, and `faillock`) at `/etc/audit/rules.d/99-anvil.rules`,
   loaded via `augenrules` behind a validation guard (bad rules revert the
   file). The file header always names the rule set actually installed. On
   arm64 the 64-bit rules leave out the syscalls aarch64 lacks (`open`,
-  `creat`, `chmod`, `unlink`, `rename`). Optional `exclude_file_event_auids`
-  appends `-F auid!=<uid>` only to `access` and `delete` rules; optional
-  `max_log_file_mb` and `num_logs` update only those keys in place in
-  `/etc/audit/auditd.conf` and reload `auditd`.
+  `creat`, `chmod`, `chown`, `lchown`, `unlink`, `rename`). Optional
+  `exclude_delete_auids` and `exclude_access_auids` use a 3-tier
+  first-match-wins layout so Tier 1 sensitive host dirs (built-in defaults +
+  `sensitive_paths`), `extra_watches`, and post-escalation root (`uid=0`/
+  `euid=0`) are never blinded. Optional `max_log_file_mb` and `num_logs` update
+  only those keys in place in `/etc/audit/auditd.conf` and reload `auditd`.
 - **lynis** — installs Lynis; `anvil score` runs the audit and parses the
   hardening index.
 

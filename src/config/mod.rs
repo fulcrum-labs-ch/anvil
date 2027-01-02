@@ -657,21 +657,10 @@ impl Config {
             // truth in schema::AUDITD_RULE_SETS); naming anything else must
             // fail loudly instead of silently applying no rules.
             validate_enum("auditd.rule_set", &a.rule_set, AUDITD_RULE_SETS)?;
-            if a.exclude_file_event_auids.len() > AUDITD_MAX_EXCLUDE_AUIDS {
-                return Err(AnvilError::Validation(format!(
-                    "auditd.exclude_file_event_auids has {} entries (at most {AUDITD_MAX_EXCLUDE_AUIDS})",
-                    a.exclude_file_event_auids.len()
-                )));
-            }
-            for &uid in &a.exclude_file_event_auids {
-                if !(1000..u32::MAX).contains(&uid) {
-                    return Err(AnvilError::Validation(format!(
-                        "auditd.exclude_file_event_auids = {uid} must be in 1000..{} \
-                         (system UIDs < 1000 and unset auid 4294967295 cannot be excluded)",
-                        u32::MAX
-                    )));
-                }
-            }
+            validate_auditd_auids("auditd.exclude_delete_auids", &a.exclude_delete_auids)?;
+            validate_auditd_auids("auditd.exclude_access_auids", &a.exclude_access_auids)?;
+            validate_auditd_paths("auditd.sensitive_paths", &a.sensitive_paths)?;
+            validate_auditd_paths("auditd.extra_watches", &a.extra_watches)?;
             if let Some(mb) = a.max_log_file_mb {
                 if !(8..=1024).contains(&mb) {
                     return Err(AnvilError::Validation(format!(
@@ -3101,6 +3090,52 @@ fn quadlet_publishes_loopback_only(content: &str) -> std::result::Result<(), Str
         };
         if bad {
             return Err(line.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_auditd_auids(field: &str, uids: &[u32]) -> Result<()> {
+    if uids.len() > AUDITD_MAX_EXCLUDE_AUIDS {
+        return Err(AnvilError::Validation(format!(
+            "{field} has {} entries (at most {AUDITD_MAX_EXCLUDE_AUIDS})",
+            uids.len()
+        )));
+    }
+    for &uid in uids {
+        if !(1000..u32::MAX).contains(&uid) {
+            return Err(AnvilError::Validation(format!(
+                "{field} = {uid} must be in 1000..{} \
+                 (system UIDs < 1000 and unset auid 4294967295 cannot be excluded)",
+                u32::MAX
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_auditd_paths(field: &str, paths: &[String]) -> Result<()> {
+    if paths.len() > AUDITD_MAX_PATHS {
+        return Err(AnvilError::Validation(format!(
+            "{field} has {} entries (at most {AUDITD_MAX_PATHS})",
+            paths.len()
+        )));
+    }
+    for path in paths {
+        let trimmed = path.strip_suffix('/').unwrap_or(path);
+        let ok = !path.contains("..")
+            && trimmed
+                .strip_prefix('/')
+                .is_some_and(|rest| rest.split('/').all(|seg| !seg.is_empty() && seg != "."))
+            && path.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@')
+            });
+        if !ok {
+            return Err(invalid(
+                field,
+                path,
+                "an absolute path below '/' without '..', '.', '//', whitespace, quotes, or shell metacharacters",
+            ));
         }
     }
     Ok(())
@@ -5564,54 +5599,129 @@ mod tests {
 
     #[test]
     fn auditd_noise_control_and_retention_validation_boundaries() {
-        // Valid boundaries: auid 1000 and u32::MAX - 1, up to 16 entries,
-        // max_log_file_mb 8..=1024, num_logs 2..=100.
+        // Legacy bare exclusion key is superseded and rejected by deny_unknown_fields.
+        assert!(
+            toml::from_str::<Config>(
+                "[host]\naddress = \"h\"\nuser = \"u\"\n\
+                 [auditd]\nexclude_file_event_auids = [1500]\n"
+            )
+            .is_err(),
+            "superseded exclude_file_event_auids must be rejected"
+        );
+
+        // Valid boundaries: auid 1000 and u32::MAX - 1, up to 16 entries each,
+        // up to 32 valid paths each, max_log_file_mb 8..=1024, num_logs 2..=100.
         let sixteen: String = (1000..1016)
             .map(|u| u.to_string())
             .collect::<Vec<_>>()
             .join(", ");
+        let thirty_two: String = (0..32)
+            .map(|i| format!("\"/srv/app-data/dir_{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
         host_plus(&format!(
-            "[auditd]\nexclude_file_event_auids = [{sixteen}]\n\
+            "[auditd]\n\
+             exclude_delete_auids = [{sixteen}]\n\
+             exclude_access_auids = [{sixteen}]\n\
+             sensitive_paths = [{thirty_two}]\n\
+             extra_watches = [{thirty_two}]\n\
              max_log_file_mb = 8\nnum_logs = 2\n"
         ))
         .validate()
-        .expect("lower boundaries and 16 auids valid");
+        .expect("lower boundaries, 16 auids, and 32 paths valid");
 
         host_plus(&format!(
-            "[auditd]\nexclude_file_event_auids = [{}]\n\
+            "[auditd]\n\
+             exclude_delete_auids = [{}]\n\
+             exclude_access_auids = [{}]\n\
+             sensitive_paths = [\"/srv/app-data\", \"/srv/trailing/\", \"/opt/pkg_1.2+git\"]\n\
+             extra_watches = [\"/home/builder/.ssh\", \"/etc/systemd/system/app@1.service\"]\n\
              max_log_file_mb = 1024\nnum_logs = 100\n",
+            u32::MAX - 1,
             u32::MAX - 1
         ))
         .validate()
-        .expect("upper boundaries valid");
+        .expect("upper boundaries and valid path chars accepted");
 
-        // System UIDs (< 1000) and unset loginuid (4294967295) must be rejected.
-        for bad_uid in [0u32, 999, u32::MAX] {
-            let err = host_plus(&format!(
-                "[auditd]\nexclude_file_event_auids = [{bad_uid}]\n"
-            ))
-            .validate()
-            .expect_err(&format!("uid {bad_uid} must be rejected"));
-            assert!(
-                err.to_string().contains("auditd.exclude_file_event_auids"),
-                "{err}"
-            );
-        }
-
-        // Oversized auid list (> 16) rejected.
+        // System UIDs (< 1000), unset loginuid (4294967295), and > 16 entries rejected
+        // for both exclude_delete_auids and exclude_access_auids.
         let seventeen: String = (1000..1017)
             .map(|u| u.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let err = host_plus(&format!(
-            "[auditd]\nexclude_file_event_auids = [{seventeen}]\n"
-        ))
-        .validate()
-        .expect_err("17 auids must be rejected");
-        assert!(
-            err.to_string().contains("auditd.exclude_file_event_auids"),
-            "{err}"
-        );
+        for field in ["exclude_delete_auids", "exclude_access_auids"] {
+            for bad_uid in [0u32, 999, u32::MAX] {
+                let err = host_plus(&format!("[auditd]\n{field} = [{bad_uid}]\n"))
+                    .validate()
+                    .expect_err(&format!("{field}={bad_uid} must be rejected"));
+                assert!(
+                    err.to_string().contains(&format!("auditd.{field}")),
+                    "{err}"
+                );
+            }
+            let err = host_plus(&format!("[auditd]\n{field} = [{seventeen}]\n"))
+                .validate()
+                .expect_err(&format!("17 entries in {field} must be rejected"));
+            assert!(
+                err.to_string().contains(&format!("auditd.{field}")),
+                "{err}"
+            );
+        }
+
+        // Strict path validation and max 32 limit for sensitive_paths and extra_watches.
+        let thirty_three: String = (0..33)
+            .map(|i| format!("\"/srv/p{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let bad_paths = [
+            "",
+            "/",
+            "//",
+            "relative/path",
+            "/etc//passwd",
+            "/etc/dir//",
+            "/etc/../shadow",
+            "/srv/foo..bar",
+            "/.",
+            "/etc/.",
+            "/etc/./passwd",
+            "/srv/with space",
+            "/srv/with\ttab",
+            "/srv/with\nnewline",
+            "/srv/with\0nul",
+            "/srv/'quoted'",
+            "/srv/\"quoted\"",
+            "/srv/`cmd`",
+            "/srv/$HOME",
+            "/srv/a;id",
+            "/srv/a|b",
+            "/srv/a&b",
+            "/srv/a*b",
+            "/srv/a?b",
+            "/srv/a#comment",
+            "/srv/a=b",
+            "/srv/a,b",
+        ];
+        for field in ["sensitive_paths", "extra_watches"] {
+            let err = host_plus(&format!("[auditd]\n{field} = [{thirty_three}]\n"))
+                .validate()
+                .expect_err(&format!("33 entries in {field} must be rejected"));
+            assert!(
+                err.to_string().contains(&format!("auditd.{field}")),
+                "{err}"
+            );
+
+            for bad in bad_paths {
+                let lit = toml::Value::String(bad.into()).to_string();
+                let err = host_plus(&format!("[auditd]\n{field} = [{lit}]\n"))
+                    .validate()
+                    .expect_err(&format!("{field}={bad:?} must be rejected"));
+                assert!(
+                    err.to_string().contains(&format!("auditd.{field}")),
+                    "{field} bad={bad:?}: {err}"
+                );
+            }
+        }
 
         // max_log_file_mb out of 8..=1024 rejected.
         for bad_mb in [0u32, 7, 1025] {

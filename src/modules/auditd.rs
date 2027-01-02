@@ -23,14 +23,33 @@ pub const RULES_FILE: &str = "/etc/audit/rules.d/99-anvil.rules";
 /// wholesale.
 pub const AUDITD_CONF: &str = "/etc/audit/auditd.conf";
 
-/// CIS Level 1 baseline audit rules. The rule *values* are the hardening
-/// contract; only the surrounding comments are ours.
+/// Built-in sensitive host directories always audited in Tier 1 (before any
+/// Tier 2 non-root exclusion) whenever `exclude_access_auids` or
+/// `exclude_delete_auids` is active.
+pub const DEFAULT_SENSITIVE_PATHS: &[&str] = &[
+    "/etc",
+    "/opt",
+    "/root",
+    "/usr/local",
+    "/var/backups",
+    "/var/lib/docker",
+    "/var/log",
+];
+
+/// CIS Level 1 baseline non-`access`/non-`delete` audit rules. The rule
+/// *values* are the hardening contract; only the surrounding comments are ours.
 ///
 /// NB: this set intentionally does **not** set `-e 2` (immutable). Locking the
 /// audit config would require a reboot before rules could be reloaded, breaking
 /// idempotent re-apply; operators wanting strict CIS immutability can layer an
 /// additional rule file.
-const CIS_LEVEL1: &str = "
+///
+/// Note on rule ordering: Linux's audit `exit` list is **first-match-wins** and
+/// `-D` resets any rules from earlier drop-ins. Placing all non-`access`/
+/// non-`delete` CIS watches and operator `extra_watches` before the 3-tier
+/// `access`/`delete` section guarantees Tier 2 `never,exit` rules can never
+/// shadow them.
+const CIS_LEVEL1_BASE: &str = "
 # Reset any previously loaded rules
 -D
 
@@ -75,22 +94,14 @@ const CIS_LEVEL1: &str = "
 # Discretionary access control permission modifications
 -a always,exit -F arch=b64 -S chmod -S fchmod -S fchmodat -F auid>=1000 -F auid!=4294967295 -k perm_mod
 -a always,exit -F arch=b32 -S chmod -S fchmod -S fchmodat -F auid>=1000 -F auid!=4294967295 -k perm_mod
-
-# Unsuccessful unauthorized file access attempts — both denial modes
-# (EACCES: permission denied; EPERM: operation not permitted) must be
-# covered or half of the denied accesses go unrecorded.
--a always,exit -F arch=b64 -S creat -S open -S openat -S truncate -S ftruncate -F exit=-EACCES -F auid>=1000 -F auid!=4294967295 -k access
--a always,exit -F arch=b32 -S creat -S open -S openat -S truncate -S ftruncate -F exit=-EACCES -F auid>=1000 -F auid!=4294967295 -k access
--a always,exit -F arch=b64 -S creat -S open -S openat -S truncate -S ftruncate -F exit=-EPERM -F auid>=1000 -F auid!=4294967295 -k access
--a always,exit -F arch=b32 -S creat -S open -S openat -S truncate -S ftruncate -F exit=-EPERM -F auid>=1000 -F auid!=4294967295 -k access
+-a always,exit -F arch=b64 -S chown,fchown,lchown,fchownat -F auid>=1000 -F auid!=4294967295 -k perm_mod
+-a always,exit -F arch=b32 -S chown,fchown,lchown,fchownat -F auid>=1000 -F auid!=4294967295 -k perm_mod
+-a always,exit -F arch=b64 -S setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F auid>=1000 -F auid!=4294967295 -k perm_mod
+-a always,exit -F arch=b32 -S setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F auid>=1000 -F auid!=4294967295 -k perm_mod
 
 # Filesystem mounts by unprivileged users
--a always,exit -F arch=b64 -S mount -F auid>=1000 -F auid!=4294967295 -k mounts
--a always,exit -F arch=b32 -S mount -F auid>=1000 -F auid!=4294967295 -k mounts
-
-# File deletion events by users
--a always,exit -F arch=b64 -S unlink,unlinkat,rename,renameat -F auid>=1000 -F auid!=4294967295 -k delete
--a always,exit -F arch=b32 -S unlink,unlinkat,rename,renameat -F auid>=1000 -F auid!=4294967295 -k delete
+-a always,exit -F arch=b64 -S mount,fsmount,move_mount,open_tree,mount_setattr -F auid>=1000 -F auid!=4294967295 -k mounts
+-a always,exit -F arch=b32 -S mount,fsmount,move_mount,open_tree,mount_setattr -F auid>=1000 -F auid!=4294967295 -k mounts
 
 # Use of privileged / scope-changing commands
 -w /usr/bin/sudo -p x -k privileged
@@ -98,28 +109,78 @@ const CIS_LEVEL1: &str = "
 -w /etc/sudoers.d/ -p wa -k scope
 
 # Kernel module loading and unloading
--a always,exit -F arch=b64 -S init_module -S delete_module -k modules
+-a always,exit -F arch=b64 -S init_module,delete_module,finit_module -k modules
+-a always,exit -F arch=b32 -S init_module,delete_module,finit_module -k modules
 -w /sbin/insmod -p x -k modules
 -w /sbin/rmmod -p x -k modules
 -w /sbin/modprobe -p x -k modules
 ";
 
+/// Modern Linux / Ubuntu 26.04 watches guarded at deploy-time generation with
+/// `[ -e <path> ]` so hosts lacking an optional binary or directory never fail
+/// `augenrules --load`.
+const GUARDED_CIS_WATCHES: &[(&str, &str, &str)] = &[
+    ("/usr/bin/kmod", "x", "modules"),
+    ("/usr/lib/cargo/bin/sudo", "x", "privileged"),
+    ("/usr/bin/sudo.ws", "x", "privileged"),
+    ("/usr/bin/su", "x", "privileged"),
+    ("/usr/lib/cargo/bin/su", "x", "privileged"),
+    ("/usr/bin/pkexec", "x", "privileged"),
+    ("/usr/bin/newuidmap", "x", "privileged"),
+    ("/usr/bin/newgidmap", "x", "privileged"),
+    ("/var/log/audit/", "wa", "audit-config"),
+    ("/etc/audit/", "wa", "audit-config"),
+    ("/etc/ssh/sshd_config", "wa", "sshd"),
+    ("/etc/ssh/sshd_config.d/", "wa", "sshd"),
+    ("/etc/cron.d/", "wa", "cron"),
+    ("/var/spool/cron/", "wa", "cron"),
+    ("/etc/systemd/system/", "wa", "systemd"),
+    ("/etc/netplan/", "wa", "system-locale"),
+    ("/etc/systemd/network/", "wa", "system-locale"),
+    ("/var/run/faillock/", "wa", "logins"),
+];
+
+const FCHMODAT2_B64: &str =
+    "-a always,exit -F arch=b64 -S fchmodat2 -F auid>=1000 -F auid!=4294967295 -k perm_mod";
+const FCHMODAT2_B32: &str =
+    "-a always,exit -F arch=b32 -S fchmodat2 -F auid>=1000 -F auid!=4294967295 -k perm_mod";
+
+const ACCESS_SYSCALLS_AMD64: &str =
+    "-S creat -S open -S openat -S openat2 -S truncate -S ftruncate";
+const ACCESS_SYSCALLS_ARM64: &str = "-S openat -S openat2 -S truncate -S ftruncate";
+const DELETE_SYSCALLS_AMD64: &str = "-S unlink,unlinkat,rename,renameat,renameat2";
+const DELETE_SYSCALLS_ARM64: &str = "-S unlinkat,renameat,renameat2";
+
 /// Aarch64 has only the `*at` forms of these syscalls, and `auditctl`
 /// rejects a rule naming an unknown one. The b32 (arm32 compat) rules load.
-const ARM64_B64: [(&str, &str); 3] = [
+const ARM64_B64: [(&str, &str); 4] = [
     (
         "-F arch=b64 -S chmod -S fchmod -S fchmodat",
         "-F arch=b64 -S fchmod -S fchmodat",
     ),
     (
-        "-F arch=b64 -S creat -S open -S openat",
-        "-F arch=b64 -S openat",
+        "-F arch=b64 -S chown,fchown,lchown,fchownat",
+        "-F arch=b64 -S fchown,fchownat",
     ),
     (
-        "-F arch=b64 -S unlink,unlinkat,rename,renameat",
-        "-F arch=b64 -S unlinkat,renameat",
+        "-F arch=b64 -S creat -S open -S openat -S openat2",
+        "-F arch=b64 -S openat -S openat2",
+    ),
+    (
+        "-F arch=b64 -S unlink,unlinkat,rename,renameat,renameat2",
+        "-F arch=b64 -S unlinkat,renameat,renameat2",
     ),
 ];
+
+fn to_arm64(rules: &str) -> String {
+    ARM64_B64
+        .iter()
+        .fold(rules.to_string(), |c, (from, to)| c.replace(from, to))
+}
+
+fn normalize_path(path: &str) -> &str {
+    path.strip_suffix('/').unwrap_or(path)
+}
 
 pub struct AuditdModule {
     cfg: AuditdSection,
@@ -136,17 +197,52 @@ impl AuditdModule {
     /// be added to validation but not here without a test failing.
     fn rule_body(rule_set: &str) -> Option<(&'static str, &'static str)> {
         match rule_set {
-            "cis-level1" => Some(("cis-level1", CIS_LEVEL1)),
+            "cis-level1" => Some(("cis-level1", CIS_LEVEL1_BASE)),
             _ => None,
         }
     }
 
-    /// Sorted, deduplicated `-F auid!=<uid>` suffix appended to `access` and
-    /// `delete` rules when `exclude_file_event_auids` is non-empty.
-    fn auid_exclusions(&self) -> String {
-        let uids: BTreeSet<u32> = self.cfg.exclude_file_event_auids.iter().copied().collect();
-        uids.into_iter()
-            .map(|uid| format!(" -F auid!={uid}"))
+    fn excluded_access_auids(&self) -> Vec<u32> {
+        self.cfg
+            .exclude_access_auids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn excluded_delete_auids(&self) -> Vec<u32> {
+        self.cfg
+            .exclude_delete_auids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Built-in Tier 1 sensitive host dirs plus operator-supplied
+    /// `sensitive_paths`, normalized, sorted, and deduplicated.
+    fn sensitive_dirs(&self) -> Vec<String> {
+        DEFAULT_SENSITIVE_PATHS
+            .iter()
+            .copied()
+            .chain(self.cfg.sensitive_paths.iter().map(|p| normalize_path(p)))
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Operator-supplied `extra_watches`, normalized, sorted, and deduplicated.
+    fn extra_watch_paths(&self) -> Vec<String> {
+        self.cfg
+            .extra_watches
+            .iter()
+            .map(|p| normalize_path(p).to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
@@ -162,47 +258,240 @@ impl AuditdModule {
         pairs
     }
 
-    /// Render the rules file. The header names the set the body actually
-    /// implements — never the raw requested value — so header and rules can
-    /// never disagree. An unimplemented name (unreachable past config
-    /// validation) ships the `cis-level1` baseline and says so.
-    pub fn rule_content(&self) -> String {
-        let (set, body) = Self::rule_body(&self.cfg.rule_set).unwrap_or(("cis-level1", CIS_LEVEL1));
-        let exclusions = self.auid_exclusions();
-        let rendered = body
-            .replace(
-                "-F auid!=4294967295 -k access",
-                &format!("-F auid!=4294967295{exclusions} -k access"),
-            )
-            .replace(
-                "-F auid!=4294967295 -k delete",
-                &format!("-F auid!=4294967295{exclusions} -k delete"),
-            );
+    fn base_header_and_rules(&self) -> String {
+        let (set, body) =
+            Self::rule_body(&self.cfg.rule_set).unwrap_or(("cis-level1", CIS_LEVEL1_BASE));
         format!(
             "## anvil auditd rules — {set}\n\
              ## Managed by anvil; do not edit by hand.\n\
-             {rendered}"
+             {body}"
         )
+    }
+
+    fn tier2_block(&self) -> String {
+        let acc = self.excluded_access_auids();
+        let del = self.excluded_delete_auids();
+        if acc.is_empty() && del.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "\n# Tier 2: quiet excluded non-root auids outside Tier 1 (never shadows root)\n",
+        );
+        for uid in acc {
+            for errno in ["-EACCES", "-EPERM"] {
+                out.push_str(&format!(
+                    "-a never,exit -F arch=b64 {ACCESS_SYSCALLS_AMD64} \
+                     -F exit={errno} -F auid={uid} -F uid!=0 -F euid!=0\n"
+                ));
+                out.push_str(&format!(
+                    "-a never,exit -F arch=b32 {ACCESS_SYSCALLS_AMD64} \
+                     -F exit={errno} -F auid={uid} -F uid!=0 -F euid!=0\n"
+                ));
+            }
+        }
+        for uid in del {
+            out.push_str(&format!(
+                "-a never,exit -F arch=b64 {DELETE_SYSCALLS_AMD64} \
+                 -F auid={uid} -F uid!=0 -F euid!=0\n"
+            ));
+            out.push_str(&format!(
+                "-a never,exit -F arch=b32 {DELETE_SYSCALLS_AMD64} \
+                 -F auid={uid} -F uid!=0 -F euid!=0\n"
+            ));
+        }
+        out
+    }
+
+    fn tier3_block() -> String {
+        format!(
+            "\n# Unsuccessful unauthorized file access attempts (Tier 3)\n\
+             -a always,exit -F arch=b64 {ACCESS_SYSCALLS_AMD64} -F exit=-EACCES -F auid>=1000 -F auid!=4294967295 -k access\n\
+             -a always,exit -F arch=b32 {ACCESS_SYSCALLS_AMD64} -F exit=-EACCES -F auid>=1000 -F auid!=4294967295 -k access\n\
+             -a always,exit -F arch=b64 {ACCESS_SYSCALLS_AMD64} -F exit=-EPERM -F auid>=1000 -F auid!=4294967295 -k access\n\
+             -a always,exit -F arch=b32 {ACCESS_SYSCALLS_AMD64} -F exit=-EPERM -F auid>=1000 -F auid!=4294967295 -k access\n\
+             \n\
+             # File deletion events by users (Tier 3)\n\
+             -a always,exit -F arch=b64 {DELETE_SYSCALLS_AMD64} -F auid>=1000 -F auid!=4294967295 -k delete\n\
+             -a always,exit -F arch=b32 {DELETE_SYSCALLS_AMD64} -F auid>=1000 -F auid!=4294967295 -k delete\n"
+        )
+    }
+
+    /// Render the canonical full rules file for `amd64` (assuming every
+    /// deploy-time-guarded path and `fchmodat2` exist on the host). The header
+    /// names the set the body actually implements — never the raw requested
+    /// value — so header and rules can never disagree.
+    pub fn rule_content(&self) -> String {
+        let mut out = self.base_header_and_rules();
+        out.push_str(FCHMODAT2_B64);
+        out.push('\n');
+        out.push_str(FCHMODAT2_B32);
+        out.push('\n');
+        for &(path, perms, key) in GUARDED_CIS_WATCHES {
+            out.push_str(&format!("-w {path} -p {perms} -k {key}\n"));
+        }
+        let extra = self.extra_watch_paths();
+        if !extra.is_empty() {
+            out.push_str("\n# Operator extra watches\n");
+            for path in extra {
+                out.push_str(&format!("-w {path} -p wa -k sensitive\n"));
+            }
+        }
+        let has_acc = !self.cfg.exclude_access_auids.is_empty();
+        let has_del = !self.cfg.exclude_delete_auids.is_empty();
+        if has_acc || has_del {
+            out.push_str(
+                "\n# Tier 1: always audit sensitive host directories for all auid>=1000\n",
+            );
+            for dir in self.sensitive_dirs() {
+                if has_acc {
+                    for errno in ["-EACCES", "-EPERM"] {
+                        out.push_str(&format!(
+                            "-a always,exit -F arch=b64 {ACCESS_SYSCALLS_AMD64} \
+                             -F exit={errno} -F dir={dir} -F auid>=1000 -F auid!=4294967295 -k access\n"
+                        ));
+                        out.push_str(&format!(
+                            "-a always,exit -F arch=b32 {ACCESS_SYSCALLS_AMD64} \
+                             -F exit={errno} -F dir={dir} -F auid>=1000 -F auid!=4294967295 -k access\n"
+                        ));
+                    }
+                }
+                if has_del {
+                    out.push_str(&format!(
+                        "-a always,exit -F arch=b64 {DELETE_SYSCALLS_AMD64} \
+                         -F dir={dir} -F auid>=1000 -F auid!=4294967295 -k delete\n"
+                    ));
+                    out.push_str(&format!(
+                        "-a always,exit -F arch=b32 {DELETE_SYSCALLS_AMD64} \
+                         -F dir={dir} -F auid>=1000 -F auid!=4294967295 -k delete\n"
+                    ));
+                }
+            }
+        }
+        out.push_str(&self.tier2_block());
+        out.push_str(&Self::tier3_block());
+        out
     }
 }
 
 impl AuditdModule {
     /// [`Self::rule_content`] for an arm64 host.
     pub fn rule_content_arm64(&self) -> String {
-        ARM64_B64
-            .iter()
-            .fold(self.rule_content(), |c, (from, to)| c.replace(from, to))
+        to_arm64(&self.rule_content())
     }
 
-    /// Prints the rules for the host's architecture (arm64, else amd64).
+    /// Prints the rules for the host's architecture (`arm64`, else `amd64`),
+    /// guarding host-dependent watches (`[ -e ]`), Tier 1 sensitive dirs
+    /// (`[ -d ]`), and `fchmodat2` (`ausyscall`) at deploy-time generation so
+    /// absent paths or older `auditd` syscall tables never break
+    /// `augenrules --load`.
     fn content_generator(&self) -> String {
-        let b = |c: String| shell_escape(&base64::engine::general_purpose::STANDARD.encode(c));
-        format!(
-            "if [ \"$(dpkg --print-architecture)\" = arm64 ]; then printf '%s' {} | base64 -d; \
-             else printf '%s' {} | base64 -d; fi",
-            b(self.rule_content_arm64()),
-            b(self.rule_content()),
-        )
+        self.render_generator("")
+    }
+
+    fn render_generator(&self, probe_root: &str) -> String {
+        let b64 = |s: &str| shell_escape(&base64::engine::general_purpose::STANDARD.encode(s));
+        let check_path = |p: &str| {
+            if probe_root.is_empty() {
+                shell_escape(p)
+            } else {
+                shell_escape(&format!("{probe_root}{p}"))
+            }
+        };
+
+        let base_amd = self.base_header_and_rules();
+        let base_arm = to_arm64(&base_amd);
+        let mut s = format!(
+            "__arch=$(dpkg --print-architecture)\n\
+             if [ \"$__arch\" = arm64 ]; then\n\
+             \x20 __acc_b64={acc_arm}\n\
+             \x20 __del_b64={del_arm}\n\
+             \x20 printf '%s' {base_arm} | base64 -d\n\
+             else\n\
+             \x20 __acc_b64={acc_amd}\n\
+             \x20 __del_b64={del_amd}\n\
+             \x20 printf '%s' {base_amd} | base64 -d\n\
+             fi\n",
+            acc_arm = shell_escape(ACCESS_SYSCALLS_ARM64),
+            del_arm = shell_escape(DELETE_SYSCALLS_ARM64),
+            base_arm = b64(&base_arm),
+            acc_amd = shell_escape(ACCESS_SYSCALLS_AMD64),
+            del_amd = shell_escape(DELETE_SYSCALLS_AMD64),
+            base_amd = b64(&base_amd),
+        );
+
+        // Emit fchmodat2 only when the host's libaudit syscall table supports it
+        // (Ubuntu 26.04 / audit >= 4.0; safely skipped on Ubuntu 22.04/24.04 audit 3.x).
+        s.push_str(&format!(
+            "if command -v ausyscall >/dev/null 2>&1; then\n\
+             \x20 if ausyscall b64 --exact fchmodat2 >/dev/null 2>&1; then printf '%s\\n' {b64_rule}; fi\n\
+             \x20 if ausyscall b32 --exact fchmodat2 >/dev/null 2>&1; then printf '%s\\n' {b32_rule}; fi\n\
+             fi\n",
+            b64_rule = shell_escape(FCHMODAT2_B64),
+            b32_rule = shell_escape(FCHMODAT2_B32),
+        ));
+
+        for &(path, perms, key) in GUARDED_CIS_WATCHES {
+            let rule = format!("-w {path} -p {perms} -k {key}");
+            s.push_str(&format!(
+                "if [ -e {p} ]; then printf '%s\\n' {r}; fi\n",
+                p = check_path(path),
+                r = shell_escape(&rule),
+            ));
+        }
+
+        let extra = self.extra_watch_paths();
+        if !extra.is_empty() {
+            s.push_str("printf '\\n# Operator extra watches\\n'\n");
+            for path in extra {
+                let rule = format!("-w {path} -p wa -k sensitive");
+                s.push_str(&format!(
+                    "if [ -e {p} ]; then printf '%s\\n' {r}; fi\n",
+                    p = check_path(&path),
+                    r = shell_escape(&rule),
+                ));
+            }
+        }
+
+        let has_acc = !self.cfg.exclude_access_auids.is_empty();
+        let has_del = !self.cfg.exclude_delete_auids.is_empty();
+        if has_acc || has_del {
+            s.push_str(
+                "printf '\\n# Tier 1: always audit sensitive host directories for all auid>=1000\\n'\n",
+            );
+            for dir in self.sensitive_dirs() {
+                let dir_arg = shell_escape(&dir);
+                s.push_str(&format!("if [ -d {p} ]; then\n", p = check_path(&dir)));
+                if has_acc {
+                    for errno in ["-EACCES", "-EPERM"] {
+                        s.push_str(&format!(
+                            "\x20 printf -- '-a always,exit -F arch=b64 %s -F exit={errno} -F dir=%s -F auid>=1000 -F auid!=4294967295 -k access\\n' \"$__acc_b64\" {dir_arg}\n\
+                             \x20 printf -- '-a always,exit -F arch=b32 {ACCESS_SYSCALLS_AMD64} -F exit={errno} -F dir=%s -F auid>=1000 -F auid!=4294967295 -k access\\n' {dir_arg}\n"
+                        ));
+                    }
+                }
+                if has_del {
+                    s.push_str(&format!(
+                        "\x20 printf -- '-a always,exit -F arch=b64 %s -F dir=%s -F auid>=1000 -F auid!=4294967295 -k delete\\n' \"$__del_b64\" {dir_arg}\n\
+                         \x20 printf -- '-a always,exit -F arch=b32 {DELETE_SYSCALLS_AMD64} -F dir=%s -F auid>=1000 -F auid!=4294967295 -k delete\\n' {dir_arg}\n"
+                    ));
+                }
+                s.push_str("fi\n");
+            }
+        }
+
+        let mut tail_amd = self.tier2_block();
+        tail_amd.push_str(&Self::tier3_block());
+        let tail_arm = to_arm64(&tail_amd);
+        s.push_str(&format!(
+            "if [ \"$__arch\" = arm64 ]; then\n\
+             \x20 printf '%s' {tail_arm} | base64 -d\n\
+             else\n\
+             \x20 printf '%s' {tail_amd} | base64 -d\n\
+             fi",
+            tail_arm = b64(&tail_arm),
+            tail_amd = b64(&tail_amd),
+        ));
+        s
     }
 }
 
@@ -352,9 +641,11 @@ mod tests {
 
     #[test]
     fn rules_dropin_keeps_the_high_prefix_and_path() {
-        // audit rules.d is last-match-wins: keep the HIGH 99-anvil prefix so
-        // we sort after numeric distro drop-ins, and never rename the path —
-        // drift, diff, and rollback key on it.
+        // Linux's audit `exit` list is first-match-wins, and `99-anvil.rules`
+        // starts with `-D` to wipe rules from earlier drop-ins. Keep the HIGH
+        // `99-anvil` prefix so `augenrules` orders our file after earlier
+        // numeric distro files, and never rename the path — drift, diff, and
+        // rollback key on it.
         let name = RULES_FILE.rsplit('/').next().expect("basename");
         assert!(RULES_FILE.starts_with("/etc/audit/rules.d/"));
         assert!(name.starts_with("99-anvil"), "{name:?}");
@@ -364,75 +655,99 @@ mod tests {
         );
     }
 
-    fn section(rule_set: &str) -> AuditdSection {
-        AuditdSection {
-            rule_set: rule_set.into(),
-            exclude_file_event_auids: Vec::new(),
-            max_log_file_mb: None,
-            num_logs: None,
-            order_override: Default::default(),
-        }
+    fn section_toml(body: &str) -> AuditdSection {
+        toml::from_str(body).unwrap_or_else(|e| panic!("valid AuditdSection TOML:\n{body}\n{e}"))
     }
 
     fn module(rule_set: &str) -> AuditdModule {
-        AuditdModule::new(section(rule_set))
+        AuditdModule::new(section_toml(&format!("rule_set = {rule_set:?}\n")))
     }
 
-    fn module_with(mutate: impl FnOnce(&mut AuditdSection)) -> AuditdModule {
-        let mut cfg = section("cis-level1");
-        mutate(&mut cfg);
-        AuditdModule::new(cfg)
+    fn module_toml(body: &str) -> AuditdModule {
+        AuditdModule::new(section_toml(body))
     }
 
     fn rules_file(m: &AuditdModule) -> String {
         m.rule_content()
     }
 
-    /// Runs the generator with `dpkg` stubbed to report `arch`.
-    fn generated(arch: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("anvil-auditd-{arch}-{}", std::process::id()));
+    /// Runs a generator script with stubbed `dpkg` (reporting `arch`) and
+    /// optional stubbed `ausyscall` (`fchmodat2_ok`: whether `ausyscall` knows
+    /// `fchmodat2`).
+    fn run_generator(script: &str, arch: &str, fchmodat2_ok: Option<bool>) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("anvil-auditd-{arch}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dpkg = dir.join("dpkg");
         std::fs::write(&dpkg, format!("#!/bin/sh\necho {arch}\n")).unwrap();
-        std::fs::set_permissions(&dpkg, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        std::fs::set_permissions(&dpkg, PermissionsExt::from_mode(0o755)).unwrap();
+        if let Some(ok) = fchmodat2_ok {
+            let ausyscall = dir.join("ausyscall");
+            let body = if ok {
+                "#!/bin/sh\necho 452\nexit 0\n"
+            } else {
+                "#!/bin/sh\nexit 1\n"
+            };
+            std::fs::write(&ausyscall, body).unwrap();
+            std::fs::set_permissions(&ausyscall, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let path_env = if fchmodat2_ok.is_some() {
+            format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
+        } else {
+            // Exclude any host `ausyscall` while keeping standard tools.
+            format!("{}:/usr/bin:/bin", dir.display())
+        };
         let out = std::process::Command::new("bash")
-            .args(["-c", &module("cis-level1").content_generator()])
-            .env(
-                "PATH",
-                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
-            )
+            .args(["-euo", "pipefail", "-c", script])
+            .env("PATH", path_env)
             .output()
             .unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(out.status.success());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "generator failed: {}\n---\n{script}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     }
 
     #[test]
     fn arm64_hosts_get_rules_without_the_syscalls_aarch64_lacks() {
-        let m = module("cis-level1");
-        assert_eq!(generated("amd64"), m.rule_content());
-        assert_eq!(generated("riscv64"), m.rule_content());
-        let arm = generated("arm64");
-        assert_eq!(arm, m.rule_content_arm64());
+        let m = module_toml(
+            "exclude_access_auids = [1500]\n\
+             exclude_delete_auids = [1500, 2000]\n\
+             sensitive_paths = [\"/srv/app-data\"]\n\
+             extra_watches = [\"/home/builder/.ssh\"]\n",
+        );
+        let amd = m.rule_content();
+        let arm = m.rule_content_arm64();
         for l in arm.lines().filter(|l| l.contains("arch=b64")) {
-            for name in ["chmod", "creat", "open", "unlink", "rename"] {
+            for name in [
+                "chmod", "chown", "lchown", "creat", "open", "unlink", "rename",
+            ] {
                 assert!(!l.split([' ', ',']).any(|w| w == name), "{name} in {l}");
             }
         }
-        // Only those names go: same rules, same keys, b32 untouched.
-        assert_eq!(arm.lines().count(), m.rule_content().lines().count());
+        // Only those legacy syscall names go: same line count, b32 untouched.
+        assert_eq!(arm.lines().count(), amd.lines().count());
         let b32 = |c: &str| {
             c.lines()
                 .filter(|l| l.contains("arch=b32"))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert_eq!(b32(&arm), b32(&m.rule_content()));
-        assert!(arm.contains("-F arch=b64 -S fchmod -S fchmodat"));
-        assert!(arm.contains("-F arch=b64 -S openat -S truncate"));
-        assert!(arm.contains("-F arch=b64 -S unlinkat,renameat -F"));
+        assert_eq!(b32(&arm), b32(&amd));
+        assert!(arm.contains("-F arch=b64 -S fchmod -S fchmodat "));
+        assert!(arm.contains("-F arch=b64 -S fchmodat2 "));
+        assert!(arm.contains("-F arch=b64 -S fchown,fchownat "));
+        assert!(arm.contains("-F arch=b64 -S openat -S openat2 -S truncate -S ftruncate"));
+        assert!(arm.contains("-F arch=b64 -S unlinkat,renameat,renameat2 -F"));
+        assert!(arm.contains("-F arch=b64 -S init_module,delete_module,finit_module -k modules"));
     }
 
     #[test]
@@ -455,28 +770,393 @@ mod tests {
     }
 
     #[test]
-    fn cis_level1_covers_mounts_deletions_and_both_denial_modes() {
+    fn cis_level1_covers_ubuntu_2604_syscalls_and_watches() {
         let content = rules_file(&module("cis-level1"));
         for needle in [
-            "-a always,exit -F arch=b64 -S mount -F auid>=1000 -F auid!=4294967295 -k mounts",
-            "-a always,exit -F arch=b32 -S mount -F auid>=1000 -F auid!=4294967295 -k mounts",
-            "-a always,exit -F arch=b64 -S unlink,unlinkat,rename,renameat -F auid>=1000 -F auid!=4294967295 -k delete",
-            "-a always,exit -F arch=b32 -S unlink,unlinkat,rename,renameat -F auid>=1000 -F auid!=4294967295 -k delete",
+            // Kernel modules (b64 + b32 + finit_module + /usr/bin/kmod + /sbin symlinks)
+            "-a always,exit -F arch=b64 -S init_module,delete_module,finit_module -k modules",
+            "-a always,exit -F arch=b32 -S init_module,delete_module,finit_module -k modules",
+            "-w /sbin/insmod -p x -k modules",
+            "-w /sbin/rmmod -p x -k modules",
+            "-w /sbin/modprobe -p x -k modules",
+            "-w /usr/bin/kmod -p x -k modules",
+            // Privileged execution (sudo + sudo-rs + sudo.ws + su + pkexec + newuidmap/newgidmap)
+            "-w /usr/bin/sudo -p x -k privileged",
+            "-w /usr/lib/cargo/bin/sudo -p x -k privileged",
+            "-w /usr/bin/sudo.ws -p x -k privileged",
+            "-w /usr/bin/su -p x -k privileged",
+            "-w /usr/lib/cargo/bin/su -p x -k privileged",
+            "-w /usr/bin/pkexec -p x -k privileged",
+            "-w /usr/bin/newuidmap -p x -k privileged",
+            "-w /usr/bin/newgidmap -p x -k privileged",
+            // Modern perm_mod syscalls
+            "-a always,exit -F arch=b64 -S fchmodat2 -F auid>=1000 -F auid!=4294967295 -k perm_mod",
+            "-a always,exit -F arch=b32 -S fchmodat2 -F auid>=1000 -F auid!=4294967295 -k perm_mod",
+            "-a always,exit -F arch=b64 -S chown,fchown,lchown,fchownat -F auid>=1000 -F auid!=4294967295 -k perm_mod",
+            "-a always,exit -F arch=b32 -S chown,fchown,lchown,fchownat -F auid>=1000 -F auid!=4294967295 -k perm_mod",
+            "-a always,exit -F arch=b64 -S setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F auid>=1000 -F auid!=4294967295 -k perm_mod",
+            "-a always,exit -F arch=b32 -S setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F auid>=1000 -F auid!=4294967295 -k perm_mod",
+            // Modern mounts syscalls
+            "-a always,exit -F arch=b64 -S mount,fsmount,move_mount,open_tree,mount_setattr -F auid>=1000 -F auid!=4294967295 -k mounts",
+            "-a always,exit -F arch=b32 -S mount,fsmount,move_mount,open_tree,mount_setattr -F auid>=1000 -F auid!=4294967295 -k mounts",
+            // Modern delete syscalls (with renameat2)
+            "-a always,exit -F arch=b64 -S unlink,unlinkat,rename,renameat,renameat2 -F auid>=1000 -F auid!=4294967295 -k delete",
+            "-a always,exit -F arch=b32 -S unlink,unlinkat,rename,renameat,renameat2 -F auid>=1000 -F auid!=4294967295 -k delete",
+            // Tamper / persistence watches + preserved legacy watches
+            "-w /var/log/audit/ -p wa -k audit-config",
+            "-w /etc/audit/ -p wa -k audit-config",
+            "-w /etc/ssh/sshd_config -p wa -k sshd",
+            "-w /etc/ssh/sshd_config.d/ -p wa -k sshd",
+            "-w /etc/cron.d/ -p wa -k cron",
+            "-w /var/spool/cron/ -p wa -k cron",
+            "-w /etc/systemd/system/ -p wa -k systemd",
+            "-w /etc/network -p wa -k system-locale",
+            "-w /etc/netplan/ -p wa -k system-locale",
+            "-w /etc/systemd/network/ -p wa -k system-locale",
+            "-w /var/log/faillog -p wa -k logins",
+            "-w /var/log/tallylog -p wa -k logins",
+            "-w /var/run/faillock/ -p wa -k logins",
         ] {
-            assert!(content.contains(needle), "missing {needle:?}");
+            assert!(content.contains(needle), "missing {needle:?}\n{content}");
         }
-        // Denied file access must be recorded for BOTH errno outcomes, on
-        // both ABIs, under the `access` key.
+        // Denied file access must cover openat2 and BOTH errno outcomes on both ABIs.
         for errno in ["-F exit=-EACCES", "-F exit=-EPERM"] {
             for arch in ["arch=b64", "arch=b32"] {
                 assert!(
-                    content
-                        .lines()
-                        .any(|l| l.contains(errno) && l.contains(arch) && l.contains("-k access")),
-                    "missing {errno} rule for {arch}"
+                    content.lines().any(|l| {
+                        l.contains(errno)
+                            && l.contains(arch)
+                            && l.contains("-S openat2")
+                            && l.contains("-k access")
+                    }),
+                    "missing openat2 {errno} rule for {arch}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn three_tier_precedence_non_root_never_and_tier3_clean() {
+        let m = module_toml(
+            "exclude_access_auids = [2000, 1500, 2000]\n\
+             exclude_delete_auids = [2500, 1500, 1500]\n\
+             sensitive_paths = [\"/srv/app-data\", \"/etc/\", \"/srv/app-data/\"]\n\
+             extra_watches = [\"/home/builder/.ssh\", \"/srv/secrets\", \"/home/builder/.ssh/\"]\n",
+        );
+        let canonical = module_toml(
+            "exclude_access_auids = [1500, 2000]\n\
+             exclude_delete_auids = [1500, 2500]\n\
+             sensitive_paths = [\"/srv/app-data\"]\n\
+             extra_watches = [\"/home/builder/.ssh\", \"/srv/secrets\"]\n",
+        );
+        assert_eq!(m.rule_content(), canonical.rule_content());
+        assert_eq!(m.rule_content_arm64(), canonical.rule_content_arm64());
+
+        for (label, content) in [
+            ("amd64", m.rule_content()),
+            ("arm64", m.rule_content_arm64()),
+        ] {
+            let lines: Vec<&str> = content.lines().collect();
+
+            // Extra watches appear with -p wa -k sensitive, sorted & deduped.
+            let ew_pos: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.ends_with("-p wa -k sensitive"))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(ew_pos.len(), 2, "{label}: 2 deduped extra_watches");
+            assert_eq!(lines[ew_pos[0]], "-w /home/builder/.ssh -p wa -k sensitive");
+            assert_eq!(lines[ew_pos[1]], "-w /srv/secrets -p wa -k sensitive");
+
+            // Tier 1: all 7 built-in defaults + /srv/app-data (8 dirs total, deduped /etc).
+            let tier1_pos: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.starts_with("-a always,exit ") && l.contains(" -F dir="))
+                .map(|(i, _)| i)
+                .collect();
+            let expected_dirs = [
+                "/etc",
+                "/opt",
+                "/root",
+                "/srv/app-data",
+                "/usr/local",
+                "/var/backups",
+                "/var/lib/docker",
+                "/var/log",
+            ];
+            // 8 dirs * (4 access + 2 delete) = 48 Tier 1 rules.
+            assert_eq!(tier1_pos.len(), expected_dirs.len() * 6, "{label}");
+            for d in expected_dirs {
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|l| l.contains(&format!(" -F dir={d} ")) && l.ends_with("-k access"))
+                        .count(),
+                    4,
+                    "{label}: 4 access Tier 1 rules for {d}"
+                );
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|l| l.contains(&format!(" -F dir={d} ")) && l.ends_with("-k delete"))
+                        .count(),
+                    2,
+                    "{label}: 2 delete Tier 1 rules for {d}"
+                );
+            }
+
+            // Tier 2: never,exit rules ALWAYS require -F uid!=0 -F euid!=0 and NEVER have -k.
+            let tier2_pos: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.starts_with("-a never,exit "))
+                .map(|(i, _)| i)
+                .collect();
+            // 2 access auids * 4 + 2 delete auids * 2 = 12 Tier 2 rules.
+            assert_eq!(tier2_pos.len(), 12, "{label}");
+            for &idx in &tier2_pos {
+                let l = lines[idx];
+                assert!(
+                    l.ends_with("-F uid!=0 -F euid!=0"),
+                    "{label}: Tier 2 must guard root: {l}"
+                );
+                assert!(!l.contains(" -k "), "{label}: Tier 2 never takes -k: {l}");
+            }
+
+            // Tier 3: broad always,exit access/delete rules WITHOUT -F dir= and NEVER with -F auid!=<uid>.
+            let tier3_pos: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    l.starts_with("-a always,exit ")
+                        && !l.contains(" -F dir=")
+                        && (l.ends_with("-k access") || l.ends_with("-k delete"))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                tier3_pos.len(),
+                6,
+                "{label}: 4 access + 2 delete Tier 3 rules"
+            );
+            for &idx in &tier3_pos {
+                let l = lines[idx];
+                assert!(
+                    l.contains("-F auid>=1000 -F auid!=4294967295 -k "),
+                    "{label}: Tier 3 must stay clean: {l}"
+                );
+                for uid in [1500, 2000, 2500] {
+                    assert!(
+                        !l.contains(&format!("auid!={uid}")),
+                        "{label}: Tier 3 must never carry auid!={uid}: {l}"
+                    );
+                }
+            }
+
+            // Strict first-match-wins ordering: extra_watches < Tier 1 < Tier 2 < Tier 3.
+            assert!(
+                ew_pos.last().unwrap() < tier1_pos.first().unwrap(),
+                "{label}"
+            );
+            assert!(
+                tier1_pos.last().unwrap() < tier2_pos.first().unwrap(),
+                "{label}"
+            );
+            assert!(
+                tier2_pos.last().unwrap() < tier3_pos.first().unwrap(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn separate_delete_and_access_exclusions_do_not_cross_suppress() {
+        // Delete-only exclusion: no access rules in Tier 1 or Tier 2.
+        let del_only = module_toml("exclude_delete_auids = [1500]\n").rule_content();
+        assert!(del_only
+            .lines()
+            .any(|l| l.contains(" -F dir=/etc ") && l.ends_with("-k delete")));
+        assert!(!del_only
+            .lines()
+            .any(|l| l.contains(" -F dir=") && l.ends_with("-k access")));
+        assert!(del_only
+            .lines()
+            .any(|l| l.starts_with("-a never,exit ") && l.contains("renameat2")));
+        assert!(!del_only
+            .lines()
+            .any(|l| l.starts_with("-a never,exit ") && l.contains("exit=-EACCES")));
+        assert_eq!(
+            del_only
+                .lines()
+                .filter(|l| l.ends_with("-k access"))
+                .count(),
+            4,
+            "Tier 3 access untouched"
+        );
+
+        // Access-only exclusion: no delete rules in Tier 1 or Tier 2.
+        let acc_only = module_toml("exclude_access_auids = [1500]\n").rule_content();
+        assert!(acc_only
+            .lines()
+            .any(|l| l.contains(" -F dir=/etc ") && l.ends_with("-k access")));
+        assert!(!acc_only
+            .lines()
+            .any(|l| l.contains(" -F dir=") && l.ends_with("-k delete")));
+        assert!(acc_only
+            .lines()
+            .any(|l| l.starts_with("-a never,exit ") && l.contains("exit=-EACCES")));
+        assert!(!acc_only
+            .lines()
+            .any(|l| l.starts_with("-a never,exit ") && l.contains("renameat2")));
+        assert_eq!(
+            acc_only
+                .lines()
+                .filter(|l| l.ends_with("-k delete"))
+                .count(),
+            2,
+            "Tier 3 delete untouched"
+        );
+
+        // Delete-only and access-only configs also emit Tier 1 guards in the generator.
+        let del_gen = module_toml("exclude_delete_auids = [1500]\n").content_generator();
+        assert!(del_gen.contains("[ -d '/etc' ]") && del_gen.contains("-k delete"));
+        assert!(!del_gen.contains("-F dir=%s -F auid>=1000 -F auid!=4294967295 -k access"));
+        let acc_gen = module_toml("exclude_access_auids = [1500]\n").content_generator();
+        assert!(acc_gen.contains("[ -d '/etc' ]") && acc_gen.contains("-k access"));
+        assert!(!acc_gen.contains("-F dir=%s -F auid>=1000 -F auid!=4294967295 -k delete"));
+
+        // Neither exclusion set (even with sensitive_paths + extra_watches):
+        // no Tier 1 or Tier 2, but extra_watches still emitted.
+        let none = module_toml(
+            "sensitive_paths = [\"/srv/app-data\"]\nextra_watches = [\"/home/builder/.ssh\"]\n",
+        )
+        .rule_content();
+        assert!(!none.contains("-a never,exit "));
+        assert!(!none.contains(" -F dir="));
+        assert!(none.contains("-w /home/builder/.ssh -p wa -k sensitive"));
+    }
+
+    #[test]
+    fn deploy_time_generator_guards_missing_paths_and_fchmodat2() {
+        let m = module_toml(
+            "exclude_access_auids = [1500]\n\
+             exclude_delete_auids = [1500]\n\
+             sensitive_paths = [\"/srv/app-data\", \"/srv/missing-dir\"]\n\
+             extra_watches = [\"/home/builder/.ssh\", \"/srv/missing-file\"]\n",
+        );
+
+        // Production content_generator() uses real root paths (no test prefix).
+        let prod_gen = m.content_generator();
+        assert!(prod_gen.contains("[ -d '/etc' ]"), "{prod_gen}");
+        assert!(prod_gen.contains("[ -d '/srv/app-data' ]"), "{prod_gen}");
+        assert!(
+            prod_gen.contains("[ -e '/home/builder/.ssh' ]"),
+            "{prod_gen}"
+        );
+        assert!(prod_gen.contains("[ -e '/usr/bin/kmod' ]"), "{prod_gen}");
+        assert!(
+            prod_gen.contains("[ -e '/usr/lib/cargo/bin/sudo' ]"),
+            "{prod_gen}"
+        );
+        assert!(
+            prod_gen.contains("ausyscall b64 --exact fchmodat2"),
+            "{prod_gen}"
+        );
+
+        // Fake root with only a subset of guarded dirs/files present.
+        let root = std::env::temp_dir().join(format!("anvil-auditd-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("srv/app-data")).unwrap();
+        std::fs::create_dir_all(root.join("home/builder/.ssh")).unwrap();
+        std::fs::create_dir_all(root.join("usr/lib/cargo/bin")).unwrap();
+        std::fs::write(root.join("usr/lib/cargo/bin/sudo"), "").unwrap();
+
+        let partial_gen = m.render_generator(root.to_str().unwrap());
+        let out_amd_no_fch = run_generator(&partial_gen, "amd64", Some(false));
+        assert!(out_amd_no_fch.contains("-F dir=/etc "));
+        assert!(out_amd_no_fch.contains("-F dir=/srv/app-data "));
+        assert!(
+            !out_amd_no_fch.contains("-F dir=/var/lib/docker "),
+            "absent dir omitted"
+        );
+        assert!(
+            !out_amd_no_fch.contains("-F dir=/srv/missing-dir "),
+            "absent custom dir omitted"
+        );
+        assert!(out_amd_no_fch.contains("-w /home/builder/.ssh -p wa -k sensitive"));
+        assert!(
+            !out_amd_no_fch.contains("/srv/missing-file"),
+            "absent extra_watch omitted"
+        );
+        assert!(out_amd_no_fch.contains("-w /usr/lib/cargo/bin/sudo -p x -k privileged"));
+        assert!(
+            !out_amd_no_fch.contains("-w /usr/bin/sudo.ws"),
+            "absent guarded watch omitted"
+        );
+        assert!(
+            !out_amd_no_fch.contains("fchmodat2"),
+            "unsupported fchmodat2 omitted"
+        );
+
+        // When ausyscall is unavailable, fchmodat2 is safely skipped under set -e.
+        let out_no_ausyscall = run_generator(&partial_gen, "arm64", None);
+        assert!(!out_no_ausyscall.contains("fchmodat2"));
+        assert!(out_no_ausyscall.contains("-F arch=b64 -S openat -S openat2"));
+        assert!(out_no_ausyscall.contains("-F arch=b64 -S unlinkat,renameat,renameat2"));
+
+        // Populate EVERY guarded path: generator output matches rule_content() /
+        // rule_content_arm64() byte-for-byte when fchmodat2 is supported.
+        for d in [
+            "etc",
+            "opt",
+            "root",
+            "srv/app-data",
+            "srv/missing-dir",
+            "usr/local",
+            "var/backups",
+            "var/lib/docker",
+            "var/log",
+            "var/log/audit",
+            "etc/audit",
+            "etc/ssh/sshd_config.d",
+            "etc/cron.d",
+            "var/spool/cron",
+            "etc/systemd/system",
+            "etc/netplan",
+            "etc/systemd/network",
+            "var/run/faillock",
+            "usr/bin",
+            "usr/lib/cargo/bin",
+            "home/builder/.ssh",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in [
+            "usr/bin/kmod",
+            "usr/lib/cargo/bin/sudo",
+            "usr/bin/sudo.ws",
+            "usr/bin/su",
+            "usr/lib/cargo/bin/su",
+            "usr/bin/pkexec",
+            "usr/bin/newuidmap",
+            "usr/bin/newgidmap",
+            "etc/ssh/sshd_config",
+            "srv/missing-file",
+        ] {
+            std::fs::write(root.join(f), "").unwrap();
+        }
+
+        let full_amd = run_generator(&partial_gen, "amd64", Some(true));
+        assert_eq!(full_amd, m.rule_content());
+        let full_riscv = run_generator(&partial_gen, "riscv64", Some(true));
+        assert_eq!(full_riscv, m.rule_content());
+        let full_arm = run_generator(&partial_gen, "arm64", Some(true));
+        assert_eq!(full_arm, m.rule_content_arm64());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -525,12 +1205,17 @@ mod tests {
         // Lockstep contract with config validation: each admitted name must
         // resolve to a body, and the header must name that set.
         for set in crate::config::schema::AUDITD_RULE_SETS {
+            assert!(
+                AuditdModule::rule_body(set).is_some(),
+                "rule_body must resolve {set:?}"
+            );
             let content = rules_file(&module(set));
             assert!(
                 content.contains(&format!("— {set}")),
                 "header must name {set}:\n{content}"
             );
         }
+        assert!(AuditdModule::rule_body("cis-level2").is_none());
     }
 
     #[test]
@@ -540,98 +1225,6 @@ mod tests {
         let content = rules_file(&module("cis-level2"));
         assert!(content.contains("cis-level1"), "{content}");
         assert!(!content.contains("cis-level2"), "{content}");
-    }
-
-    #[test]
-    fn default_config_rules_are_byte_for_byte_unchanged_for_amd64_and_arm64() {
-        let m = module("cis-level1");
-        let expected_amd64 = format!(
-            "## anvil auditd rules — cis-level1\n\
-             ## Managed by anvil; do not edit by hand.\n\
-             {CIS_LEVEL1}"
-        );
-        assert_eq!(m.rule_content(), expected_amd64);
-        let expected_arm64 = ARM64_B64
-            .iter()
-            .fold(expected_amd64, |c, (from, to)| c.replace(from, to));
-        assert_eq!(m.rule_content_arm64(), expected_arm64);
-    }
-
-    #[test]
-    fn exclude_file_event_auids_applies_only_to_access_and_delete_sorted_and_deduped() {
-        let base = module("cis-level1");
-        let filtered = module_with(|c| {
-            c.exclude_file_event_auids = vec![2000, 1500, 2000, 1000];
-        });
-        let amd_base = base.rule_content();
-        let amd_filt = filtered.rule_content();
-        let arm_base = base.rule_content_arm64();
-        let arm_filt = filtered.rule_content_arm64();
-
-        // Identical line counts; only the 4 `access` and 2 `delete` lines differ.
-        for (label, before, after) in [
-            ("amd64", amd_base.as_str(), amd_filt.as_str()),
-            ("arm64", arm_base.as_str(), arm_filt.as_str()),
-        ] {
-            let b_lines: Vec<&str> = before.lines().collect();
-            let a_lines: Vec<&str> = after.lines().collect();
-            assert_eq!(b_lines.len(), a_lines.len(), "{label} line count");
-            let mut changed_access = 0;
-            let mut changed_delete = 0;
-            for (bl, al) in b_lines.iter().zip(a_lines.iter()) {
-                if bl.ends_with("-k access") {
-                    assert_eq!(
-                        *al,
-                        bl.replace(
-                            "-F auid!=4294967295 -k access",
-                            "-F auid!=4294967295 -F auid!=1000 -F auid!=1500 -F auid!=2000 -k access"
-                        ),
-                        "{label}: {al}"
-                    );
-                    changed_access += 1;
-                } else if bl.ends_with("-k delete") {
-                    assert_eq!(
-                        *al,
-                        bl.replace(
-                            "-F auid!=4294967295 -k delete",
-                            "-F auid!=4294967295 -F auid!=1000 -F auid!=1500 -F auid!=2000 -k delete"
-                        ),
-                        "{label}: {al}"
-                    );
-                    changed_delete += 1;
-                } else {
-                    assert_eq!(
-                        bl, al,
-                        "{label}: non-access/delete rule must stay untouched"
-                    );
-                }
-            }
-            assert_eq!(
-                changed_access, 4,
-                "{label}: 4 access rules (b64/b32 x EACCES/EPERM)"
-            );
-            assert_eq!(changed_delete, 2, "{label}: 2 delete rules (b64/b32)");
-        }
-
-        // Order/duplicates in config must not cause drift between renders.
-        let canonical = module_with(|c| c.exclude_file_event_auids = vec![1000, 1500, 2000]);
-        assert_eq!(filtered.rule_content(), canonical.rule_content());
-        assert_eq!(
-            filtered.rule_content_arm64(),
-            canonical.rule_content_arm64()
-        );
-
-        // ARM64 syscall rewriting still applies cleanly to the excluded rules.
-        assert!(arm_filt.contains(
-            "-a always,exit -F arch=b64 -S openat -S truncate -S ftruncate \
-             -F exit=-EACCES -F auid>=1000 -F auid!=4294967295 \
-             -F auid!=1000 -F auid!=1500 -F auid!=2000 -k access"
-        ));
-        assert!(arm_filt.contains(
-            "-a always,exit -F arch=b64 -S unlinkat,renameat \
-             -F auid>=1000 -F auid!=4294967295 \
-             -F auid!=1000 -F auid!=1500 -F auid!=2000 -k delete"
-        ));
     }
 
     #[test]
@@ -652,11 +1245,7 @@ mod tests {
 
     #[test]
     fn auditd_conf_retention_probe_apply_and_rollback_contract() {
-        let decl = module_with(|c| {
-            c.max_log_file_mb = Some(64);
-            c.num_logs = Some(10);
-        })
-        .declaration();
+        let decl = module_toml("max_log_file_mb = 64\nnum_logs = 10\n").declaration();
         assert_eq!(decl.command_files, vec![AUDITD_CONF.to_string()]);
         assert!(
             decl.files.iter().all(|f| f.path != AUDITD_CONF),
@@ -702,15 +1291,13 @@ mod tests {
         assert!(rb.contains("systemctl reload auditd"));
 
         // Single-key overrides only touch the requested key.
-        let only_mb = module_with(|c| c.max_log_file_mb = Some(32))
+        let only_mb = module_toml("max_log_file_mb = 32\n")
             .declaration()
             .render_apply();
         assert!(only_mb.contains("'max_log_file'='32'"));
         assert!(!only_mb.contains("'num_logs'="));
 
-        let only_num = module_with(|c| c.num_logs = Some(12))
-            .declaration()
-            .render_apply();
+        let only_num = module_toml("num_logs = 12\n").declaration().render_apply();
         assert!(only_num.contains("'num_logs'='12'"));
         assert!(!only_num.contains("'max_log_file'="));
     }
@@ -884,11 +1471,14 @@ mod tests {
 
     #[test]
     fn every_script_with_noise_controls_and_retention_parses_under_bash_n() {
-        let decl = module_with(|c| {
-            c.exclude_file_event_auids = vec![2000, 1500];
-            c.max_log_file_mb = Some(64);
-            c.num_logs = Some(10);
-        })
+        let decl = module_toml(
+            "exclude_delete_auids = [2000, 1500]\n\
+             exclude_access_auids = [1500]\n\
+             sensitive_paths = [\"/srv/app-data\"]\n\
+             extra_watches = [\"/home/builder/.ssh\"]\n\
+             max_log_file_mb = 64\n\
+             num_logs = 10\n",
+        )
         .declaration();
         for (kind, script) in [
             ("probe", decl.render_probe()),
