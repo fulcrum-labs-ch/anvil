@@ -165,11 +165,21 @@ These constraints are **hard edges** that no `order_override` or
   `min(ram / 2, 8192)` MiB, `zstd`, priority `100`) and starting
   `dev-zram0.swap`. Rollback stops `zram0`, removes the drop-in, reloads
   systemd, and keeps the package installed.
-- **auditd** — CIS level-1 rules at `/etc/audit/rules.d/99-anvil.rules`,
+- **auditd** — CIS level-1 rules (including modern Linux / Ubuntu 26.04
+  syscalls such as `finit_module`, `renameat2`, `openat2`, `fchmodat2`,
+  `chown`/`xattr`, `fsmount`/`move_mount`/`open_tree`/`mount_setattr`, plus
+  deploy-time-guarded watches for `/usr/bin/kmod`, `sudo-rs`/`su`/`pkexec`/
+  `newuidmap`/`newgidmap`, `/etc/audit/`, `/var/log/audit/`, `sshd_config`,
+  cron, systemd, netplan, and `faillock`) at `/etc/audit/rules.d/99-anvil.rules`,
   loaded via `augenrules` behind a validation guard (bad rules revert the
   file). The file header always names the rule set actually installed. On
   arm64 the 64-bit rules leave out the syscalls aarch64 lacks (`open`,
-  `creat`, `chmod`, `unlink`, `rename`).
+  `creat`, `chmod`, `chown`, `lchown`, `unlink`, `rename`). Optional
+  `exclude_delete_auids` and `exclude_access_auids` use a 3-tier
+  first-match-wins layout so Tier 1 sensitive host dirs (built-in defaults +
+  `sensitive_paths`), `extra_watches`, and post-escalation root (`uid=0`/
+  `euid=0`) are never blinded. Optional `max_log_file_mb` and `num_logs` update
+  only those keys in place in `/etc/audit/auditd.conf` and reload `auditd`.
 - **lynis** — installs Lynis; `anvil score` runs the audit and parses the
   hardening index.
 
@@ -248,6 +258,9 @@ These constraints are **hard edges** that no `order_override` or
   compose project starts on the same `data_dir`; rollback brings the old
   unit back. `[containers.compose.greptimedb]` is reserved. Imports four
   Perses dashboards (`/etc/anvil/greptimedb-dashboards/`) after each start.
+  Optional `log_level` (`--log-level`) and `max_log_files`
+  (`GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES`) tune GreptimeDB's logging
+  on both Docker Compose and Podman Quadlets.
 - **itsaplan** — [It's a Plan](https://itsaplan.dev) (issue tracker) as the
   internal compose project `itsaplan` (same machinery as **containers**):
   Postgres, RustFS and the four release images pinned to `version`; web and

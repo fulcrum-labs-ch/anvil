@@ -395,9 +395,42 @@ validated with `crowdsec -t` before the reload.
 
 ### `[auditd]`
 
-`rule_set = "cis-level1"` — the only set shipped today. The admissible names
-and the shipped rule bodies are locked to each other; the written rules
-file's header always names the set actually installed.
+| Field | Default |
+|---|---|
+| `rule_set` | `"cis-level1"` — the only set shipped today; admissible names and rule bodies are locked to each other, and the rules file header names the set installed. Covers CIS level-1 plus modern Ubuntu 26.04 syscalls (`finit_module`, `renameat2`, `openat2`, `fchmodat2` when supported by `libaudit`, `chown`/`xattr`, `fsmount`/`move_mount`/`open_tree`/`mount_setattr`) and deploy-time-guarded (`[ -e ]`) watches for `/usr/bin/kmod`, `sudo-rs`/`su`/`pkexec`/`newuidmap`/`newgidmap`, audit config/logs, `sshd_config`, cron, systemd, netplan, and `faillock` |
+| `exclude_delete_auids` | `[]` — numeric login UIDs (`1000..4294967295`, at most 16) quieted via Tier 2 `-a never,exit ... -F uid!=0 -F euid!=0` for non-root `delete` (`unlink`/`rename`/`renameat2`) events **only outside** Tier 1 sensitive dirs, sorted and deduplicated |
+| `exclude_access_auids` | `[]` — numeric login UIDs (`1000..4294967295`, at most 16) quieted via Tier 2 `-a never,exit ... -F uid!=0 -F euid!=0` for non-root `access` (`-EACCES`/`-EPERM`) events **only outside** Tier 1 sensitive dirs, sorted and deduplicated |
+| `sensitive_paths` | `[]` — extra absolute host directory paths (at most 32; no `..`, `.`, `//`, whitespace, quotes, or shell metacharacters) added to Tier 1 alongside the built-in defaults (`/etc`, `/root`, `/var/log`, `/var/backups`, `/usr/local`, `/opt`, `/var/lib/docker`), guarded at deploy time with `[ -d ]` |
+| `extra_watches` | `[]` — extra absolute host file or directory paths (at most 32; same strict path validation) emitted before Tier 2 as `-w <path> -p wa -k sensitive` (catches both unlink/rename and in-place writes), guarded at deploy time with `[ -e ]` |
+| `max_log_file_mb` | unset — optional override (`8..=1024`) for `max_log_file` in `/etc/audit/auditd.conf`; unset leaves the distro setting alone |
+| `num_logs` | unset — optional override (`2..=100`) for `num_logs` in `/etc/audit/auditd.conf`; unset leaves the distro setting alone |
+
+Linux's audit `exit` list is **first-match-wins** (and `99-anvil.rules` starts
+with `-D` to reset earlier drop-ins). On hosts running rootless containers or
+dedicated unprivileged build/CI accounts (`auid >= 1000`), high-churn workloads
+can flood `access` and `delete` rules and rotate out small default `auditd.conf`
+rings. When `exclude_delete_auids` and/or `exclude_access_auids` is non-empty
+(for example `exclude_delete_auids = [1500]`,
+`sensitive_paths = ["/srv/app-data"]`, `extra_watches = ["/home/builder/.ssh"]`),
+anvil emits the `access`/`delete` rules in three tiers after all CIS and
+operator watches:
+
+1. **Tier 1 (`always,exit` on sensitive dirs):** audits every existing directory
+   in the built-in defaults plus `sensitive_paths` for all `auid >= 1000`, so
+   recon or tampering against sensitive paths is never suppressed.
+2. **Tier 2 (`never,exit`, non-root only):** suppresses only the configured
+   `auid`s and only the configured event kind (`delete` vs `access`), always
+   guarded with `-F uid!=0 -F euid!=0` so post-privilege-escalation root actions
+   inheriting the caller's `auid` are never blinded.
+3. **Tier 3 (broad CIS `always,exit`):** standard broad rules without
+   `-F auid!=<uid>`, catching every other `auid >= 1000` and any escalated root
+   process everywhere on the host.
+
+All other CIS rules (`identity`, `privileged`, `scope`, `perm_mod`, `mounts`,
+`modules`, `audit-config`, `sshd`, `cron`, `systemd`, …) stay untouched for
+every UID. When `max_log_file_mb` or `num_logs` is set, anvil edits only those
+keys in place in `/etc/audit/auditd.conf` (preserving the rest of the distro
+file and backing it up for rollback) and reloads `auditd`.
 
 ### `[journald]`
 
@@ -974,6 +1007,9 @@ anvil never turns Tailscale SSH off — not for `ssh = false`, not on
 | `version` | `"v1.3.0"` — must be a pinned `vMAJOR.MINOR.PATCH`; `"latest"` and other floating tags are rejected at validation. v1.x cannot open data written before v0.16: apply refuses (`FAILED:`) to replace an older running container; pin its version, or remove it and set a new `data_dir` |
 | `retention` | unset (TTLs untouched) — `"30d"` (`h`/`d`/`w`): every apply sets it as the TTL of every database, so older rows expire; needs `version` ≥ `"v0.12.0"`. Rollback leaves the TTL |
 | `memory_max` | unset — container memory limit, e.g. `"2G"` (`K`/`M`/`G`/`T`): compose `mem_limit`, Quadlet `MemoryMax=` |
+| `max_restarts` | `5` — failed restarts after which the container stays stopped until the next apply or reboot (`0` = no limit) |
+| `log_level` | unset (GreptimeDB default `"info"`) — `"error"`, `"warn"`, `"info"`, `"debug"`, or `"trace"`, passed via `--log-level` on both Docker Compose and Podman Quadlet |
+| `max_log_files` | unset (GreptimeDB default `720`, i.e. 30 days of hourly rotated files) — `1..=720`, passed via `GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES` on both Docker Compose and Podman Quadlet |
 
 ### `[itsaplan]`
 

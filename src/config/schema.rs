@@ -556,11 +556,47 @@ fn default_journald_system_max_use() -> String {
 /// adding a name here without a body cannot ship silently.
 pub const AUDITD_RULE_SETS: &[&str] = &["cis-level1"];
 
+/// Upper bound on `auditd.exclude_delete_auids` and `auditd.exclude_access_auids`
+/// entries per list.
+pub const AUDITD_MAX_EXCLUDE_AUIDS: usize = 16;
+
+/// Upper bound on `auditd.sensitive_paths` and `auditd.extra_watches` entries
+/// per list.
+pub const AUDITD_MAX_PATHS: usize = 32;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditdSection {
     #[serde(default = "AuditdSection::d_rule_set")]
     pub rule_set: String,
+    /// Numeric login UIDs (`auid` in `1000..u32::MAX`, max 16) quieted for
+    /// non-root (`uid!=0`, `euid!=0`) `delete` events **only outside** Tier 1
+    /// sensitive host directories.
+    #[serde(default)]
+    pub exclude_delete_auids: Vec<u32>,
+    /// Numeric login UIDs (`auid` in `1000..u32::MAX`, max 16) quieted for
+    /// non-root (`uid!=0`, `euid!=0`) `access` (`-EACCES`/`-EPERM`) events
+    /// **only outside** Tier 1 sensitive host directories.
+    #[serde(default)]
+    pub exclude_access_auids: Vec<u32>,
+    /// Additional absolute host directory paths (max 32) added to Tier 1
+    /// alongside the built-in sensitive defaults (`/etc`, `/root`, `/var/log`,
+    /// `/var/backups`, `/usr/local`, `/opt`, `/var/lib/docker`).
+    #[serde(default)]
+    pub sensitive_paths: Vec<String>,
+    /// Additional absolute host file or directory paths (max 32) watched via
+    /// `-w <path> -p wa -k sensitive` (catches both unlink/rename and in-place
+    /// writes, guarded at deploy-time generation with `[ -e <path> ]`).
+    #[serde(default)]
+    pub extra_watches: Vec<String>,
+    /// Optional override for `max_log_file` (MiB, `8..=1024`) in
+    /// `/etc/audit/auditd.conf`. Unset leaves the distro setting alone.
+    #[serde(default)]
+    pub max_log_file_mb: Option<u32>,
+    /// Optional override for `num_logs` (rotated files kept, `2..=100`) in
+    /// `/etc/audit/auditd.conf`. Unset leaves the distro setting alone.
+    #[serde(default)]
+    pub num_logs: Option<u32>,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -1133,6 +1169,9 @@ impl OpenbaoSection {
 
 // --- [greptimedb] (R45) -----------------------------------------------------
 
+/// Valid GreptimeDB log levels (`LoggingOptions.level` / global `--log-level`).
+pub const GREPTIMEDB_LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GreptimedbSection {
@@ -1161,6 +1200,15 @@ pub struct GreptimedbSection {
     /// next apply or reboot. `0`: no limit.
     #[serde(default = "GreptimedbSection::d_max_restarts")]
     pub max_restarts: u16,
+    /// Optional GreptimeDB log level (`"error"`, `"warn"`, `"info"`, `"debug"`,
+    /// `"trace"`). Unset leaves GreptimeDB's default (`"info"`).
+    #[serde(default)]
+    pub log_level: Option<String>,
+    /// Optional cap on hourly rotated log files kept in `data_dir/logs`
+    /// (`1..=720`; GreptimeDB defaults to 720 = 30 days). Unset leaves
+    /// GreptimeDB's default.
+    #[serde(default)]
+    pub max_log_files: Option<u32>,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -2453,6 +2501,35 @@ jwt_secret = "j"
     fn auditd_crowdsec_tls_hetzner_defaults_are_pinned() {
         let a: AuditdSection = empty();
         assert_eq!(a.rule_set, "cis-level1");
+        assert!(a.exclude_delete_auids.is_empty());
+        assert!(a.exclude_access_auids.is_empty());
+        assert!(a.sensitive_paths.is_empty());
+        assert!(a.extra_watches.is_empty());
+        assert_eq!(a.max_log_file_mb, None);
+        assert_eq!(a.num_logs, None);
+        let configured: AuditdSection = toml::from_str(
+            "exclude_delete_auids = [2000, 1500]\n\
+             exclude_access_auids = [1500]\n\
+             sensitive_paths = [\"/srv/app-data\"]\n\
+             extra_watches = [\"/home/builder/.ssh\"]\n\
+             max_log_file_mb = 64\n\
+             num_logs = 10\n",
+        )
+        .unwrap();
+        assert_eq!(configured.exclude_delete_auids, vec![2000, 1500]);
+        assert_eq!(configured.exclude_access_auids, vec![1500]);
+        assert_eq!(configured.sensitive_paths, vec!["/srv/app-data"]);
+        assert_eq!(configured.extra_watches, vec!["/home/builder/.ssh"]);
+        assert_eq!(configured.max_log_file_mb, Some(64));
+        assert_eq!(configured.num_logs, Some(10));
+        assert!(
+            toml::from_str::<AuditdSection>("exclude_file_event_auids = [1500]\n").is_err(),
+            "superseded exclude_file_event_auids must be rejected"
+        );
+        assert!(
+            toml::from_str::<AuditdSection>("unknown_auditd_key = true\n").is_err(),
+            "deny_unknown_fields must still hold on AuditdSection"
+        );
         let c: CrowdsecSection = empty();
         assert_eq!(c.bouncer_mode, None, "the distro package picks the backend");
         let t: TlsSection = empty();
@@ -2518,6 +2595,16 @@ jwt_secret = "j"
         assert_eq!(g.data_dir, "/var/lib/greptimedb");
         assert_eq!(g.listen_address, "127.0.0.1");
         assert_eq!(g.version, "v1.3.0");
+        assert_eq!(g.log_level, None);
+        assert_eq!(g.max_log_files, None);
+        let configured: GreptimedbSection =
+            toml::from_str("log_level = \"warn\"\nmax_log_files = 168\n").unwrap();
+        assert_eq!(configured.log_level.as_deref(), Some("warn"));
+        assert_eq!(configured.max_log_files, Some(168));
+        assert!(
+            toml::from_str::<GreptimedbSection>("unknown_greptimedb_key = true\n").is_err(),
+            "deny_unknown_fields must still hold on GreptimedbSection"
+        );
         let v: VectorSection = empty();
         assert_eq!(v.greptimedb_grpc_port, 4001);
         assert_eq!(v.greptimedb_http_port, 4000);

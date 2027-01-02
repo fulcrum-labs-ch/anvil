@@ -58,6 +58,12 @@ install = ["curl", "vim"]
 
 [auditd]
 rule_set = "cis-level1"
+# exclude_delete_auids = [1500]            # numeric login UIDs (1000..4294967295, max 16) quieted for non-root delete outside Tier 1 sensitive dirs
+# exclude_access_auids = [1500]            # numeric login UIDs (1000..4294967295, max 16) quieted for non-root access denials outside Tier 1 sensitive dirs
+# sensitive_paths = ["/srv/app-data"]      # extra absolute dirs (max 32) added to Tier 1 alongside built-in defaults
+# extra_watches = ["/home/builder/.ssh"]   # extra absolute file/dir watches (max 32, -p wa -k sensitive, guarded with [ -e ])
+# max_log_file_mb = 32                     # 8..=1024; override max_log_file in /etc/audit/auditd.conf (unset = distro default)
+# num_logs = 10                            # 2..=100; override num_logs in /etc/audit/auditd.conf (unset = distro default)
 
 # journald: logs kept across reboots, compressed, capped on disk. journald
 # deletes its oldest entries above the cap: raise it before the first apply on
@@ -162,6 +168,8 @@ login_server = "https://headscale.example.com"
 # every start. Unset = no limit.
 memory_max = "2G"                          # container memory limit
 max_restarts = 5                           # failed restarts until it stays stopped (next apply or reboot starts it); 0 = no limit
+# log_level = "warn"                       # "error" | "warn" | "info" | "debug" | "trace" (unset = GreptimeDB default "info")
+# max_log_files = 168                      # 1..=720 hourly rotated log files kept in data_dir/logs (unset = GreptimeDB default 720)
 
 [vector]
 greptimedb_host = "127.0.0.1"
