@@ -19,4 +19,4 @@ mode, or the old mode's units and files stay.
 | coding_agents | `~/.cache/tmp`: files 7 days after their last use (daily, tmpfiles.d); each `build_cache_dirs` project near `build_cache_max` (every 15 min, soft: not the final binaries; `incremental/` is removed outright); the rest of the home and rootless images unbounded | agents and cargo-sweep it installed, units, build cache timer, caps, `TMPDIR` script, tmpfiles.d rule, marker, setup checkout | the home and everything in it, nodejs, orca-ide | — |
 | updates / apt | apt autoclean every 7 days with `[updates]` | files | packages | — |
 
-Other: journald and auditd use distro limits.
+Other: journald and auditd use distro limits unless configured (`[journald]`, `[auditd]` `max_log_file_mb`/`num_logs`).

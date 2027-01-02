@@ -395,9 +395,23 @@ validated with `crowdsec -t` before the reload.
 
 ### `[auditd]`
 
-`rule_set = "cis-level1"` — the only set shipped today. The admissible names
-and the shipped rule bodies are locked to each other; the written rules
-file's header always names the set actually installed.
+| Field | Default |
+|---|---|
+| `rule_set` | `"cis-level1"` — the only set shipped today; admissible names and rule bodies are locked to each other, and the rules file header names the set installed |
+| `exclude_file_event_auids` | `[]` — numeric login UIDs (`1000..4294967295`, at most 16) excluded **only** from the high-churn `access` (`-EACCES`/`-EPERM`) and `delete` (`unlink`/`rename`) rules (`-F auid!=<uid>`), sorted and deduplicated deterministically |
+| `max_log_file_mb` | unset — optional override (`8..=1024`) for `max_log_file` in `/etc/audit/auditd.conf`; unset leaves the distro setting alone |
+| `num_logs` | unset — optional override (`2..=100`) for `num_logs` in `/etc/audit/auditd.conf`; unset leaves the distro setting alone |
+
+On hosts running rootless containers or dedicated unprivileged build/CI service
+accounts (`auid >= 1000`), high-churn workloads can flood the `access` and
+`delete` rules and rotate out small default `auditd.conf` rings. Listing those
+accounts' numeric UIDs in `exclude_file_event_auids` (for example
+`exclude_file_event_auids = [1500, 2000]`) scopes the exclusion strictly to
+those two rule groups while keeping every other CIS rule (`identity`,
+`privileged`, `scope`, `perm_mod`, `mounts`, `modules`, …) intact. When
+`max_log_file_mb` or `num_logs` is set, anvil edits only those keys in place
+in `/etc/audit/auditd.conf` (preserving the rest of the distro file and backing
+it up for rollback) and reloads `auditd`.
 
 ### `[journald]`
 

@@ -556,11 +556,29 @@ fn default_journald_system_max_use() -> String {
 /// adding a name here without a body cannot ship silently.
 pub const AUDITD_RULE_SETS: &[&str] = &["cis-level1"];
 
+/// Upper bound on `auditd.exclude_file_event_auids` entries (keeps each
+/// kernel audit rule well under Linux's `AUDIT_MAX_FIELDS` limit).
+pub const AUDITD_MAX_EXCLUDE_AUIDS: usize = 16;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditdSection {
     #[serde(default = "AuditdSection::d_rule_set")]
     pub rule_set: String,
+    /// Numeric login UIDs (`auid` in `1000..u32::MAX`) excluded **only** from
+    /// the high-churn `access` and `delete` file-event rules (e.g. dedicated
+    /// unprivileged build/CI or rootless-container accounts). All other CIS
+    /// rules stay unchanged.
+    #[serde(default)]
+    pub exclude_file_event_auids: Vec<u32>,
+    /// Optional override for `max_log_file` (MiB, `8..=1024`) in
+    /// `/etc/audit/auditd.conf`. Unset leaves the distro setting alone.
+    #[serde(default)]
+    pub max_log_file_mb: Option<u32>,
+    /// Optional override for `num_logs` (rotated files kept, `2..=100`) in
+    /// `/etc/audit/auditd.conf`. Unset leaves the distro setting alone.
+    #[serde(default)]
+    pub num_logs: Option<u32>,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -2453,6 +2471,20 @@ jwt_secret = "j"
     fn auditd_crowdsec_tls_hetzner_defaults_are_pinned() {
         let a: AuditdSection = empty();
         assert_eq!(a.rule_set, "cis-level1");
+        assert!(a.exclude_file_event_auids.is_empty());
+        assert_eq!(a.max_log_file_mb, None);
+        assert_eq!(a.num_logs, None);
+        let configured: AuditdSection = toml::from_str(
+            "exclude_file_event_auids = [2000, 1500]\nmax_log_file_mb = 64\nnum_logs = 10\n",
+        )
+        .unwrap();
+        assert_eq!(configured.exclude_file_event_auids, vec![2000, 1500]);
+        assert_eq!(configured.max_log_file_mb, Some(64));
+        assert_eq!(configured.num_logs, Some(10));
+        assert!(
+            toml::from_str::<AuditdSection>("unknown_auditd_key = true\n").is_err(),
+            "deny_unknown_fields must still hold on AuditdSection"
+        );
         let c: CrowdsecSection = empty();
         assert_eq!(c.bouncer_mode, None, "the distro package picks the backend");
         let t: TlsSection = empty();

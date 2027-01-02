@@ -657,6 +657,35 @@ impl Config {
             // truth in schema::AUDITD_RULE_SETS); naming anything else must
             // fail loudly instead of silently applying no rules.
             validate_enum("auditd.rule_set", &a.rule_set, AUDITD_RULE_SETS)?;
+            if a.exclude_file_event_auids.len() > AUDITD_MAX_EXCLUDE_AUIDS {
+                return Err(AnvilError::Validation(format!(
+                    "auditd.exclude_file_event_auids has {} entries (at most {AUDITD_MAX_EXCLUDE_AUIDS})",
+                    a.exclude_file_event_auids.len()
+                )));
+            }
+            for &uid in &a.exclude_file_event_auids {
+                if !(1000..u32::MAX).contains(&uid) {
+                    return Err(AnvilError::Validation(format!(
+                        "auditd.exclude_file_event_auids = {uid} must be in 1000..{} \
+                         (system UIDs < 1000 and unset auid 4294967295 cannot be excluded)",
+                        u32::MAX
+                    )));
+                }
+            }
+            if let Some(mb) = a.max_log_file_mb {
+                if !(8..=1024).contains(&mb) {
+                    return Err(AnvilError::Validation(format!(
+                        "auditd.max_log_file_mb = {mb} must be in 8..=1024"
+                    )));
+                }
+            }
+            if let Some(n) = a.num_logs {
+                if !(2..=100).contains(&n) {
+                    return Err(AnvilError::Validation(format!(
+                        "auditd.num_logs = {n} must be in 2..=100"
+                    )));
+                }
+            }
         }
         if let Some(t) = &self.tls {
             validate_enum("tls.provider", &t.provider, &["certbot", "acme.sh"])?;
@@ -5531,6 +5560,74 @@ mod tests {
         assert!(msg.contains("auditd.rule_set"), "{msg}");
         assert!(msg.contains("expected one of"), "{msg}");
         assert!(msg.contains("cis-level1"), "{msg}");
+    }
+
+    #[test]
+    fn auditd_noise_control_and_retention_validation_boundaries() {
+        // Valid boundaries: auid 1000 and u32::MAX - 1, up to 16 entries,
+        // max_log_file_mb 8..=1024, num_logs 2..=100.
+        let sixteen: String = (1000..1016)
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        host_plus(&format!(
+            "[auditd]\nexclude_file_event_auids = [{sixteen}]\n\
+             max_log_file_mb = 8\nnum_logs = 2\n"
+        ))
+        .validate()
+        .expect("lower boundaries and 16 auids valid");
+
+        host_plus(&format!(
+            "[auditd]\nexclude_file_event_auids = [{}]\n\
+             max_log_file_mb = 1024\nnum_logs = 100\n",
+            u32::MAX - 1
+        ))
+        .validate()
+        .expect("upper boundaries valid");
+
+        // System UIDs (< 1000) and unset loginuid (4294967295) must be rejected.
+        for bad_uid in [0u32, 999, u32::MAX] {
+            let err = host_plus(&format!(
+                "[auditd]\nexclude_file_event_auids = [{bad_uid}]\n"
+            ))
+            .validate()
+            .expect_err(&format!("uid {bad_uid} must be rejected"));
+            assert!(
+                err.to_string().contains("auditd.exclude_file_event_auids"),
+                "{err}"
+            );
+        }
+
+        // Oversized auid list (> 16) rejected.
+        let seventeen: String = (1000..1017)
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let err = host_plus(&format!(
+            "[auditd]\nexclude_file_event_auids = [{seventeen}]\n"
+        ))
+        .validate()
+        .expect_err("17 auids must be rejected");
+        assert!(
+            err.to_string().contains("auditd.exclude_file_event_auids"),
+            "{err}"
+        );
+
+        // max_log_file_mb out of 8..=1024 rejected.
+        for bad_mb in [0u32, 7, 1025] {
+            let err = host_plus(&format!("[auditd]\nmax_log_file_mb = {bad_mb}\n"))
+                .validate()
+                .expect_err(&format!("max_log_file_mb={bad_mb} must be rejected"));
+            assert!(err.to_string().contains("auditd.max_log_file_mb"), "{err}");
+        }
+
+        // num_logs out of 2..=100 rejected.
+        for bad_n in [0u32, 1, 101] {
+            let err = host_plus(&format!("[auditd]\nnum_logs = {bad_n}\n"))
+                .validate()
+                .expect_err(&format!("num_logs={bad_n} must be rejected"));
+            assert!(err.to_string().contains("auditd.num_logs"), "{err}");
+        }
     }
 
     #[test]
