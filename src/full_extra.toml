@@ -168,6 +168,8 @@ login_server = "https://headscale.example.com"
 # every start. Unset = no limit.
 memory_max = "2G"                          # container memory limit
 max_restarts = 5                           # failed restarts until it stays stopped (next apply or reboot starts it); 0 = no limit
+# log_level = "warn"                       # "error" | "warn" | "info" | "debug" | "trace" (unset = GreptimeDB default "info")
+# max_log_files = 168                      # 1..=720 hourly rotated log files kept in data_dir/logs (unset = GreptimeDB default 720)
 
 [vector]
 greptimedb_host = "127.0.0.1"

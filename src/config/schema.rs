@@ -1169,6 +1169,9 @@ impl OpenbaoSection {
 
 // --- [greptimedb] (R45) -----------------------------------------------------
 
+/// Valid GreptimeDB log levels (`LoggingOptions.level` / global `--log-level`).
+pub const GREPTIMEDB_LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GreptimedbSection {
@@ -1197,6 +1200,15 @@ pub struct GreptimedbSection {
     /// next apply or reboot. `0`: no limit.
     #[serde(default = "GreptimedbSection::d_max_restarts")]
     pub max_restarts: u16,
+    /// Optional GreptimeDB log level (`"error"`, `"warn"`, `"info"`, `"debug"`,
+    /// `"trace"`). Unset leaves GreptimeDB's default (`"info"`).
+    #[serde(default)]
+    pub log_level: Option<String>,
+    /// Optional cap on hourly rotated log files kept in `data_dir/logs`
+    /// (`1..=720`; GreptimeDB defaults to 720 = 30 days). Unset leaves
+    /// GreptimeDB's default.
+    #[serde(default)]
+    pub max_log_files: Option<u32>,
     #[serde(default)]
     pub order_override: OrderOverride,
 }
@@ -2583,6 +2595,16 @@ jwt_secret = "j"
         assert_eq!(g.data_dir, "/var/lib/greptimedb");
         assert_eq!(g.listen_address, "127.0.0.1");
         assert_eq!(g.version, "v1.3.0");
+        assert_eq!(g.log_level, None);
+        assert_eq!(g.max_log_files, None);
+        let configured: GreptimedbSection =
+            toml::from_str("log_level = \"warn\"\nmax_log_files = 168\n").unwrap();
+        assert_eq!(configured.log_level.as_deref(), Some("warn"));
+        assert_eq!(configured.max_log_files, Some(168));
+        assert!(
+            toml::from_str::<GreptimedbSection>("unknown_greptimedb_key = true\n").is_err(),
+            "deny_unknown_fields must still hold on GreptimedbSection"
+        );
         let v: VectorSection = empty();
         assert_eq!(v.greptimedb_grpc_port, 4001);
         assert_eq!(v.greptimedb_http_port, 4000);

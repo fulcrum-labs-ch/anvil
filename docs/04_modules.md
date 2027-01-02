@@ -258,6 +258,9 @@ These constraints are **hard edges** that no `order_override` or
   compose project starts on the same `data_dir`; rollback brings the old
   unit back. `[containers.compose.greptimedb]` is reserved. Imports four
   Perses dashboards (`/etc/anvil/greptimedb-dashboards/`) after each start.
+  Optional `log_level` (`--log-level`) and `max_log_files`
+  (`GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES`) tune GreptimeDB's logging
+  on both Docker Compose and Podman Quadlets.
 - **itsaplan** — [It's a Plan](https://itsaplan.dev) (issue tracker) as the
   internal compose project `itsaplan` (same machinery as **containers**):
   Postgres, RustFS and the four release images pinned to `version`; web and

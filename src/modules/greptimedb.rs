@@ -135,6 +135,20 @@ impl GreptimedbModule {
         } else {
             ""
         };
+        let env = c
+            .max_log_files
+            .map(|n| {
+                format!(
+                    "\x20   environment:\n\
+                     \x20     GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES: \"{n}\"\n"
+                )
+            })
+            .unwrap_or_default();
+        let log_level = c
+            .log_level
+            .as_deref()
+            .map(|lvl| format!(", --log-level, {lvl}"))
+            .unwrap_or_default();
         format!(
             "# Managed by anvil — do not edit by hand\n\
              services:\n\
@@ -149,10 +163,11 @@ impl GreptimedbModule {
              \x20     - \"{bind}:{grpc}:4001\"\n\
              \x20     - \"{bind}:{mysql}:4002\"\n\
              \x20     - \"{bind}:{postgres}:4003\"\n\
+             {env}\
              \x20   volumes:\n\
              \x20     - {data}\n\
              \x20   command: [standalone, start, --http-addr, \"0.0.0.0:4000\", --rpc-addr, \"0.0.0.0:4001\", \
-             --mysql-addr, \"0.0.0.0:4002\", --postgres-addr, \"0.0.0.0:4003\", --data-home, /greptimedb_data]\n\
+             --mysql-addr, \"0.0.0.0:4002\", --postgres-addr, \"0.0.0.0:4003\", --data-home, /greptimedb_data{log_level}]\n\
              {mem}",
             restart = match c.max_restarts {
                 0 => "always".to_string(),
@@ -183,6 +198,15 @@ impl GreptimedbModule {
         } else {
             String::new()
         };
+        let env = c
+            .max_log_files
+            .map(|n| format!("Environment=GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES={n}\n"))
+            .unwrap_or_default();
+        let log_level = c
+            .log_level
+            .as_deref()
+            .map(|lvl| format!(" --log-level {lvl}"))
+            .unwrap_or_default();
         format!(
             "# Managed by anvil — do not edit by hand\n\
              [Unit]\n\
@@ -196,9 +220,10 @@ impl GreptimedbModule {
              PublishPort={bind}:{grpc}:4001\n\
              PublishPort={bind}:{mysql}:4002\n\
              PublishPort={bind}:{postgres}:4003\n\
+             {env}\
              Volume={data}:/greptimedb_data\n\
              Exec=standalone start --http-addr 0.0.0.0:4000 --rpc-addr 0.0.0.0:4001 \
-             --mysql-addr 0.0.0.0:4002 --postgres-addr 0.0.0.0:4003 --data-home /greptimedb_data\n\
+             --mysql-addr 0.0.0.0:4002 --postgres-addr 0.0.0.0:4003 --data-home /greptimedb_data{log_level}\n\
              \n\
              [Service]\n\
              Restart=always\n\
@@ -502,6 +527,8 @@ mod tests {
             retention: None,
             memory_max: None,
             max_restarts: 5,
+            log_level: None,
+            max_log_files: None,
             order_override: Default::default(),
         };
         mutate(&mut cfg);
@@ -611,6 +638,168 @@ mod tests {
         assert!(m
             .quadlet_content()
             .contains("[Service]\nRestart=always\nMemoryMax=2G\n\n[Install]"));
+    }
+
+    #[test]
+    fn log_controls_are_opt_in_and_rendered_on_both_engines() {
+        let base = module(|_| {});
+        let base_compose = base.compose_content();
+        let base_quadlet = base.quadlet_content();
+        // Unset: byte-for-byte identical to the pre-feature output.
+        assert_eq!(
+            base_compose,
+            "# Managed by anvil — do not edit by hand\n\
+             services:\n\
+             \x20 greptimedb:\n\
+             \x20   image: \"greptime/greptimedb:v0.9.5\"\n\
+             \x20   container_name: greptimedb\n\
+             \x20   restart: \"on-failure:5\"\n\
+             \x20   userns_mode: host\n\
+             \x20   ports:\n\
+             \x20     - \"127.0.0.1:4000:4000\"\n\
+             \x20     - \"127.0.0.1:4001:4001\"\n\
+             \x20     - \"127.0.0.1:4002:4002\"\n\
+             \x20     - \"127.0.0.1:4003:4003\"\n\
+             \x20   volumes:\n\
+             \x20     - '/var/lib/greptimedb:/greptimedb_data'\n\
+             \x20   command: [standalone, start, --http-addr, \"0.0.0.0:4000\", --rpc-addr, \"0.0.0.0:4001\", \
+             --mysql-addr, \"0.0.0.0:4002\", --postgres-addr, \"0.0.0.0:4003\", --data-home, /greptimedb_data]\n"
+        );
+        assert_eq!(
+            base_quadlet,
+            "# Managed by anvil — do not edit by hand\n\
+             [Unit]\n\
+             Description=GreptimeDB (anvil-managed)\n\
+             StartLimitIntervalSec=1d\n\
+             StartLimitBurst=6\n\
+             \n\
+             [Container]\n\
+             Image=docker.io/greptime/greptimedb:v0.9.5\n\
+             ContainerName=greptimedb\n\
+             PublishPort=127.0.0.1:4000:4000\n\
+             PublishPort=127.0.0.1:4001:4001\n\
+             PublishPort=127.0.0.1:4002:4002\n\
+             PublishPort=127.0.0.1:4003:4003\n\
+             Volume=/var/lib/greptimedb:/greptimedb_data\n\
+             Exec=standalone start --http-addr 0.0.0.0:4000 --rpc-addr 0.0.0.0:4001 \
+             --mysql-addr 0.0.0.0:4002 --postgres-addr 0.0.0.0:4003 --data-home /greptimedb_data\n\
+             \n\
+             [Service]\n\
+             Restart=always\n\
+             \n\
+             [Install]\n\
+             WantedBy=multi-user.target\n"
+        );
+
+        // log_level only: CLI flag on both engines, no environment block.
+        let lvl = module(|c| c.log_level = Some("warn".into()));
+        let lc = lvl.compose_content();
+        let lq = lvl.quadlet_content();
+        assert!(
+            lc.contains("--data-home, /greptimedb_data, --log-level, warn]\n"),
+            "{lc}"
+        );
+        assert!(!lc.contains("environment:"), "{lc}");
+        assert!(
+            lq.contains("--data-home /greptimedb_data --log-level warn\n"),
+            "{lq}"
+        );
+        assert!(!lq.contains("Environment="), "{lq}");
+
+        // max_log_files only: GreptimeDB's layered env var on both engines, no --log-level.
+        let files = module(|c| c.max_log_files = Some(168));
+        let fc = files.compose_content();
+        let fq = files.quadlet_content();
+        assert!(
+            fc.contains(
+                "\x20   environment:\n\
+                 \x20     GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES: \"168\"\n"
+            ),
+            "{fc}"
+        );
+        assert!(!fc.contains("--log-level"), "{fc}");
+        assert!(
+            fq.contains("Environment=GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES=168\n"),
+            "{fq}"
+        );
+        assert!(!fq.contains("--log-level"), "{fq}");
+
+        // Both together: both engines render cleanly, compose parses as YAML,
+        // and all scripts parse under bash -n.
+        let both = module(|c| {
+            c.log_level = Some("error".into());
+            c.max_log_files = Some(24);
+        });
+        let bc = both.compose_content();
+        let bq = both.quadlet_content();
+        assert!(
+            bc.contains("--data-home, /greptimedb_data, --log-level, error]\n"),
+            "{bc}"
+        );
+        assert!(
+            bc.contains("GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES: \"24\"\n"),
+            "{bc}"
+        );
+        assert!(
+            bq.contains("--data-home /greptimedb_data --log-level error\n"),
+            "{bq}"
+        );
+        assert!(
+            bq.contains("Environment=GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES=24\n"),
+            "{bq}"
+        );
+
+        // Verify YAML structure when PyYAML is available.
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let py = "import sys,yaml,json; s=yaml.safe_load(sys.stdin)['services']['greptimedb']; \
+                  print(json.dumps([s['command'], s['environment']]))";
+        if let Ok(mut child) = Command::new("python3")
+            .args(["-c", py])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(bc.as_bytes());
+            }
+            let out = child.wait_with_output().unwrap();
+            if out.status.success() {
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    r#"[["standalone", "start", "--http-addr", "0.0.0.0:4000", "--rpc-addr", "0.0.0.0:4001", "--mysql-addr", "0.0.0.0:4002", "--postgres-addr", "0.0.0.0:4003", "--data-home", "/greptimedb_data", "--log-level", "error"], {"GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES": "24"}]"#
+                );
+            }
+        }
+
+        for engine in [Engine::Docker, Engine::Podman] {
+            let d = module(|c| {
+                c.log_level = Some("warn".into());
+                c.max_log_files = Some(168);
+            })
+            .engine(engine)
+            .declaration();
+            for script in [d.render_probe(), d.render_apply(), d.render_rollback()] {
+                let mut ch = Command::new("bash")
+                    .arg("-n")
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                ch.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(script.as_bytes())
+                    .unwrap();
+                let out = ch.wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "bash -n failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
     }
 
     #[test]

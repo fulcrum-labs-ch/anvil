@@ -1007,6 +1007,9 @@ anvil never turns Tailscale SSH off — not for `ssh = false`, not on
 | `version` | `"v1.3.0"` — must be a pinned `vMAJOR.MINOR.PATCH`; `"latest"` and other floating tags are rejected at validation. v1.x cannot open data written before v0.16: apply refuses (`FAILED:`) to replace an older running container; pin its version, or remove it and set a new `data_dir` |
 | `retention` | unset (TTLs untouched) — `"30d"` (`h`/`d`/`w`): every apply sets it as the TTL of every database, so older rows expire; needs `version` ≥ `"v0.12.0"`. Rollback leaves the TTL |
 | `memory_max` | unset — container memory limit, e.g. `"2G"` (`K`/`M`/`G`/`T`): compose `mem_limit`, Quadlet `MemoryMax=` |
+| `max_restarts` | `5` — failed restarts after which the container stays stopped until the next apply or reboot (`0` = no limit) |
+| `log_level` | unset (GreptimeDB default `"info"`) — `"error"`, `"warn"`, `"info"`, `"debug"`, or `"trace"`, passed via `--log-level` on both Docker Compose and Podman Quadlet |
+| `max_log_files` | unset (GreptimeDB default `720`, i.e. 30 days of hourly rotated files) — `1..=720`, passed via `GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES` on both Docker Compose and Podman Quadlet |
 
 ### `[itsaplan]`
 

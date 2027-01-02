@@ -1111,6 +1111,16 @@ impl Config {
             if let Some(m) = &g.memory_max {
                 validate_greptimedb_memory_max(m)?;
             }
+            if let Some(level) = &g.log_level {
+                validate_enum("greptimedb.log_level", level, GREPTIMEDB_LOG_LEVELS)?;
+            }
+            if let Some(n) = g.max_log_files {
+                if !(1..=720).contains(&n) {
+                    return Err(AnvilError::Validation(format!(
+                        "greptimedb.max_log_files = {n} must be in 1..=720"
+                    )));
+                }
+            }
             // CR9: greptimedb owns the compose project (Podman: Quadlet) of its name.
             if let Some(c) = &self.containers {
                 for (kind, taken) in [
@@ -6436,6 +6446,35 @@ mod tests {
             let c = host_plus(&format!("[greptimedb]\nversion = {bad:?}\n"));
             let err = c.validate().expect_err(&format!("{bad:?} must fail"));
             assert!(err.to_string().contains("greptimedb.version"), "{err}");
+        }
+    }
+
+    #[test]
+    fn greptimedb_log_controls_are_validated() {
+        for lvl in ["error", "warn", "info", "debug", "trace"] {
+            host_plus(&format!("[greptimedb]\nlog_level = {lvl:?}\n"))
+                .validate()
+                .unwrap_or_else(|e| panic!("log_level {lvl:?} must be valid: {e}"));
+        }
+        for bad in ["", "WARN", "warning", "fatal", "off", "info,hyper=warn"] {
+            let err = host_plus(&format!("[greptimedb]\nlog_level = {bad:?}\n"))
+                .validate()
+                .expect_err(&format!("log_level {bad:?} must be rejected"));
+            assert!(err.to_string().contains("greptimedb.log_level"), "{err}");
+        }
+        for ok in [1u32, 168, 720] {
+            host_plus(&format!("[greptimedb]\nmax_log_files = {ok}\n"))
+                .validate()
+                .unwrap_or_else(|e| panic!("max_log_files {ok} must be valid: {e}"));
+        }
+        for bad in [0u32, 721, u32::MAX] {
+            let err = host_plus(&format!("[greptimedb]\nmax_log_files = {bad}\n"))
+                .validate()
+                .expect_err(&format!("max_log_files {bad} must be rejected"));
+            assert!(
+                err.to_string().contains("greptimedb.max_log_files"),
+                "{err}"
+            );
         }
     }
 
