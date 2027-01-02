@@ -604,34 +604,46 @@ impl Module for AuditdModule {
         // `augenrules --load` compiles rules.d and loads them into the kernel;
         // a non-zero exit (bad rule) triggers auto-revert of the rules file
         // (and any in-place `auditd.conf` edit registered in `__reverts`).
-        // Prefer `reload` (SIGHUP) before `restart`: Debian/Ubuntu's
-        // `auditd.service` sets `RefuseManualStop=yes`, so `systemctl restart`
-        // is refused while `systemctl reload` signals auditd to re-read
-        // `auditd.conf` cleanly without disturbing loaded rules.
+        // Send SIGHUP directly to auditd's main process first so `auditd.conf`
+        // is re-read in place (upstream `auditd.service` defines no
+        // `ExecReload=` and may set `RefuseManualStop=yes`), falling back to
+        // reload/restart. When retention overrides are configured, do not mask
+        // reload failure with `|| true` so `ReloadGuard` fails and reverts
+        // `auditd.conf`.
+        let conf_pairs = self.conf_pairs();
+        let reload_core = "systemctl kill --kill-who=main -s HUP auditd 2>/dev/null \
+                           || systemctl reload auditd 2>/dev/null \
+                           || service auditd reload 2>/dev/null \
+                           || systemctl restart auditd 2>/dev/null \
+                           || service auditd restart 2>/dev/null";
+        let reload = if conf_pairs.is_empty() {
+            format!("{{ {reload_core} || true; }}")
+        } else {
+            format!("{{ {reload_core}; }}")
+        };
         let guard = ReloadGuard {
             describe: "auditd rules".into(),
             validate: "augenrules --load".into(),
-            reload: "{ systemctl reload auditd 2>/dev/null \
-                     || service auditd reload 2>/dev/null \
-                     || systemctl restart auditd 2>/dev/null \
-                     || service auditd restart 2>/dev/null || true; }"
-                .into(),
+            reload,
         };
-        let mut decl = Declaration::new("auditd").command(install_command());
-        let conf_pairs = self.conf_pairs();
+        // Edit `auditd.conf` after `rules_loaded_command` so a pre-guard
+        // initial rule-load failure cannot leave an un-reverted `auditd.conf`
+        // edit behind.
+        let mut decl = Declaration::new("auditd")
+            .command(install_command())
+            .command(rules_loaded_command());
         if !conf_pairs.is_empty() {
             decl = decl
                 .command(auditd_conf_command(AUDITD_CONF, &conf_pairs))
                 .command_file(AUDITD_CONF);
         }
-        decl.command(rules_loaded_command())
-            .file(ManagedFile::computed(
-                RULES_FILE,
-                self.content_generator(),
-                "0640",
-                "root:root",
-            ))
-            .guarded_reload(guard)
+        decl.file(ManagedFile::computed(
+            RULES_FILE,
+            self.content_generator(),
+            "0640",
+            "root:root",
+        ))
+        .guarded_reload(guard)
     }
 }
 
@@ -696,13 +708,25 @@ mod tests {
             std::fs::write(&ausyscall, body).unwrap();
             std::fs::set_permissions(&ausyscall, PermissionsExt::from_mode(0o755)).unwrap();
         }
-        let path_env = if fchmodat2_ok.is_some() {
-            format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
-        } else {
-            // Exclude any host `ausyscall` while keeping standard tools.
-            format!("{}:/usr/bin:/bin", dir.display())
+        let host_path = std::env::var("PATH").unwrap_or_default();
+        let find_bin = |name: &str| {
+            host_path
+                .split(':')
+                .map(|p| std::path::Path::new(p).join(name))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("{name} binary on PATH"))
         };
-        let out = std::process::Command::new("bash")
+        let bash_bin = find_bin("bash");
+        let path_env = if fchmodat2_ok.is_some() {
+            format!("{}:{host_path}", dir.display())
+        } else {
+            // Isolate PATH to only the tools the generator needs (`dpkg` stub
+            // and `base64`), excluding `/usr/bin` so a host with `ausyscall`
+            // installed cannot break the absent-tool test case.
+            std::os::unix::fs::symlink(find_bin("base64"), dir.join("base64")).unwrap();
+            dir.display().to_string()
+        };
+        let out = std::process::Command::new(bash_bin)
             .args(["-euo", "pipefail", "-c", script])
             .env("PATH", path_env)
             .output()
@@ -1256,7 +1280,13 @@ mod tests {
         assert!(probe.contains(AUDITD_CONF));
         assert!(probe.contains("'max_log_file'='64'"));
         assert!(probe.contains("'num_logs'='10'"));
-        for mutation in ["cp -a", "mktemp", "__reverts", "systemctl reload"] {
+        for mutation in [
+            "cp -a",
+            "mktemp",
+            "__reverts",
+            "systemctl kill",
+            "systemctl reload",
+        ] {
             assert!(
                 !probe.contains(mutation),
                 "probe must be read-only: {mutation}"
@@ -1265,19 +1295,19 @@ mod tests {
 
         let apply = decl.render_apply();
         let install = apply.find("install auditd").expect("install");
-        let conf = apply.find("auditd.conf retention settings").expect("conf");
         let loaded = apply
             .find("auditd active with rules loaded")
             .expect("rules loaded");
+        let conf = apply.find("auditd.conf retention settings").expect("conf");
         let rules = apply.find(&format!("# file: {RULES_FILE}")).expect("rules");
         let guard_val = apply.rfind("augenrules --load").expect("guard validate");
         let guard_rel = apply
-            .rfind("systemctl reload auditd")
-            .expect("guard reload");
+            .rfind("systemctl kill --kill-who=main -s HUP auditd")
+            .expect("guard SIGHUP reload");
         assert!(
-            install < conf
-                && conf < loaded
-                && loaded < rules
+            install < loaded
+                && loaded < conf
+                && conf < rules
                 && rules < guard_val
                 && guard_val < guard_rel,
             "unexpected ordering in apply:\n{apply}"
@@ -1286,9 +1316,61 @@ mod tests {
         assert!(apply.contains("__reverts+=('/etc/audit/auditd.conf')"));
         assert!(apply.contains("mktemp -p \"$__rundir\""));
 
+        // With retention overrides configured, reload failure must NOT be masked
+        // by `|| true`, so ReloadGuard reverts auditd.conf if every reload path fails.
+        let reload_with_conf = decl.reload.as_ref().expect("reload guard").reload.clone();
+        assert!(
+            !reload_with_conf.contains("|| true"),
+            "retention reload must propagate failure: {reload_with_conf}"
+        );
+        let fail_status = std::process::Command::new("bash")
+            .args([
+                "-euo",
+                "pipefail",
+                "-c",
+                &format!(
+                    "systemctl() {{ return 1; }}; service() {{ return 1; }}\n{reload_with_conf}"
+                ),
+            ])
+            .status()
+            .unwrap();
+        assert!(
+            !fail_status.success(),
+            "retention reload must exit non-zero when all reload/restart commands fail"
+        );
+        // SIGHUP via systemctl kill succeeds in place without falling through to restart.
+        let hup_out = std::process::Command::new("bash")
+            .args([
+                "-euo",
+                "pipefail",
+                "-c",
+                &format!(
+                    "systemctl() {{ printf '%s\\n' \"$*\"; [ \"$1\" = kill ]; }}; \
+                     service() {{ printf 'SERVICE:%s\\n' \"$*\"; return 1; }}\n{reload_with_conf}"
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(hup_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&hup_out.stdout),
+            "kill --kill-who=main -s HUP auditd\n"
+        );
+
+        // Rules-only (no auditd.conf overrides) keeps best-effort `|| true`.
+        let rules_only_reload = module("cis-level1")
+            .declaration()
+            .reload
+            .expect("reload guard")
+            .reload;
+        assert!(
+            rules_only_reload.contains("|| true"),
+            "rules-only reload keeps best-effort fallback: {rules_only_reload}"
+        );
+
         let rb = decl.render_rollback();
         assert!(rb.contains(AUDITD_CONF));
-        assert!(rb.contains("systemctl reload auditd"));
+        assert!(rb.contains("systemctl kill --kill-who=main -s HUP auditd"));
 
         // Single-key overrides only touch the requested key.
         let only_mb = module_toml("max_log_file_mb = 32\n")

@@ -749,28 +749,40 @@ mod tests {
             "{bq}"
         );
 
-        // Verify YAML structure when PyYAML is available.
+        // Verify YAML structure when PyYAML is available; once PyYAML is
+        // present, any YAML parse failure must fail this test rather than skip.
         use std::io::Write as _;
         use std::process::{Command, Stdio};
-        let py = "import sys,yaml,json; s=yaml.safe_load(sys.stdin)['services']['greptimedb']; \
-                  print(json.dumps([s['command'], s['environment']]))";
-        if let Ok(mut child) = Command::new("python3")
-            .args(["-c", py])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+        let has_pyyaml = Command::new("python3")
+            .args(["-c", "import yaml"])
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-        {
+            .status()
+            .is_ok_and(|s| s.success());
+        if has_pyyaml {
+            let py =
+                "import sys,yaml,json; s=yaml.safe_load(sys.stdin)['services']['greptimedb']; \
+                      print(json.dumps([s['command'], s['environment']]))";
+            let mut child = Command::new("python3")
+                .args(["-c", py])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn python3");
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(bc.as_bytes());
+                stdin.write_all(bc.as_bytes()).unwrap();
             }
             let out = child.wait_with_output().unwrap();
-            if out.status.success() {
-                assert_eq!(
-                    String::from_utf8_lossy(&out.stdout).trim(),
-                    r#"[["standalone", "start", "--http-addr", "0.0.0.0:4000", "--rpc-addr", "0.0.0.0:4001", "--mysql-addr", "0.0.0.0:4002", "--postgres-addr", "0.0.0.0:4003", "--data-home", "/greptimedb_data", "--log-level", "error"], {"GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES": "24"}]"#
-                );
-            }
+            assert!(
+                out.status.success(),
+                "YAML parse failed: {}\n---\n{bc}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                r#"[["standalone", "start", "--http-addr", "0.0.0.0:4000", "--rpc-addr", "0.0.0.0:4001", "--mysql-addr", "0.0.0.0:4002", "--postgres-addr", "0.0.0.0:4003", "--data-home", "/greptimedb_data", "--log-level", "error"], {"GREPTIMEDB_STANDALONE__LOGGING__MAX_LOG_FILES": "24"}]"#
+            );
         }
 
         for engine in [Engine::Docker, Engine::Podman] {
